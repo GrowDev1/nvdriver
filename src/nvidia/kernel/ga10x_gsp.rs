@@ -2362,7 +2362,7 @@ impl Ga10xGsp {
         // Turing takes kmemsysReadUsableFbSize_GP102: NV_PFB_PRI_MMU_LOCAL_MEMORY_RANGE (0x100ce0)
         let raw_fb_mb = if self.turing() {
             fw::local_memory_range_mb(self.rd(0x10_0ce0))
-        } else if usable_fb_mb != 0 && usable_fb_mb != u32::MAX {
+        } else if usable_fb_mb != 0 && usable_fb_mb != u32::MAX && usable_fb_mb >> 20 != 0xbad {
             usable_fb_mb
         } else {
             self.boot_id
