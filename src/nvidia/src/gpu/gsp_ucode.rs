@@ -71,6 +71,9 @@ pub const BOOTER_LOAD_TU102: &[u8] = include_bytes!("ucode/booter_load_tu102.bin
 pub const BOOTER_UNLOAD_TU102: &[u8] = include_bytes!("ucode/booter_unload_tu102.bin");
 pub const BOOTER_LOAD_TU116: &[u8] = include_bytes!("ucode/booter_load_tu116.bin");
 pub const BOOTER_UNLOAD_TU116: &[u8] = include_bytes!("ucode/booter_unload_tu116.bin");
+/// GA100 (`kgspGetBinArchiveBooter{Load,Unload}Ucode_GA100`), same layout and notice; 580.178.04 only.
+pub const BOOTER_LOAD_GA100: &[u8] = include_bytes!("ucode/booter_load_ga100.bin");
+pub const BOOTER_UNLOAD_GA100: &[u8] = include_bytes!("ucode/booter_unload_ga100.bin");
 
 /// The generic falcon bootloader (`ksec2GetBinArchiveBlUcode_TU102`, `g_sec2_bl_gp10x.h`) that loads a FWSEC with a
 /// `FALCON_UCODE_DESC_V2` on the GSP falcon (`s_prepareHsFalconWithLoader`, `kernel_gsp_falcon_tu102.c`). Its
@@ -102,6 +105,9 @@ pub const fn booters_for(
     family: GspFirmwareChipFamily,
     release: GspFwRelease,
 ) -> Option<(&'static [u8], &'static [u8])> {
+    if let (GspFirmwareChipFamily::Ga100, GspFwRelease::V580_178_04) = (family, release) {
+        return Some((BOOTER_LOAD_GA100, BOOTER_UNLOAD_GA100));
+    }
     let i = match family {
         GspFirmwareChipFamily::Tu10x => 0,
         GspFirmwareChipFamily::Tu11x => 1,
@@ -235,7 +241,17 @@ mod tests {
         let (l, u) = booters_for(Tu11x, v).unwrap();
         assert_eq!((l.len(), u.len()), (59016, 39048));
         assert_eq!(FALCON_BL_TU102.len(), 768);
-        assert!(booters_for(Ga100, v).is_none());
+    }
+
+    #[test]
+    fn ga100_booters_are_bundled_for_580_178_04() {
+        use GspFirmwareChipFamily::*;
+        let (l, u) = booters_for(Ga100, GspFwRelease::V580_178_04).unwrap();
+        assert_eq!((l.len(), u.len()), (60664, 40440));
+        let (tl, _) = booters_for(Tu10x, GspFwRelease::V580_178_04).unwrap();
+        assert_ne!(l, tl);
+        // no 580.196.07 GA100 Booter is bundled: that release falls back to 580.178.04
+        assert!(booters_for(Ga100, GspFwRelease::V580_196_07).is_none());
     }
 
     #[test]
