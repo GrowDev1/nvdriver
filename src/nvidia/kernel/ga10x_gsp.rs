@@ -2395,15 +2395,10 @@ impl Ga10xGsp {
         let has_frts = !self.is_fmc_boot() && self.fw_family != GspFirmwareChipFamily::Ga100;
         // Check `NV_FUSE_STATUS_OPT_DISPLAY`: `0x21c04` on Turing (`_nv030374rm`) and `0x820c04`
         // on Ampere/Ada/Hopper/Blackwell (`_nv030373rm`). When bit 0 is set (and not a PRI error
-        // word `0xbadf****`), display is fused off (e.g. headless Ada L4, A100, H100) so skip
+        // word `0xbadf****`), display is fused off (e.g. headless Ada L4, H100) so skip
         // reading `0x625f04` (which would return a PRI error word and trigger `BadLayout`).
-        let opt_display_reg = if self.turing() {
-            nv_rs_core::gpu::display::REG_FUSE_STATUS_OPT_DISPLAY
-        } else {
-            nv_rs_core::gpu::display::REG_FUSE_STATUS_OPT_DISPLAY_GA100
-        };
-        let opt_display = self.rd(opt_display_reg);
-        let disp_fused_off = (opt_display >> 20) != 0xbad && (opt_display & 1) != 0;
+        // GA100 reads no fuse and has no display (stock `gpuFuseSupportsDisplay_d69453`).
+        let disp_fused_off = fw::display_fused_off(self.fw_family, |r| self.rd(r));
         self.display_fused_off = disp_fused_off;
         let vga = if disp_fused_off {
             0
