@@ -6737,6 +6737,17 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             | 0xc3e0
             | 0xc3e1
             | channel::CLASS_FAULT_BUFFER_MAXWELL => self.child(object, Kind::BinaryApi),
+            // `AMPERE_SMC_CONFIG_SESSION` (`0xc639`) / `AMPERE_SMC_MONITOR_SESSION` (`0xc640`):
+            // kernel-RM constructs. This is the stock fallback for when `osRmCapAcquire` is
+            // NOT_SUPPORTED: admin only. Known gap: rmapi_node.c exposes the `mig/config` and
+            // `mig/monitor` cap nodes, but `capDescriptor` is not validated. So an admin with no
+            // cap fd gets OK, and a non-root caller with a valid cap fd gets 0x1b (stock: 0x1b, OK).
+            0xc639 | 0xc640 => {
+                if !scope.caller.admin {
+                    return status::INSUFFICIENT_PERMISSIONS;
+                }
+                self.child(object, Kind::BinaryApi)
+            }
             // `NV_SEMAPHORE_SURFACE` (`0x00da`, `semsurfConstruct_IMPL`, 16 B):
             // `+0 hSemaphoreMem`, `+4 hMaxSubmittedMem`, `+8 flags (must be 0)`.
             CLASS_SEMAPHORE_SURFACE => self.construct_semsurf(object, params),

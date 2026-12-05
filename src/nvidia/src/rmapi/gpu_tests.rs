@@ -8731,3 +8731,20 @@ fn gv11b_virtual_pstate_reports_dvfs_clocks_without_borrowed_mclk() {
     assert_eq!(read(0x0000_0800), (base, 0)); // FULL_DEFLECTION
     assert_eq!(read(0x0000_0400), (boost, 0)); // INFLECTION0
 }
+
+/// Issue #501: `AMPERE_SMC_CONFIG_SESSION` (`0xc639`) and `AMPERE_SMC_MONITOR_SESSION` (`0xc640`)
+/// follow the stock `osRmCapAcquire` NOT_SUPPORTED fallback: admin only, else 0x1b.
+#[test]
+fn smc_session_classes_admit_admin_only() {
+    let mut node = Box::new(Node::new());
+    let user = caller(0, false, 1);
+    let admin = caller(0, true, 1);
+    let client = root(&mut node, &user);
+    for class in [0xc639, 0xc640] {
+        assert_eq!(
+            alloc(&mut node, &user, client, class, &[0; 8]).0,
+            status::INSUFFICIENT_PERMISSIONS.0
+        );
+        assert_eq!(alloc(&mut node, &admin, client, class, &[0; 8]).0, 0);
+    }
+}
