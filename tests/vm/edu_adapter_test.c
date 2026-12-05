@@ -377,6 +377,25 @@ void nv_rs_rmapi_os_free_pages(u64 token);
 u32 nv_rs_rmapi_os_page_phys(u64 token,u64 page_index,u64 *phys);
 u32 nv_rs_rmapi_os_page_dma(u32 gpu_id,u64 token,u64 page_index,u64 *dma_out);
 u32 nv_rs_rmapi_os_kernel_write(u64 token,u64 offset,const u8 *bytes,size_t length);
+u32 nv_rs_rmapi_os_page_dma_batch(u32 gpu_id,u64 token,u64 start_page,u64 count,u64 *dmas_out);
+/* The batch lookup runs first on a fresh allocation, so it makes the DMA map. It gives the layout the scalar check
+ * below expects (one IOVA range under a translating domain, else the physical pages), and the scalar lookup then
+ * reads the same addresses. A zero count and a range past the end are refused. */
+static int rmapi_dma_batch_check(u32 gpu_id,bool translated,bool contiguous,u32 cache)
+{
+ u64 token=0,dma[16]={0},spare[2]={0},one=0,phys=0;unsigned int i;int e=0;
+ if(nv_rs_rmapi_os_alloc_pages(16,PAGE_SIZE,contiguous,cache,&token))return -ENOMEM;
+ if(nv_rs_rmapi_os_page_dma_batch(gpu_id,token,0,5,dma)||nv_rs_rmapi_os_page_dma_batch(gpu_id,token,5,11,dma+5))e=-EIO;
+ if(!e&&(!nv_rs_rmapi_os_page_dma_batch(gpu_id,token,0,0,spare)||!nv_rs_rmapi_os_page_dma_batch(gpu_id,token,15,2,spare)))e=-EINVAL;
+ for(i=0;i<16&&!e;i++){
+  if(nv_rs_rmapi_os_page_dma(gpu_id,token,i,&one)||nv_rs_rmapi_os_page_phys(token,i,&phys))e=-EIO;
+  else if(one!=dma[i])e=-EXDEV;
+  else if(translated?dma[i]!=dma[0]+(u64)i*PAGE_SIZE:dma[i]!=phys)e=-ERANGE;
+ }
+ nv_rs_rmapi_os_free_pages(token);
+ if(e)pr_err("NV_RS_VM_FAIL rmapi DMA batch (contiguous %d, cache type %u): %d\n",contiguous,cache,e);
+ return e;
+}
 /* The cache mode of the kernel page-table entry of `address` (the linear map or a vmap), read as rom_fw_adapter.c
  * verify_pages does. */
 static bool rmapi_pte_cache_is(unsigned long address,enum page_cache_mode mode)
@@ -412,6 +431,8 @@ static int rmapi_sysmem_check(struct pci_dev *pdev,u32 cache)
  /* freed pages are write-back again (only the direct map's entry is read) */
  for(i=0;i<16&&!e;i++)if(!rmapi_page_cache_is(phys[i],false))e=-EPROTO;
  if(e)pr_err("NV_RS_VM_FAIL rmapi system memory (cache type %u): %d\n",cache,e);
+ if(!e)e=rmapi_dma_batch_check(gpu_id,translated,false,cache);
+ if(!e)e=rmapi_dma_batch_check(gpu_id,translated,true,cache);
  return e;
 }
 /* Pinned user pages (class 0x71) of anonymous memory, pinned under the mmap lock as os_lock_user_pages does: the
