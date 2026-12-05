@@ -229,10 +229,10 @@ const FALCON_APP_FWSEC: [u8; 2] = [0x05, 0x85];
 /// the first `0x55aa` image at a later 512-byte boundary; every other PROM starts with the image at 0. `rd32` reads
 /// the little-endian word at a 4-byte-aligned PROM offset below `len`.
 pub fn pci_rom_offset(rd32: impl Fn(usize) -> u32, len: usize) -> usize {
-    if rd32(0) != u32::from_le_bytes(*b"NVGI") {
+    if len < 4 || rd32(0) != u32::from_le_bytes(*b"NVGI") {
         return 0;
     }
-    (0x200..len)
+    (0x200..=len - 4)
         .step_by(0x200)
         .find(|&o| rd32(o) & 0xffff == u32::from(ROM_SIG))
         .unwrap_or(0)
@@ -1849,6 +1849,28 @@ mod tests {
         let mut bare = vec![0u8; 0x1000];
         bare[..4].copy_from_slice(b"NVGI");
         assert_eq!(pci_rom_offset(|o| rd32(&bare, o), bare.len()), 0);
+    }
+
+    #[test]
+    fn short_prom_reads_only_whole_words_below_len() {
+        // `rd32` may read only a whole word below `len`; a reader that indexes the slice panics otherwise.
+        let rd32 = |p: &[u8], o: usize| {
+            u32::from_le_bytes(p[o..o + 4].try_into().expect("read past the PROM"))
+        };
+        for len in 0..4 {
+            let p = vec![0u8; len];
+            assert_eq!(pci_rom_offset(|o| rd32(&p, o), len), 0);
+        }
+        // An NVGI PROM of 0x201 bytes: the word at 0x200 does not fit, so it is not read.
+        let mut p = vec![0u8; 0x201];
+        p[..4].copy_from_slice(b"NVGI");
+        p[0x200] = 0x55;
+        assert_eq!(pci_rom_offset(|o| rd32(&p, o), p.len()), 0);
+        // The last whole word fits: an image at 0x200 in a 0x204-byte PROM is found.
+        let mut p = vec![0u8; 0x204];
+        p[..4].copy_from_slice(b"NVGI");
+        p[0x200..0x202].copy_from_slice(&[0x55, 0xaa]);
+        assert_eq!(pci_rom_offset(|o| rd32(&p, o), p.len()), 0x200);
     }
 
     #[test]
