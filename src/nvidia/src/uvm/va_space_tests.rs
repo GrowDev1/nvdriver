@@ -4256,6 +4256,18 @@ fn unmap_external<const R: usize, const C: usize>(
     .0
 }
 
+/// The per-open file state is charged to the opener's memory cgroup, so a local user of
+/// the 0666 device cannot grow unaccounted kernel memory by opening it many times. The
+/// adapter allocates the handle and the file state in `nv_rs_uvm_open` (`uvm_node.c`).
+#[test]
+fn uvm_open_charges_the_file_state_to_the_openers_memcg() {
+    let adapter = include_str!("../../../../kernel-open/nvidia/uvm_node.c");
+    assert!(adapter.contains("handle = kzalloc(sizeof(*handle), GFP_KERNEL_ACCOUNT);"));
+    assert!(
+        adapter.contains("handle->state = kvzalloc(nv_rs_uvm_file_size(), GFP_KERNEL_ACCOUNT);")
+    );
+}
+
 /// Issue #412: the kernel file holds more than 4,096 external mappings, and still fits the
 /// adapter's 4 MiB `kvzalloc` cap (`uvm_node.c` `nv_rs_uvm_open`).
 #[test]
