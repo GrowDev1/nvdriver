@@ -2420,6 +2420,21 @@ impl Ga10xGsp {
             );
             fw_errno(e)
         })?;
+        if self.fw_family == GspFirmwareChipFamily::Ga100 {
+            // memmgrReadMmuLock_GA100 (stock reads the lock on GA100 only): the VBIOS locks the FB above
+            // the usable size (row remapper)
+            let (plm, lo, hi) = (self.rd(0x1f_a7c8), self.rd(0x1f_a82c), self.rd(0x1f_a830));
+            if let Some(lo) = fw::mmu_lock_lo(plm, lo, hi) {
+                self.layout.cap_wpr_end(lo);
+            }
+            self.note(
+                b"GA100 MMU lock (PLM, lo, hi, WPR2 end)\0",
+                u64::from(plm),
+                u64::from(lo),
+                u64::from(hi),
+                self.layout.wpr2_end(),
+            );
+        }
         if self.tu_falcons() {
             // the Booters go into SEC2 from the bundled images at each run: only their layout is checked now
             let (load, unload) = booters_for(self.fw_family, self.release).ok_or(EOPNOTSUPP)?;

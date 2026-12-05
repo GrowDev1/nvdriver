@@ -938,7 +938,33 @@ pub fn fb_layout_for_family(
     })
 }
 
+/// GA100 `NV_PFB_PRI_MMU_LOCK_ADDR_LO`/`_HI` (0x1fa82c/0x1fa830, VAL 31:4 in 4 KiB units) under the PLM 0x1fa7c8
+/// (`READ_PROTECTION_LEVEL0`, bit 0): the bottom of the FB range the VBIOS locked, if the lock is readable and set.
+pub fn mmu_lock_lo(plm: u32, lo: u32, hi: u32) -> Option<u64> {
+    use crate::gpu::gr_golden::is_pri_error;
+    if is_pri_error(plm) || is_pri_error(lo) || is_pri_error(hi) || plm & 1 == 0 {
+        return None;
+    }
+    let (lo, hi) = (u64::from(lo >> 4) << 12, u64::from(hi >> 4) << 12);
+    (lo != 0 && hi >= lo).then_some(lo)
+}
+
 impl FbLayout {
+    /// The WPR2 end (`gsp_fw_wpr_end`): the top of FRTS.
+    pub const fn wpr2_end(&self) -> u64 {
+        self.frts_addr + self.frts_size
+    }
+
+    /// `kgspPopulateWprMeta_TU102`: the WPR2 end (and FRTS below it) stays under a VBIOS MMU lock below the VGA
+    /// workspace; the VGA workspace itself does not move. A lock too low for FRTS changes nothing.
+    pub fn cap_wpr_end(&mut self, lock_lo: u64) {
+        if lock_lo != 0 && lock_lo < self.vga_addr {
+            if let Some(a) = align_down(lock_lo, 0x2_0000).checked_sub(self.frts_size) {
+                self.frts_addr = a;
+            }
+        }
+    }
+
     /// The WPR2 contents below FRTS for a bootloader of `boot_size` and a GSP-RM image of `elf_size` bytes
     /// (`kgspPopulateWprMeta_TU102` with `_kgspCalculateFwHeapSize` / `kgspGetFwHeapSize_IMPL`): the heap is the
     /// OS carveout (LibOS3 22 MiB, Turing's LibOS2 0) + 8 MiB + 96 KiB per GB of FB + 96 MiB of client allocations,
@@ -1028,7 +1054,7 @@ impl FbLayout {
         m.boot_bin_offset = self.boot_addr;
         m.frts_offset = self.frts_addr;
         m.frts_size = self.frts_size;
-        m.gsp_fw_wpr_end = align_down(self.vga_addr, 0x2_0000);
+        m.gsp_fw_wpr_end = self.wpr2_end();
         m.fb_size = self.fb_size;
         m.vga_workspace_offset = self.vga_addr;
         m.vga_workspace_size = self.vga_size;
@@ -2211,6 +2237,51 @@ mod tests {
         assert_eq!(local_memory_range_mb(1 << 30 | 1 << 4 | 14), 15360);
         assert_eq!(local_memory_range_mb(0xbadf_1100), 0);
         assert!(fb_layout(local_memory_range_mb(u32::MAX), 0).is_err());
+    }
+
+    #[test]
+    fn ga100_mmu_lock_decodes_and_caps_the_wpr2_end() {
+        // the A100 PCIe 40 GB VBIOS locks the top 20 MiB of FB (PLM, LO, HI read on the card)
+        assert_eq!(
+            mmu_lock_lo(0x4cb8f, 0x9fe_c000, 0x9ff_fff0),
+            Some(0x9_fec0_0000)
+        );
+        assert_eq!(mmu_lock_lo(0x4cb8e, 0x9fe_c000, 0x9ff_fff0), None);
+        assert_eq!(mmu_lock_lo(0x4cb8f, 0xbadf_1100, 0x9ff_fff0), None);
+        assert_eq!(mmu_lock_lo(0x4cb8f, 0x9fe_c000, 0xbadf_1100), None);
+        assert_eq!(mmu_lock_lo(0xbadf_1100, 0x9fe_c000, 0x9ff_fff0), None);
+        assert_eq!(mmu_lock_lo(0x4cb8f, 0x9ff_fff0, 0x9fe_c000), None);
+        assert_eq!(mmu_lock_lo(0x4cb8f, 0, 0), None);
+        // bus loss (all ones) is not a lock
+        assert_eq!(mmu_lock_lo(u32::MAX, 0x9fe_c000, 0x9ff_fff0), None);
+        let mut l = fb_layout_for_family(40960, 0xbadf_1100, false).unwrap();
+        l.cap_wpr_end(0x9_fec0_0000);
+        assert_eq!((l.frts_addr, l.frts_size), (0x9_fec0_0000, 0));
+        assert_eq!((l.vga_addr, l.vga_size), (0x9_fff0_0000, 0x10_0000));
+        l.place_wpr2(0x1000, 0x1d0_eea0, true).unwrap();
+        assert!(l.boot_addr + l.boot_size <= 0x9_fec0_0000);
+        // 0 + 8 + 4 + 96 MiB, not cut by the scrubbed 256 MiB
+        assert_eq!(l.heap_size, 108 << 20);
+        let mut m = GspFwWprMeta::zeroed();
+        l.fill_wpr_meta(&mut m, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+        assert_eq!(m.gsp_fw_wpr_end, 0x9_fec0_0000);
+        assert_eq!(l.wpr2_end(), m.gsp_fw_wpr_end);
+        assert_eq!(m.vga_workspace_offset, 0x9_fff0_0000);
+        // a lock above the VGA workspace or at 0 changes nothing
+        let mut l = fb_layout_for_family(40960, 0, false).unwrap();
+        let before = l;
+        l.cap_wpr_end(0xa_0000_0000);
+        l.cap_wpr_end(0);
+        assert_eq!(l, before);
+        // a lock under the FRTS size does not wrap: the layout stays as it is
+        let mut l = fb_layout_for_family(40960, 0, true).unwrap();
+        let before = l;
+        l.cap_wpr_end(0x8_0000);
+        assert_eq!(l, before);
+        // with no cap (Turing, GA10x) the WPR2 end is the old value, align_down(vga_addr, 128 KiB)
+        let mut m = GspFwWprMeta::zeroed();
+        l.fill_wpr_meta(&mut m, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+        assert_eq!(m.gsp_fw_wpr_end, align_down(l.vga_addr, 0x2_0000));
     }
 
     #[test]
