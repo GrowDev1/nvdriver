@@ -45,6 +45,14 @@ const TU10X: GspBootUcode = GspBootUcode {
     version: 4,
 };
 
+/// GA100: `g_bindata_kgspGetBinArchiveGspRmBoot_GA100.c` at tag 580.178.04 (MIT, the notice in
+/// `licenses/gsp-rm-boot-tu10x-mit.txt`), 4096 bytes; the TU102 layout (`RM_RISCV_UCODE_DESC` version 4,
+/// all offsets 0) with two bytes changed.
+const GA100: GspBootUcode = GspBootUcode {
+    image: include_bytes!("ucode/gsp_rm_boot_ga100.bin"),
+    ..TU10X
+};
+
 /// GA102..GA107: `g_bindata_kgspGetBinArchiveGspRmBoot_GA102.c` at tag 580.178.04 (MIT, the notice in
 /// `licenses/gsp-rm-boot-ga102-mit.txt`), 24576 bytes; `RM_RISCV_UCODE_DESC` version 5 with the monitor code at
 /// 0x1800, its data at 0x800 and the manifest at 0. Booted through Booter Load on SEC2 (`kernel/ga10x_gsp.rs`).
@@ -133,6 +141,7 @@ pub const fn booters_for(
 pub const fn bootloader_for(family: GspFirmwareChipFamily) -> Option<GspBootUcode> {
     match family {
         GspFirmwareChipFamily::Tu10x | GspFirmwareChipFamily::Tu11x => Some(TU10X),
+        GspFirmwareChipFamily::Ga100 => Some(GA100),
         GspFirmwareChipFamily::Ga10x => Some(GA10X),
         _ => None,
     }
@@ -255,6 +264,23 @@ mod tests {
     }
 
     #[test]
+    fn ga100_bootloader_is_the_turing_layout_with_its_own_image() {
+        use GspFirmwareChipFamily::*;
+        let b = bootloader_for(Ga100).unwrap();
+        let t = bootloader_for(Tu10x).unwrap();
+        assert_eq!(b.image.len(), 4096);
+        assert_eq!(
+            (b.version, b.code_offset, b.data_offset, b.manifest_offset),
+            (4, 0, 0, 0)
+        );
+        // `kgspGetBinArchiveGspRmBoot_GA100` differs from TU102's in two bytes
+        assert_eq!(
+            b.image.iter().zip(t.image).filter(|(a, c)| a != c).count(),
+            2
+        );
+    }
+
+    #[test]
     fn booters_follow_the_gsp_release() {
         use GspFirmwareChipFamily::*;
         let n = GspFwRelease::V580_196_07;
@@ -274,7 +300,6 @@ mod tests {
     #[test]
     fn families_without_a_bundled_image_are_reported_unsupported() {
         for f in [
-            GspFirmwareChipFamily::Ga100,
             GspFirmwareChipFamily::Ad10x,
             GspFirmwareChipFamily::Gh100,
             GspFirmwareChipFamily::Gb10x,
