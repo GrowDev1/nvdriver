@@ -33,6 +33,34 @@ pub const fn is_turing(family: GspFirmwareChipFamily) -> bool {
     )
 }
 
+/// GA100 boots GSP-RM like Turing: the open-gpu-kernel-modules HAL tables map GA100 to the TU102
+/// entries of `kgspExecuteHsFalcon`, `kflcnResetIntoRiscv`, `kflcnIsRiscvActive` and the LibOS2 heap
+/// carveout (`gsp_tu10x.bin`), and its VBIOS carries a `FALCON_UCODE_DESC_V2` FWSEC.
+pub const fn uses_tu_falcons(family: GspFirmwareChipFamily) -> bool {
+    is_turing(family) || matches!(family, GspFirmwareChipFamily::Ga100)
+}
+
+/// `kgspIsDebugModeEnabled_HAL`: `NV_FUSE_OPT_SECURE_GSP_DEBUG_DIS` bit 0 clear means GSP debug mode,
+/// which needs debug-signed Booters and FWSEC. The register is 0x2174c on Turing
+/// (`kgspIsDebugModeEnabled_TU102`) and 0x82074c on GA100 (`kgspIsDebugModeEnabled_GA100`). Gives the
+/// value and whether debug mode is on, or `None` for the families this driver does not check yet. On
+/// GA100 a PRI error is not a fuse value; Turing keeps the master rule (bit 0 clear is debug mode).
+pub fn gsp_debug_mode(
+    family: GspFirmwareChipFamily,
+    read: impl FnOnce(u32) -> u32,
+) -> Option<(u32, bool)> {
+    let (reg, pri_ok) = match family {
+        GspFirmwareChipFamily::Tu10x | GspFirmwareChipFamily::Tu11x => (0x2_174c, false),
+        GspFirmwareChipFamily::Ga100 => (0x82_074c, true),
+        _ => return None,
+    };
+    let v = read(reg);
+    Some((
+        v,
+        v & 1 == 0 && !(pri_ok && crate::gpu::gr_golden::is_pri_error(v)),
+    ))
+}
+
 /// Why a firmware image, the VBIOS or a GSP-RM message was refused.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
@@ -753,6 +781,22 @@ pub struct Booter {
     /// secure code (`s_prepareHsFalconDirect`).
     pub ns_off: u32,
     pub ns_size: u32,
+}
+
+impl Booter {
+    /// `s_patchBooterUcodeSignature` (kernel_gsp_booter.c): signature 0 when there is one, else
+    /// `numSigs - 1 - fuseVer`, refused when `fuseVer > numSigs - 1`. `fuseVer`
+    /// (`ksec2ReadUcodeFuseVersion_GA100`) is the fuse's highest set bit + 1, or 0. `fuse` reads the
+    /// fuse only when there is more than one signature; a PRI error is past the last one.
+    pub fn signature_index(&self, fuse: impl FnOnce() -> Result<u32>) -> Result<u32> {
+        let n = self.ucode.sig_count;
+        if n <= 1 {
+            return Ok(0);
+        }
+        (n - 1)
+            .checked_sub(32 - fuse()?.leading_zeros())
+            .ok_or(Error::NotFound)
+    }
 }
 
 pub fn parse_booter(blob: &[u8]) -> Result<Booter> {
@@ -1856,6 +1900,21 @@ mod tests {
     use std::vec::Vec;
 
     #[test]
+    fn ga100_uses_the_turing_falcon_path() {
+        use GspFirmwareChipFamily::*;
+        for (f, tu) in [
+            (Tu10x, true),
+            (Tu11x, true),
+            (Ga100, true),
+            (Ga10x, false),
+            (Ad10x, false),
+        ] {
+            assert_eq!(uses_tu_falcons(f), tu, "{f:?}");
+        }
+        assert!(!is_turing(Ga100));
+    }
+
+    #[test]
     fn nvgi_wrapped_prom_starts_at_the_first_pci_rom_image() {
         // A100 PCIe 40 GB PROM: an "NVGI" header, then the PCI ROM image (0x55aa) at 0x5e00.
         let mut prom = vec![0u8; 0x1_0000];
@@ -1920,6 +1979,58 @@ mod tests {
             ),
             (0x4f00, 0x5000, 0x5010)
         );
+    }
+
+    #[test]
+    fn booter_signature_follows_s_patch_booter_ucode_signature() {
+        // one signature: index 0, and the fuse is not read
+        let mut b = parse_booter(include_bytes!("ucode/booter_load_ga100.bin")).unwrap();
+        assert_eq!(b.ucode.sig_count, 1);
+        assert_eq!(
+            b.signature_index(|| panic!("fuse read for one signature")),
+            Ok(0)
+        );
+        // more than one: numSigs - 1 - fuse version (highest set bit + 1), refused past the last
+        b.ucode.sig_count = 3;
+        assert_eq!(b.signature_index(|| Ok(0)), Ok(2));
+        assert_eq!(b.signature_index(|| Ok(1)), Ok(1));
+        assert_eq!(b.signature_index(|| Ok(0x3)), Ok(0));
+        assert!(b.signature_index(|| Ok(0x4)).is_err());
+        // a PRI error is past the last signature; a fuse register error is passed on
+        assert!(b.signature_index(|| Ok(0xbadf_1100)).is_err());
+        assert_eq!(
+            b.signature_index(|| Err(Error::BadLayout)),
+            Err(Error::BadLayout)
+        );
+    }
+
+    #[test]
+    fn gsp_debug_mode_reads_the_family_fuse() {
+        use GspFirmwareChipFamily::*;
+        // NV_FUSE_OPT_SECURE_GSP_DEBUG_DIS: TU102 0x2174c, GA100 0x82074c; bit 0 clear is debug mode
+        let at = |want: u32, v: u32| {
+            move |r: u32| {
+                assert_eq!(r, want);
+                v
+            }
+        };
+        assert_eq!(gsp_debug_mode(Tu10x, at(0x2_174c, 1)), Some((1, false)));
+        assert_eq!(gsp_debug_mode(Tu11x, at(0x2_174c, 0)), Some((0, true)));
+        assert_eq!(gsp_debug_mode(Ga100, at(0x82_074c, 1)), Some((1, false)));
+        assert_eq!(gsp_debug_mode(Ga100, at(0x82_074c, 0)), Some((0, true)));
+        // on GA100 a PRI error is not a fuse value
+        assert_eq!(
+            gsp_debug_mode(Ga100, at(0x82_074c, 0xbadf_1100)),
+            Some((0xbadf_1100, false))
+        );
+        // Turing keeps the master rule: bit 0 clear, a PRI error included, is debug mode
+        assert_eq!(
+            gsp_debug_mode(Tu10x, at(0x2_174c, 0xbadf_1100)),
+            Some((0xbadf_1100, true))
+        );
+        for f in [Ga10x, Ad10x, Gh100, Gb10x, Gb20x] {
+            assert_eq!(gsp_debug_mode(f, |_| panic!("{f:?}")), None);
+        }
     }
 
     #[test]

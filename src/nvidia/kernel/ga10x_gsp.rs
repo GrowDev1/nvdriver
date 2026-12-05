@@ -640,6 +640,11 @@ impl Ga10xGsp {
         fw::is_turing(self.fw_family)
     }
 
+    /// Turing falcons, Booters, LibOS2 and a V2 FWSEC: Turing and GA100 (`fw::uses_tu_falcons`).
+    fn tu_falcons(&self) -> bool {
+        fw::uses_tu_falcons(self.fw_family)
+    }
+
     // ---- Turing falcons (580.178.04 kernel_falcon_tu102.c, kernel_gsp_falcon_tu102.c, kernel_gsp_booter_tu102.c) ----
 
     /// `kflcnReset_TU102`: `k{gsp,sec2}ResetHw_TU102` sets and clears `NV_P{GSP,SEC}_FALCON_ENGINE_RESET` with 10 reads
@@ -662,7 +667,7 @@ impl Ga10xGsp {
 
     /// `kflcnReset_HAL` of this GPU.
     fn reset(&self, b: u32) -> Result<(), i32> {
-        if self.turing() {
+        if self.tu_falcons() {
             self.tu_reset(b)
         } else {
             self.flcn_reset(b)
@@ -751,7 +756,14 @@ impl Ga10xGsp {
             img,
             fw::span(blob, bt.data_off as usize, len).map_err(fw_errno)?,
         );
-        let idx = u.signature_index(0).map_err(fw_errno)?;
+        // `ksec2ReadUcodeFuseVersion_HAL`: 0 on Turing, the SEC2 ucode fuse on GA100
+        let turing = self.turing();
+        let idx = bt
+            .signature_index(|| match turing {
+                true => Ok(0),
+                false => u.fuse_register().map(|r| self.rd(r)),
+            })
+            .map_err(fw_errno)?;
         let sig = fw::span(
             blob,
             (bt.sigs_off + idx * u.sig_size) as usize,
@@ -931,7 +943,7 @@ impl Ga10xGsp {
         mbox0: u32,
         mbox1: Option<u32>,
     ) -> Result<(u32, u32), i32> {
-        if self.turing() {
+        if self.tu_falcons() {
             return if which < 2 {
                 self.tu_booter(which, mbox0, mbox1.unwrap_or(0))
             } else {
@@ -1149,7 +1161,8 @@ impl Ga10xGsp {
 
     /// Booter Load (slot 0) or Unload (slot 1) in a new system-memory image.
     /// Uses bundled GA102 images for `Ga10x`, and loads per-family firmware via
-    /// `request_firmware` (patching its fuse signature immediately) for Turing, GA100, and Ada.
+    /// `request_firmware` (patching its fuse signature immediately) for Ada. Turing and GA100 do not
+    /// come here: `tu_booter` runs their Booters.
     #[inline(never)]
     fn booter_build(&mut self, which: u8) -> Result<(), i32> {
         use nv_rs_core::gpu::gsp_boot::GspFirmwareChipFamily;
@@ -1417,7 +1430,7 @@ impl Ga10xGsp {
         self.libos.alloc_into(&mut self.dma, GSP_PAGE)?;
         // kgspSetupLibosInitArgs: the logs of the LibOS version (`nv_firmware_get_task_log_infos`: LOGINTR is
         // LibOS3 only), then RMARGS
-        let names: &[&[u8]] = if self.turing() {
+        let names: &[&[u8]] = if self.tu_falcons() {
             &[b"LOGINIT", b"LOGRM"]
         } else {
             &[b"LOGINIT", b"LOGINTR", b"LOGRM"]
@@ -2073,7 +2086,7 @@ impl Ga10xGsp {
 
     /// `kflcnResetIntoRiscv_HAL`.
     fn reset_riscv(&self) -> Result<(), i32> {
-        if self.turing() {
+        if self.tu_falcons() {
             return self.tu_reset(GSP);
         }
         self.flcn_reset_eng(GSP)?;
@@ -2188,7 +2201,7 @@ impl Ga10xGsp {
                         return Err(EIO);
                     }
                     // FALCON_OS: kgspExecuteSequencerCommand_GA102 only
-                    if !self.turing() {
+                    if !self.tu_falcons() {
                         self.fwr(GSP, 0x080, 0);
                     }
                     if !self.riscv_active() {
@@ -2211,7 +2224,7 @@ impl Ga10xGsp {
     /// `kflcnIsRiscvActive_HAL`: `NV_PRISCV_RISCV_CORE_SWITCH_RISCV_STATUS.ACTIVE_STAT` on Turing, `RISCV_CPUCTL` bit 7
     /// on GA10x.
     fn riscv_active(&self) -> bool {
-        if self.turing() {
+        if self.tu_falcons() {
             self.frd(GSP, RV + 0x240) & 1 != 0
         } else {
             self.frd(GSP, RV + 0x388) & 0x80 != 0
@@ -2222,7 +2235,9 @@ impl Ga10xGsp {
     #[inline(never)]
     fn fwsec_frts(&mut self) -> Result<(), i32> {
         if self.fw_family == nv_rs_core::gpu::gsp_boot::GspFirmwareChipFamily::Ga100 {
-            // `_nv041327rm`: GA100 has no VBIOS FRTS carveout (`frts_size == 0`).
+            // `_nv041327rm`: GA100 has no VBIOS FRTS carveout (`frts_size == 0`). Booter Load comes next, so the
+            // unload path must run Booter Unload from here on.
+            self.frts_started = true;
             return Ok(());
         }
         if (self.rd(0x1f_a828) >> 4) != 0 {
@@ -2327,9 +2342,10 @@ impl Ga10xGsp {
             );
             return Err(EOPNOTSUPP);
         }
-        // kgspIsDebugModeEnabled_TU102: NV_FUSE_OPT_SECURE_GSP_DEBUG_DIS 0 needs the debug-signed Booter and FWSEC,
-        // and only the production ones are bundled
-        if self.turing() && self.rd(0x2_174c) & 1 == 0 {
+        // kgspIsDebugModeEnabled_HAL: debug mode needs the debug-signed Booter and FWSEC, and only the
+        // production ones are bundled
+        let debug = fw::gsp_debug_mode(self.fw_family, |r| self.rd(r));
+        if let Some((_, true)) = debug {
             self.error(
                 b"GSP debug mode fused on: no debug Booter here\0",
                 0,
@@ -2340,11 +2356,11 @@ impl Ga10xGsp {
             return Err(EOPNOTSUPP);
         }
         self.note(
-            b"PMC_BOOT_0, GFW boot, WPR2 hi\0",
+            b"PMC_BOOT_0, GFW boot, WPR2 hi, GSP debug fuse\0",
             u64::from(boot0),
             u64::from(self.rd(0x11_8234)),
             u64::from(self.rd(0x1f_a828)),
-            0,
+            u64::from(debug.map_or(0, |d| d.0)),
         );
         let e = unsafe { nv_rs_clock_store_alloc(fw::MAX_ELEMENT_BYTES) }.cast::<u8>();
         if e.is_null() {
@@ -2404,7 +2420,7 @@ impl Ga10xGsp {
             );
             fw_errno(e)
         })?;
-        if self.turing() {
+        if self.tu_falcons() {
             // the Booters go into SEC2 from the bundled images at each run: only their layout is checked now
             let (load, unload) = booters_for(self.fw_family, self.release).ok_or(EOPNOTSUPP)?;
             fw::parse_booter(load)
@@ -2707,7 +2723,7 @@ impl Ga10xGsp {
         self.system_info()?;
         let boot_len = self.boot.backing.bytes;
         self.layout
-            .place_wpr2(boot_len, self.image_len, self.turing())
+            .place_wpr2(boot_len, self.image_len, self.tu_falcons())
             .map_err(fw_errno)?;
         self.note(
             b"WPR2: start, heap, ELF, FRTS\0",
@@ -3039,7 +3055,7 @@ impl Ga10xGsp {
     }
     #[inline(never)]
     fn dump(&self, when: &'static [u8]) {
-        let (status, more) = if self.turing() {
+        let (status, more) = if self.tu_falcons() {
             (0x240, 0x268)
         } else {
             (0x388, 0x400)
@@ -3107,13 +3123,13 @@ impl Ga10xGsp {
         }
         // a Turing boot that stopped before FWSEC-FRTS, or a GB20x boot before its message to the FSP (no FMC file), gave
         // no falcon an address and set up no WPR2
-        if (self.turing() || fsp::boots_through_fsp(self.fw_family)) && !self.frts_started {
+        if (self.tu_falcons() || fsp::boots_through_fsp(self.fw_family)) && !self.frts_started {
             return true;
         }
         let mut booter_unload_ok = true;
         if !self.is_fmc_boot()
             && (self.rd(0x1f_a828) >> 4) != 0
-            && (self.turing() || self.booter_unload.buf.live)
+            && (self.tu_falcons() || self.booter_unload.buf.live)
         {
             let _ = self.reset(GSP);
             if self.fwsec_sb.buf.live {
