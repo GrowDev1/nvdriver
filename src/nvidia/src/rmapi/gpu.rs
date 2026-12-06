@@ -9072,10 +9072,6 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                             rc
                         }
                     }
-                } else if self.engine.has_engine() {
-                    // Live hardware/GSP engines must attach the real GSP RUSD telemetry
-                    // backing rather than fabricating private synthetic pages.
-                    status::NOT_SUPPORTED
                 } else {
                     let mut synth = [0u8; memory::PARAMS];
                     put(&mut synth, 0, 0x4e56_5253);
@@ -9109,7 +9105,10 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                     .gpus
                     .facts_mut(gpu_id)
                     .is_some_and(|f| f.arch()[0] >= 0x170);
-                if is_rusd_arch && (initial_mask != 0 || self.has_rusd_poll_pending(gpu_id)) {
+                if shared_rusd.is_some()
+                    && is_rusd_arch
+                    && (initial_mask != 0 || self.has_rusd_poll_pending(gpu_id))
+                {
                     let union_mask = self.user_shared_data_poll_union(gpu_id);
                     let poll_st = self
                         .engine
@@ -9374,6 +9373,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             self.remove_user_shared_data_poll(object.client, object.handle)
         {
             if (prev_mask != 0 || self.has_rusd_poll_pending(gpu_id))
+                && self.engine.user_shared_data_backing(gpu_id).is_some()
                 && self
                     .gpus
                     .facts_mut(gpu_id)
@@ -9864,12 +9864,12 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             if params.len() < 8 {
                 return status::INVALID_PARAM_STRUCT;
             }
-            if gpu.arch()[0] >= 0x170 {
+            let gpu_id = entry.gpu_id;
+            if gpu.arch()[0] >= 0x170 && self.engine.user_shared_data_backing(gpu_id).is_some() {
                 let requested_mask = u64::from_le_bytes([
                     params[0], params[1], params[2], params[3], params[4], params[5], params[6],
                     params[7],
                 ]);
-                let gpu_id = entry.gpu_id;
                 return self.handle_user_shared_data_poll(
                     object.client,
                     object.handle,

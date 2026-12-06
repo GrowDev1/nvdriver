@@ -10927,6 +10927,80 @@ mod pr10_tests {
     }
 
     #[test]
+    fn rusd_no_buffer_alloc_and_poll_control() {
+        let mut node = Box::new(Node::new());
+        let gpu_id = 0x1082u32;
+        node.gpus.add(ga106(0, gpu_id)).unwrap();
+        node.gpu_open(0).unwrap();
+        let who = caller(82, false, 1);
+        let mut os = TestOs::default();
+        let mut eng = TestEngine::active();
+        let cl = root(&mut node, &who);
+        let (st, dev) = alloc(&mut node, &who, cl, CLASS_DEVICE, &device_block(cl));
+        assert_eq!(st, 0);
+        let (st, sub) = alloc(&mut node, &who, dev, CLASS_SUBDEVICE, &[0; 4]);
+        assert_eq!(st, 0);
+
+        let polled = 0xde02u32;
+        for (handle, mask) in [(0xde01, 0u64), (polled, 1)] {
+            assert_eq!(
+                alloc_with(
+                    &mut node,
+                    &mut os,
+                    &mut eng,
+                    who,
+                    cl,
+                    sub,
+                    handle,
+                    memory::CLASS_USER_SHARED_DATA,
+                    &mut mask.to_le_bytes(),
+                ),
+                0
+            );
+            assert_eq!(node.classes.memory.find(cl, handle).unwrap().size, 0x4000);
+        }
+        assert!(eng.rusd_polls.is_empty());
+
+        let mut ctrl_top = [0u8; 32];
+        ctrl_top[0..4].copy_from_slice(&cl.to_le_bytes());
+        ctrl_top[4..8].copy_from_slice(&polled.to_le_bytes());
+        ctrl_top[8..12].copy_from_slice(&ctrl_ext10::CMD_CLS_00DE_0001.to_le_bytes());
+        ctrl_top[16..24].copy_from_slice(&0x7ffe_2000u64.to_le_bytes());
+        ctrl_top[24..28].copy_from_slice(&8u32.to_le_bytes());
+        assert_eq!(
+            run_escape(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who,
+                escape::RM_CONTROL,
+                &mut ctrl_top,
+                &mut 2u64.to_le_bytes(),
+            ),
+            0
+        );
+        assert!(eng.rusd_polls.is_empty());
+
+        let mut free_top = [0u8; 16];
+        free_top[0..4].copy_from_slice(&cl.to_le_bytes());
+        free_top[4..8].copy_from_slice(&sub.to_le_bytes());
+        free_top[8..12].copy_from_slice(&polled.to_le_bytes());
+        assert_eq!(
+            run_escape(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who,
+                escape::RM_FREE,
+                &mut free_top,
+                &mut []
+            ),
+            0
+        );
+        assert!(eng.rusd_polls.is_empty());
+    }
+
+    #[test]
     fn user_shared_data_00de_shared_backing_read_only_and_poll_mask_union() {
         let mut node = Box::new(Node::new());
         let gpu_id = 0x1062u32;
@@ -12509,7 +12583,7 @@ mod pr10_tests {
     }
 
     #[test]
-    fn r2_compr_any_fallback_rusd_fail_closed_and_oversized_unmap_clamp() {
+    fn r2_compr_any_fallback_rusd_synthetic_buffer_and_oversized_unmap_clamp() {
         let mut node = Box::new(Node::new());
         let gpu_id = 0x1082u32;
         node.gpus.add(ga106(0, gpu_id)).unwrap();
@@ -12612,9 +12686,9 @@ mod pr10_tests {
         );
         assert!(node.classes.memory.find(cl, 0x4012).is_none());
 
-        // R2-T13: CLASS_USER_SHARED_DATA (`0x00de`) with zero initial mask fails closed on an
-        // active engine when `user_shared_data_backing` is `None`, while succeeding with synthetic
-        // pages on `NoEngine`.
+        // R2-T13: A live engine with no shared RUSD buffer gets a zeroed per-object buffer
+        // (pre-#702 behaviour); the kernel live engine never supplies one, and NOT_SUPPORTED made
+        // cuInit fail.
         let mut rusd_p = [0u8; 8];
         assert_eq!(
             alloc_with(
@@ -12628,9 +12702,10 @@ mod pr10_tests {
                 memory::CLASS_USER_SHARED_DATA,
                 &mut rusd_p,
             ),
-            status::NOT_SUPPORTED.0
+            0
         );
-        assert!(node.classes.memory.find(cl, 0xde10).is_none());
+        assert!(node.classes.memory.find(cl, 0xde10).is_some());
+        assert!(eng.rusd_polls.is_empty());
         let mut no_eng = NoEngine;
         assert_eq!(
             alloc_with(
