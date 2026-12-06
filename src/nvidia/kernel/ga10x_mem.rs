@@ -138,8 +138,8 @@ pub(crate) struct Ga10xMem {
     pt_wc: bool,
     /// Where the doorbell page is in BAR1 (MMU format version 3), 0 = nowhere.
     pub bar1_doorbell: u64,
-    /// A TU10x / TU11x or a GB20x GPU: its engines are exposed by NVIDIA's rule (`gsp_split_turing`), not by the RTX 3090's
-    /// answers.
+    /// A TU10x / TU11x, GA100 or GB20x GPU: its engines are exposed by NVIDIA's rule (`gsp_split_turing`), not by the
+    /// RTX 3090's answers.
     pub ce_class_db: bool,
     /// Turing: `NV2080_CTRL_CE_UPDATE_CLASS_DB_PARAMS.stubbedCeMask` (bit i: COPYi has no physical engine), with
     /// the copy engines GSP-RM gave no runlist added.
