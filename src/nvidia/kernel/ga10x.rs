@@ -1576,7 +1576,7 @@ impl Ga10xGpu {
         let ga100 = self.boot_id().profile().is_some_and(|p| {
             p.family == nv_rs_core::gpu::chip_arch::ArchFamily::Ampere && p.boot42_impl == 0
         });
-        self.mem.init(self.pci, info, pci.bar[1], pci.bar_len[1])?;
+        self.mem.init(self.pci, info, pci.bar[1], pci.bar_len[1], ga100)?;
         let arch = self.boot_id().arch_family();
         self.mem.v3 =
             arch.map(|f| f.mmu_format()) == Some(nv_rs_core::gpu::chip_arch::MmuFormat::Ver3);
