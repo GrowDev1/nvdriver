@@ -2315,6 +2315,7 @@ fn sync_hwmon_from_gsp_reply(node: &mut Node, gpu_id: u32, cmd: u32, params: &[u
             if let Some(khz) = mclk {
                 if let Some(f) = node.gpus.facts_mut(gpu_id) {
                     f.live_mclk_khz = khz;
+                    f.live_mclk_observed = true;
                 }
                 if khz >= 1000 {
                     sample.mem_mhz = khz / 1000;
@@ -2797,7 +2798,7 @@ fn map_dma_ga10x_no_flush(
     if pages_n == 0 {
         return Ok(None);
     }
-    let resolve_kind = |default_kind: u8| -> u8 {
+    let resolve_kind = |default_kind: u8, is_sysmem: bool| -> u8 {
         let raw_kind = if (flags & 0x0008_0000) != 0 {
             kind_override as u8
         } else if (flags & 0x8) != 0 {
@@ -2805,17 +2806,24 @@ fn map_dma_ga10x_no_flush(
         } else {
             default_kind
         };
-        match raw_kind {
+        let mapped = match raw_kind {
             0xfe => 0x06,
             0xca => 0x0f,
             k => k,
+        };
+        if nv_rs_core::rmapi::memory::is_turing_compressible_kind(mapped)
+            && (is_sysmem || !nv_rs_core::rmapi::memory::is_turing_compressible_kind(default_kind))
+        {
+            nv_rs_core::rmapi::memory::turing_uncompressed_kind(mapped)
+        } else {
+            mapped
         }
     };
     let mut mapped_pages = 0u64;
     let mut attempted_pages = 0u64;
     let res: Result<(), u32> = match mem.backing {
         nv_rs_core::rmapi::memory::Backing::Video { pte_kind, .. } => {
-            let kind = resolve_kind(pte_kind);
+            let kind = resolve_kind(pte_kind, false);
             let visit_res = node.classes.memory.visit_video_range(
                 &mem,
                 aligned_off,
@@ -2840,7 +2848,7 @@ fn map_dma_ga10x_no_flush(
         }
         nv_rs_core::rmapi::memory::Backing::System { pages, .. }
         | nv_rs_core::rmapi::memory::Backing::UserPages { pages, .. } => {
-            let kind = resolve_kind(0);
+            let kind = resolve_kind(0, true);
             let start_pg = aligned_off >> 12;
             let mut batch = core::mem::MaybeUninit::<[u64; 64]>::uninit();
             let mut r = Ok(());
@@ -4258,13 +4266,6 @@ fn channel(
         g, client, parent, object, class, p, userd_pa, err_pa, err_token, err_off, err_size,
         err_vram, err_mem,
     )
-}
-
-fn device_of(client: u32, gpu: u32) -> Option<u32> {
-    table()
-        .iter()
-        .find(|m| m.used && m.client == client && m.class == 0x80 && m.gpu == gpu)
-        .map(|m| m.object)
 }
 
 /// Display DMA/PIO channel classes requiring `0x2080_0a58` (`INTERNAL_DISPLAY_CHANNEL_PUSHBUFFER`)
