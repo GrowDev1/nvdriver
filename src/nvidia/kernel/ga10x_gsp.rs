@@ -2080,12 +2080,59 @@ impl Ga10xGsp {
             return Err((ENODEV, false));
         }
         let tx_len = tx_len.min(buf.len());
+        if tx_len > fw::max_rpc_payload(RPC_ABI) {
+            return self.rpc_large(function, buf, tx_len);
+        }
         let seq = self.rpc_seq;
         self.rpc_seq = self.rpc_seq.wrapping_add(1);
         self.push(function, &buf[..tx_len], seq)
             .map_err(|e| (e, false))?;
         self.wait(function, seq, buf, RPC_TIMEOUT_MS)
             .map_err(|e| (e, true))
+    }
+
+    /// A request longer than one element, sent as stock rpc.c `_issueRpcLarge` sends it: the first record
+    /// carries `function`, the rest are `CONTINUATION_RECORD`s, and each record takes its own sequence.
+    /// GSP-RM replies with as many records at the same sequences; their payloads are joined in `buf`.
+    #[inline(never)]
+    fn rpc_large(
+        &mut self,
+        function: u32,
+        buf: &mut [u8],
+        tx_len: usize,
+    ) -> Result<(u32, usize), (i32, bool)> {
+        let cont = nv_rs_core::gpu::gsp_rpc::func::CONTINUATION_RECORD;
+        let records = fw::rpc_records(tx_len, RPC_ABI);
+        let first = self.rpc_seq;
+        for k in 0..records {
+            let span = fw::rpc_record_span(tx_len, k, RPC_ABI);
+            let f = if k == 0 { function } else { cont };
+            let seq = self.rpc_seq;
+            self.rpc_seq = self.rpc_seq.wrapping_add(1);
+            self.push(f, &buf[span], seq).map_err(|e| (e, k > 0))?;
+        }
+        let mut got = 0usize;
+        let mut result = 0u32;
+        for k in 0..records {
+            let f = if k == 0 { function } else { cont };
+            let seq = first.wrapping_add(k as u32);
+            match self.wait(f, seq, &mut buf[got..], RPC_TIMEOUT_MS) {
+                Ok((res, n)) => {
+                    if k == 0 {
+                        result = res;
+                    }
+                    got += n.min(buf.len() - got);
+                }
+                Err(e) => {
+                    // the records still to come are dropped when they arrive
+                    for j in k + 1..records {
+                        self.mark_stale(cont, first.wrapping_add(j as u32));
+                    }
+                    return Err((e, true));
+                }
+            }
+        }
+        Ok((result, got))
     }
 
     /// Whether the DMA context is closed: GSP-RM and the falcons are stopped and their system memory freed.

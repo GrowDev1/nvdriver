@@ -1254,6 +1254,23 @@ pub const fn max_rpc_payload(abi: GspAbiVersion) -> usize {
     MAX_ELEMENT_BYTES - element_header_bytes(abi) - RPC_HEADER_BYTES
 }
 
+/// Records of one RPC with a `len`-byte payload, as stock rpc.c `_issueRpcLarge` splits it: one per
+/// [`max_rpc_payload`] bytes, at least one. Records after the first are `CONTINUATION_RECORD`s.
+pub const fn rpc_records(len: usize, abi: GspAbiVersion) -> usize {
+    if len == 0 {
+        1
+    } else {
+        len.div_ceil(max_rpc_payload(abi))
+    }
+}
+
+/// The payload bytes of record `k` of [`rpc_records`].
+pub fn rpc_record_span(len: usize, k: usize, abi: GspAbiVersion) -> core::ops::Range<usize> {
+    let max = max_rpc_payload(abi);
+    let start = (k * max).min(len);
+    start..(start + max).min(len)
+}
+
 /// Builds one command-queue element for `abi`, zeroing the bytes it uses.
 ///
 /// R580: element header + RPC header + payload, page padded, XOR checksummed ([`frame_element`]).
@@ -3093,5 +3110,50 @@ mod tests {
         // Short buffers rejected.
         assert_eq!(translate_perf_boost_2x(&req[..4], &mut out), Err(0x1f));
         assert_eq!(translate_perf_boost_2x(&req, &mut out[..4]), Err(0x1f));
+    }
+
+    #[test]
+    fn ga10x_large_controls_go_as_continuation_records() {
+        // A control larger than one queue element goes as several records (rpc.c _issueRpcLarge): the first
+        // carries the function, the rest are CONTINUATION_RECORD, one RPC sequence each. The reply comes back
+        // the same way. 0x2080e0af (80904 B, `nvidia-smi -lgc`) needs two records.
+        let abi = GspAbiVersion::R580;
+        let max = max_rpc_payload(abi);
+        assert_eq!(
+            max + RPC_HEADER_BYTES,
+            super::super::gsp_rpc::RPC_MAX_LENGTH
+        );
+        let hdr = super::super::gsp_rpc::RM_CONTROL_HEADER_BYTES;
+        let len = hdr + 80904;
+        assert_eq!(rpc_records(len, abi), 2);
+        assert_eq!(rpc_record_span(len, 0, abi), 0..max);
+        assert_eq!(rpc_record_span(len, 1, abi), max..len);
+        assert_eq!(rpc_records(0, abi), 1);
+        assert_eq!(rpc_record_span(0, 0, abi), 0..0);
+        assert_eq!(rpc_records(max, abi), 1);
+        assert_eq!(rpc_records(max + 1, abi), 2);
+
+        // The kernel RPC scratch holds two elements.
+        let glue = include_str!("../../kernel/ga10x.rs");
+        assert!(glue.contains("const SCRATCH_BYTES: usize = 2 * fw::MAX_ELEMENT_BYTES;"));
+        let gsp = include_str!("../../kernel/ga10x_gsp.rs");
+        assert!(gsp.contains("return self.rpc_large(function, buf, tx_len);"));
+        assert!(gsp.contains("gsp_rpc::func::CONTINUATION_RECORD"));
+        assert!(gsp.contains("fw::rpc_record_span(tx_len, k, RPC_ABI)"));
+
+        // The controls `nvidia-smi` sends this way fit the scratch. The controls that do not fit still fail
+        // with EINVAL in the kernel and take the native answer; a new row that does not fit changes the count.
+        let scratch = 2 * MAX_ELEMENT_BYTES;
+        let methods = &crate::rmapi::control_table::METHODS;
+        for cmd in [0x2080_e0af_u32, 0x2080_a0a4] {
+            let m = methods.iter().find(|m| m.id == cmd).unwrap();
+            assert!(hdr + m.param_size as usize <= scratch, "{cmd:#x}");
+        }
+        let over: Vec<_> = methods
+            .iter()
+            .filter(|m| hdr + m.param_size as usize > scratch)
+            .collect();
+        assert_eq!(over.len(), 13);
+        assert_eq!(over.iter().filter(|m| m.flags & 0x40 != 0).count(), 12);
     }
 }
