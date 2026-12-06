@@ -2101,32 +2101,42 @@ impl Ga10xGsp {
         buf: &mut [u8],
         tx_len: usize,
     ) -> Result<(u32, usize), (i32, bool)> {
-        let cont = nv_rs_core::gpu::gsp_rpc::func::CONTINUATION_RECORD;
         let records = fw::rpc_records(tx_len, RPC_ABI);
         let first = self.rpc_seq;
         for k in 0..records {
+            let f = fw::rpc_record_function(function, k);
             let span = fw::rpc_record_span(tx_len, k, RPC_ABI);
-            let f = if k == 0 { function } else { cont };
             let seq = self.rpc_seq;
             self.rpc_seq = self.rpc_seq.wrapping_add(1);
-            self.push(f, &buf[span], seq).map_err(|e| (e, k > 0))?;
+            if let Err(e) = self.push(f, &buf[span], seq) {
+                for j in fw::rpc_large_dropped(records, k, false) {
+                    self.mark_stale(
+                        fw::rpc_record_function(function, j),
+                        first.wrapping_add(j as u32),
+                    );
+                }
+                return Err((e, k > 0));
+            }
         }
         let mut got = 0usize;
         let mut result = 0u32;
         for k in 0..records {
-            let f = if k == 0 { function } else { cont };
+            let f = fw::rpc_record_function(function, k);
             let seq = first.wrapping_add(k as u32);
-            match self.wait(f, seq, &mut buf[got..], RPC_TIMEOUT_MS) {
+            let slot = fw::rpc_reply_slot(buf.len(), got);
+            match self.wait(f, seq, &mut buf[slot], RPC_TIMEOUT_MS) {
                 Ok((res, n)) => {
                     if k == 0 {
                         result = res;
                     }
-                    got += n.min(buf.len() - got);
+                    got = fw::rpc_reply_joined(buf.len(), got, n);
                 }
                 Err(e) => {
-                    // the records still to come are dropped when they arrive
-                    for j in k + 1..records {
-                        self.mark_stale(cont, first.wrapping_add(j as u32));
+                    for j in fw::rpc_large_dropped(records, k, true) {
+                        self.mark_stale(
+                            fw::rpc_record_function(function, j),
+                            first.wrapping_add(j as u32),
+                        );
                     }
                     return Err((e, true));
                 }

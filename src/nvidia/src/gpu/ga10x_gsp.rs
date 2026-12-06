@@ -1271,6 +1271,34 @@ pub fn rpc_record_span(len: usize, k: usize, abi: GspAbiVersion) -> core::ops::R
     start..(start + max).min(len)
 }
 
+/// Function id of record `k` of [`rpc_records`]: `function` for the first, `CONTINUATION_RECORD` after it.
+pub const fn rpc_record_function(function: u32, k: usize) -> u32 {
+    if k == 0 {
+        function
+    } else {
+        super::gsp_rpc::func::CONTINUATION_RECORD
+    }
+}
+
+/// Where reply record lands in a `buf_len`-byte reply buffer with `got` bytes already joined.
+pub fn rpc_reply_slot(buf_len: usize, got: usize) -> core::ops::Range<usize> {
+    got.min(buf_len)..buf_len
+}
+
+/// Joined length after a reply record of `n` bytes lands at `got`.
+pub fn rpc_reply_joined(buf_len: usize, got: usize, n: usize) -> usize {
+    got.min(buf_len).saturating_add(n).min(buf_len)
+}
+
+/// Records on the queue whose replies are no longer waited for when the send stops at record `k`.
+pub fn rpc_large_dropped(records: usize, k: usize, pushed: bool) -> core::ops::Range<usize> {
+    if pushed {
+        k.saturating_add(1).min(records)..records
+    } else {
+        0..k.min(records)
+    }
+}
+
 /// Builds one command-queue element for `abi`, zeroing the bytes it uses.
 ///
 /// R580: element header + RPC header + payload, page padded, XOR checksummed ([`frame_element`]).
@@ -3113,6 +3141,55 @@ mod tests {
     }
 
     #[test]
+    fn ga10x_large_rpc_records_and_reply_join() {
+        const F: u32 = 0x2080_0001;
+        let cont = super::super::gsp_rpc::func::CONTINUATION_RECORD;
+
+        assert_eq!(rpc_record_function(F, 0), F);
+        assert_eq!(rpc_record_function(F, 1), cont);
+        assert_eq!(rpc_record_function(F, 2), cont);
+
+        assert_eq!(rpc_reply_slot(100, 0), 0..100);
+        assert_eq!(rpc_reply_slot(100, 40), 40..100);
+        assert_eq!(rpc_reply_slot(100, 140), 100..100);
+
+        assert_eq!(rpc_reply_joined(100, 40, 30), 70);
+        assert_eq!(rpc_reply_joined(100, 90, 30), 100);
+
+        let mut buf = [0u8; 10];
+        let replies = [&[1u8, 2, 3, 4][..], &[5u8, 6, 7][..]];
+        let mut got = 0usize;
+        for rec in replies {
+            let slot = rpc_reply_slot(buf.len(), got);
+            let copy = rec.len().min(slot.len());
+            buf[slot.start..slot.start + copy].copy_from_slice(&rec[..copy]);
+            got = rpc_reply_joined(buf.len(), got, rec.len());
+        }
+        assert_eq!(buf, [1, 2, 3, 4, 5, 6, 7, 0, 0, 0]);
+        assert_eq!(got, 7);
+
+        let first = u32::MAX;
+        let records: Vec<_> = (0..3usize)
+            .map(|k| (rpc_record_function(F, k), first.wrapping_add(k as u32)))
+            .collect();
+        assert_eq!(records[2].1, 1);
+
+        assert!(rpc_large_dropped(3, 0, false).is_empty());
+        assert_eq!(rpc_large_dropped(3, 2, false), 0..2);
+        assert_eq!(rpc_large_dropped(3, 1, false), 0..1);
+        assert_eq!(rpc_large_dropped(3, 0, true), 1..3);
+        assert!(rpc_large_dropped(3, 2, true).is_empty());
+
+        let dropped_pairs: Vec<_> = rpc_large_dropped(3, 2, false)
+            .map(|j| (rpc_record_function(F, j), first.wrapping_add(j as u32)))
+            .collect();
+        assert_eq!(
+            dropped_pairs,
+            vec![(F, first), (cont, first.wrapping_add(1))]
+        );
+    }
+
+    #[test]
     fn ga10x_large_controls_go_as_continuation_records() {
         // A control larger than one queue element goes as several records (rpc.c _issueRpcLarge): the first
         // carries the function, the rest are CONTINUATION_RECORD, one RPC sequence each. The reply comes back
@@ -3138,7 +3215,11 @@ mod tests {
         assert!(glue.contains("const SCRATCH_BYTES: usize = 2 * fw::MAX_ELEMENT_BYTES;"));
         let gsp = include_str!("../../kernel/ga10x_gsp.rs");
         assert!(gsp.contains("return self.rpc_large(function, buf, tx_len);"));
-        assert!(gsp.contains("gsp_rpc::func::CONTINUATION_RECORD"));
+        assert!(gsp.contains("fw::rpc_record_function("));
+        assert!(gsp.contains("fw::rpc_reply_slot("));
+        assert!(gsp.contains("fw::rpc_reply_joined("));
+        assert!(gsp.contains("fw::rpc_large_dropped(records, k, false)"));
+        assert!(gsp.contains("fw::rpc_large_dropped(records, k, true)"));
         assert!(gsp.contains("fw::rpc_record_span(tx_len, k, RPC_ABI)"));
 
         // The controls `nvidia-smi` sends this way fit the scratch. The controls that do not fit still fail
