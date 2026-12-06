@@ -1611,6 +1611,7 @@ pub const HSHUB_GET_NUM_UNITS: u32 = 0x2080_0a8b;
 pub fn ga100_pce_lce_map(hub: &[u8], num_hshubs: u32, gen4: bool, out: &mut [u8]) -> Result<u32> {
     const NONE: u32 = 0xf;
     const PCES: usize = 18; // NV_CE_PCE2LCE_CONFIG__SIZE_1 (ga100 dev_ce.h)
+    const PCE_MASK: u32 = (1 << PCES) - 1; // a reply bit at or above PCES names no PCE
     if hub.len() < CE_HUB_PCE_V2_BYTES || out.len() < CE_PCE_LCE_V2_BYTES {
         return Err(Error::Truncated);
     }
@@ -1623,19 +1624,20 @@ pub fn ga100_pce_lce_map(hub: &[u8], num_hshubs: u32, gen4: bool, out: &mut [u8]
         }
     };
     let bit = |i: u32| 1u32.wrapping_shl(i);
-    let fb = rd32(hub, 0x80)?;
+    let fb = rd32(hub, 0x80)? & PCE_MASK;
     let mut map = [NONE; 32];
     let mut taken = 0u32;
     // A. sysmem over PCIe: the FBHUB PCEs to LCE 2, 3 (NV_CE_SYS_ALLOWED_LCE_MASK)
     let mut expose = 0x0cu32;
     let (mut lces, mut f) = (0x0cu32, fb);
-    while f != 0 {
+    // When no LCE remains, the remaining PCEs keep NONE in the 4-bit PCE2LCE field.
+    while f != 0 && lces != 0 {
         map[low(f) as usize] = low(lces);
         f &= f - 1;
         lces &= lces.wrapping_sub(1);
     }
     // B. no peer: the first even async LCE (4) on NV_CE_NUM_DEFAULT_PCES = 2 PCEs of hub 0
-    let h0 = rd32(hub, 0)?;
+    let h0 = rd32(hub, 0)? & PCE_MASK;
     for _ in 0..2 {
         let p = low(h0 & !taken);
         taken |= bit(p);
@@ -1658,7 +1660,7 @@ pub fn ga100_pce_lce_map(hub: &[u8], num_hshubs: u32, gen4: bool, out: &mut [u8]
             *g = 1 << 30 | (l & 0xf);
             if gen4 && bit(l) & 0x8 != 0 {
                 for h in 0..num_hshubs.min(32) as usize {
-                    let free = rd32(hub, 4 * h)? & !taken;
+                    let free = rd32(hub, 4 * h)? & PCE_MASK & !taken;
                     if free != 0 {
                         let q = low(free);
                         taken |= bit(q);
@@ -4478,5 +4480,77 @@ mod tests {
         assert!(glue.contains("self.rm_control(c, s, fw::CE_UPDATE_PCE_LCE_V2, upd)"));
         assert!(glue.contains("self.ce_pce_lce_update();"));
         assert!(glue.contains("self.mem.ce_class_db = ga100"));
+    }
+
+    #[test]
+    fn ga100_pce_lce_map_takes_all_ones_reply_masks() {
+        let check = |hub: &[u8], num_hshubs, gen4| {
+            let mut out = [0xff; CE_PCE_LCE_V2_BYTES];
+            if ga100_pce_lce_map(hub, num_hshubs, gen4, &mut out).is_ok() {
+                for i in 0..32 {
+                    let lce = rd32(&out, 4 * i).unwrap();
+                    assert!(lce <= 0xf);
+                    if i >= 18 {
+                        assert_eq!(lce, 0xf);
+                    }
+                }
+            }
+        };
+
+        let mut hub = [0u8; CE_HUB_PCE_V2_BYTES];
+        wr32(&mut hub, 0x80, u32::MAX).unwrap();
+        wr32(&mut hub, 0, 0x00ff).unwrap();
+        wr32(&mut hub, 4, 0xff00).unwrap();
+        check(&hub, 2, true);
+
+        for i in 0..32 {
+            wr32(&mut hub, 4 * i, u32::MAX).unwrap();
+        }
+        check(&hub, 32, true);
+        check(&hub, 32, false);
+    }
+
+    #[test]
+    fn ga100_pce_lce_map_gives_none_to_fbhub_pces_with_no_lce() {
+        let mut hub = [0u8; CE_HUB_PCE_V2_BYTES];
+        wr32(&mut hub, 0, 0x00ff).unwrap();
+        wr32(&mut hub, 4, 0x7f00).unwrap();
+        wr32(&mut hub, 0x80, 0x3_8000).unwrap();
+        let mut out = [0u8; CE_PCE_LCE_V2_BYTES];
+        assert_eq!(ga100_pce_lce_map(&hub, 2, false, &mut out), Ok(0x1f));
+        assert_eq!(rd32(&out, 4 * 15).unwrap(), 2);
+        assert_eq!(rd32(&out, 4 * 16).unwrap(), 3);
+        assert_eq!(rd32(&out, 4 * 17).unwrap(), 0xf);
+        assert_eq!(rd32(&out, 0).unwrap(), 4);
+        assert_eq!(rd32(&out, 4).unwrap(), 4);
+        assert_eq!(rd32(&out, 0x80).unwrap(), 0x4000_0002);
+        assert_eq!(rd32(&out, 0x84).unwrap(), 0x4000_0003);
+    }
+
+    #[test]
+    fn ga100_ce_map_doc_has_no_unsourced_channel_count() {
+        // The boot map's effect on CUDA channels has no source, so the doc states only what the map changes.
+        let glue = include_str!("../../kernel/ga10x.rs");
+        assert!(!glue.contains("more channels per process"));
+        assert!(!glue.contains("16 more channels"));
+    }
+
+    #[test]
+    fn ga100_pce_lce_map_moves_lce3_only_to_a_real_hshub_pce() {
+        let mut hub = [0u8; CE_HUB_PCE_V2_BYTES];
+        wr32(&mut hub, 0, 0x3).unwrap();
+        wr32(&mut hub, 4, 0xfffc_0000).unwrap();
+        wr32(&mut hub, 0x80, 0x3_0000).unwrap();
+        let mut out = [0u8; CE_PCE_LCE_V2_BYTES];
+
+        // LCE 4 uses both hub 0 PCEs. Hub 1 has no physical PCE, so LCE 3 stays on FBHUB.
+        assert_eq!(ga100_pce_lce_map(&hub, 2, true, &mut out), Ok(0x1f));
+        assert_eq!(rd32(&out, 4 * 16).unwrap(), 2);
+        assert_eq!(rd32(&out, 4 * 17).unwrap(), 3);
+        assert_eq!(rd32(&out, 0).unwrap(), 4);
+        assert_eq!(rd32(&out, 4).unwrap(), 4);
+        for i in 18..32 {
+            assert_eq!(rd32(&out, 4 * i).unwrap(), 0xf);
+        }
     }
 }

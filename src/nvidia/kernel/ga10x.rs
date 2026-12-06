@@ -1519,7 +1519,7 @@ impl Ga10xGpu {
     }
     /// GA100: the PCE-LCE map NVIDIA's kernel side sends GSP-RM at load (`kceTopLevelPceLceMappingsUpdate_IMPL`,
     /// kernel_ce.c:708; [`fw::ga100_pce_lce_map`]), so GSP-RM exposes the copy engines stock exposes (LCE 0-4,
-    /// 3 async) and not its boot map (7 async LCEs of one PCE each, which made CUDA open 16 more channels per process).
+    /// 3 async) and not its boot map (7 async LCEs of one PCE each).
     /// The class DB sync after it gives the stubbed mask. A failure keeps the boot map.
     #[inline(never)]
     fn ce_pce_lce_update(&mut self) {
