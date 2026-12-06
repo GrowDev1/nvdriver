@@ -4602,8 +4602,8 @@ static long nv_rs_rmapi_ioctl(struct file *file, unsigned int command, unsigned 
             /* paramsSize (NVOS54 offset 24) shows a caller that sends another release's struct size. */
             if (st != 0 && cmd != 0x2080182a && cmd != 0x00de0001 &&
                 cmd != 0x2080a637 && cmd != 0x20808165)
-                pr_info_ratelimited("nvidia_rs: rt RM_CONTROL cmd=0x%x size=%u status=0x%x\n",
-                                    cmd, size, st);
+                pr_info_ratelimited("nvidia_rs: rt RM_CONTROL cmd=0x%x status=0x%x size=%u\n",
+                                    cmd, st, size);
         } else if (request.command == 0x4e && request.size >= 0x38) {
             u32 st = *(u32 *)(top + 40);
             if (st != 0)
