@@ -2436,7 +2436,11 @@ impl Ga10xGsp {
             fw::parse_booter(load)
                 .and(fw::parse_booter(unload))
                 .map_err(fw_errno)?;
-            return self.fwsec2_build(fw::FWSEC_CMD_SB, 2);
+            if self.fwsec_is_v2 {
+                return self.fwsec2_build(fw::FWSEC_CMD_SB, 2);
+            }
+            self.fwsec_build(fw::FWSEC_CMD_SB, 2)?;
+            return self.hs_patch(2);
         }
         if !self.is_fmc_boot() {
             self.booter_build(0)?;
