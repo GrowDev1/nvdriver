@@ -306,25 +306,17 @@ pub fn find_fwsec_for_arch(rom: &[u8], want_v2: bool) -> Result<VbiosFwsec> {
 }
 
 /// Selects the FWSEC descriptor for `family`, returning `(vbios_fwsec, is_v2)`:
-/// - Turing (`Tu10x` / `Tu11x`): V2 only.
-/// - `Ga100` (A100 PCIe 40 GB `#584`): V3 if present, otherwise falls back to V2
-///   (matching stock `kern_vbios.c:1067-1082` + `kgspExecuteHsFalcon_TU102` for `GA100`).
+/// - Turing falcons (`Tu10x`, `Tu11x` and `Ga100`, [`uses_tu_falcons`]): V2 only. `kgspExecuteHsFalcon_TU102`
+///   (580.178.04 `kernel_gsp_falcon_tu102.c`), the entry of all three in the HAL table, starts a V2 ucode through
+///   the generic bootloader (`BOOT_WITH_LOADER`) and answers `NV_ERR_NOT_SUPPORTED` for a V3 one (`BOOT_FROM_HS`,
+///   `s_vbiosFillFlcnUcodeFromDescV3`). A V3 entry is skipped, so a PROM with only V3 gives `NotFound`.
 /// - GA10x / AD10x+: V3 only (never selects V2 when a dual-descriptor VBIOS carries both).
 pub fn find_fwsec_for_family(
     rom: &[u8],
     family: GspFirmwareChipFamily,
 ) -> Result<(VbiosFwsec, bool)> {
-    if is_turing(family) {
-        return find_fwsec_for_arch(rom, true).map(|v| (v, true));
-    }
-    if family == GspFirmwareChipFamily::Ga100 {
-        return match find_fwsec_for_arch(rom, false) {
-            Ok(v) => Ok((v, false)),
-            Err(Error::NotFound) => find_fwsec_for_arch(rom, true).map(|v| (v, true)),
-            Err(e) => Err(e),
-        };
-    }
-    find_fwsec_for_arch(rom, false).map(|v| (v, false))
+    let v2 = uses_tu_falcons(family);
+    find_fwsec_for_arch(rom, v2).map(|v| (v, v2))
 }
 
 fn find_fwsec_inner(rom: &[u8], want_v2: Option<bool>) -> Result<VbiosFwsec> {
@@ -2255,8 +2247,46 @@ mod tests {
         assert_eq!(find_fwsec(&rom).unwrap().desc, 0x400);
     }
 
+    /// A Turing-falcon family (Turing, GA100) starts FWSEC only through the generic bootloader, which needs a V2
+    /// descriptor: `kgspExecuteHsFalcon_TU102` answers `NV_ERR_NOT_SUPPORTED` for a V3 (`BOOT_FROM_HS`) ucode. So
+    /// these families never select a V3 descriptor: not when the PROM has only V3, and not when V3 comes first.
     #[test]
-    fn find_fwsec_for_family_falls_back_to_v2_on_ga100_only() {
+    fn find_fwsec_for_family_never_selects_v3_on_tu_falcons() {
+        // V3 only: nothing these falcons can start
+        let rom = rom_with_fwsec();
+        for family in [
+            GspFirmwareChipFamily::Tu10x,
+            GspFirmwareChipFamily::Tu11x,
+            GspFirmwareChipFamily::Ga100,
+        ] {
+            assert!(uses_tu_falcons(family));
+            assert_eq!(
+                find_fwsec_for_family(&rom, family),
+                Err(Error::NotFound),
+                "{family:?}"
+            );
+        }
+        // V3 first, V2 second: the V2 entry is the one selected
+        let mut rom = rom_with_fwsec();
+        rom[0x303] = 2;
+        rom[0x30a] = 0x05;
+        wr32(&mut rom, 0x30c, 0x500).unwrap();
+        for (i, v) in V2.iter().enumerate() {
+            wr32(&mut rom, 0x500 + 4 * i, *v).unwrap();
+        }
+        for family in [GspFirmwareChipFamily::Tu10x, GspFirmwareChipFamily::Ga100] {
+            let (v, is_v2) = find_fwsec_for_family(&rom, family).unwrap();
+            assert!(is_v2, "{family:?}");
+            assert_eq!(v.desc, 0x500, "{family:?}");
+        }
+        // GA10x keeps V3
+        let (v, is_v2) = find_fwsec_for_family(&rom, GspFirmwareChipFamily::Ga10x).unwrap();
+        assert!(!is_v2);
+        assert_eq!(v.desc, 0x400);
+    }
+
+    #[test]
+    fn find_fwsec_for_family_selects_v2_on_tu_falcons_only() {
         let mut rom = rom_with_fwsec();
         rom[0x304] = 0x05;
         for (i, v) in V2.iter().enumerate() {

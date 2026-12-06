@@ -2436,11 +2436,14 @@ impl Ga10xGsp {
             fw::parse_booter(load)
                 .and(fw::parse_booter(unload))
                 .map_err(fw_errno)?;
-            if self.fwsec_is_v2 {
-                return self.fwsec2_build(fw::FWSEC_CMD_SB, 2);
+            // `tu_fwsec` starts FWSEC through the generic bootloader, which takes a V2 descriptor only (as
+            // `kgspExecuteHsFalcon_TU102`). `find_fwsec_for_family` selects only V2 for these families, so a V3
+            // descriptor here is a bug: refuse it at load, not at unload when FWSEC-SB must run.
+            if !self.fwsec_is_v2 {
+                self.error(b"FWSEC: V3 descriptor on Turing falcons\0", 0, 0, 0, 0);
+                return Err(EOPNOTSUPP);
             }
-            self.fwsec_build(fw::FWSEC_CMD_SB, 2)?;
-            return self.hs_patch(2);
+            return self.fwsec2_build(fw::FWSEC_CMD_SB, 2);
         }
         if !self.is_fmc_boot() {
             self.booter_build(0)?;
