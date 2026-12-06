@@ -2269,21 +2269,23 @@ impl Ga10xGsp {
     // ---- boot ----
     #[inline(never)]
     fn fwsec_frts(&mut self) -> Result<(), i32> {
-        if self.fw_family == nv_rs_core::gpu::gsp_boot::GspFirmwareChipFamily::Ga100 {
-            // `_nv041327rm`: GA100 has no VBIOS FRTS carveout (`frts_size == 0`). Booter Load comes next, so the
-            // unload path must run Booter Unload from here on.
-            self.frts_started = true;
-            return Ok(());
-        }
+        // A WPR2 that is up at entry is not from this attempt. Stop before `frts_started` is set, so the unload path
+        // runs no FWSEC-SB and no Booter Unload against it. GA100 runs no FWSEC-FRTS, but the same rule applies.
         if (self.rd(0x1f_a828) >> 4) != 0 {
             self.error(
-                b"WPR2 already up: not running FWSEC-FRTS (lo, hi)\0",
+                b"WPR2 already up: not running FWSEC-FRTS or Booter Load (lo, hi)\0",
                 u64::from(self.rd(0x1f_a824)),
                 u64::from(self.rd(0x1f_a828)),
                 0,
                 0,
             );
             return Err(EBUSY);
+        }
+        if self.fw_family == nv_rs_core::gpu::gsp_boot::GspFirmwareChipFamily::Ga100 {
+            // `_nv041327rm`: GA100 has no VBIOS FRTS carveout (`frts_size == 0`). Booter Load comes next, so the
+            // unload path must run Booter Unload from here on.
+            self.frts_started = true;
+            return Ok(());
         }
         if self.turing() {
             self.fwsec2_build(fw::FWSEC_CMD_FRTS, 3)?;
