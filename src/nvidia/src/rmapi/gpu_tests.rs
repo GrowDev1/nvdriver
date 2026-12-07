@@ -9005,6 +9005,41 @@ fn gp100_pcie_16gb_power_limits_are_125_to_250_w() {
     }
 }
 
+/// Only GSP-RM can apply a power limit on a GSP-RM GPU.
+#[test]
+fn gsp_rm_power_limit_set_is_not_accepted_locally() {
+    let request = |mw: u32| {
+        let mut req = std::vec![0u8; 12];
+        req[0] = 1;
+        req[1] = 0xfe;
+        req[4..8].copy_from_slice(&mw.to_le_bytes());
+        req
+    };
+    let set = CMD_PMGR_PWR_POLICY_IDX_LIMIT_ARB_INPUT_SET;
+    // A100 PCIe 40 GB (GA100) and RTX 4070 Laptop (AD106).
+    for (boot0, pci) in [(0x1700_00a1u32, 0x20f1_10deu32), (0x1960_00a1, 0x2860_10de)] {
+        let mut sub = Gp100Subdevice::with_chip(boot0, pci);
+        assert!(sub.facts().uses_gsp_rm());
+        let before = sub.facts().power_limit_mw;
+        for mw in [200_000u32, 300_000, 0xffff_ffff] {
+            assert_eq!(
+                sub.control(set, &mut request(mw)),
+                status::NOT_SUPPORTED.0,
+                "boot0 {boot0:#x}, {mw} mW"
+            );
+            assert_eq!(
+                sub.facts().power_limit_mw,
+                before,
+                "boot0 {boot0:#x}, {mw} mW"
+            );
+        }
+    }
+    // Pre-GSP GV100 keeps the native set.
+    let mut gv100 = Gp100Subdevice::with_chip(0x1400_00a1, 0x1db5_10de);
+    assert_eq!(gv100.control(set, &mut request(200_000)), 0);
+    assert_eq!(gv100.facts().power_limit_mw, 200_000);
+}
+
 /// Runs `cmd` on a fresh subdevice of a GPU with the given `PMC_BOOT_0` and PCI device id,
 /// with a caller-filled parameter block, and returns `(status, reply)`.
 fn subdevice_control_on(boot0: u32, device_id: u16, cmd: u32, params: Vec<u8>) -> (u32, Vec<u8>) {
