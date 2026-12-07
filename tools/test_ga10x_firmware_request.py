@@ -523,6 +523,7 @@ mod attach {
             match reg {
                 0 => 0x1700_00a1,
                 0xa00 => 0x1700_0000,
+                0x1f_a824 => 0,
                 0x1f_a828 => unsafe { (*self.0.cast::<Device>()).wpr2_hi },
                 _ => panic!("unexpected register {reg:#x}"),
             }

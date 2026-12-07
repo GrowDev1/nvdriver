@@ -3477,6 +3477,14 @@ pub(crate) fn boot(pci: *mut c_void) -> Result<Heap<Ga10xGsp>, (i32, bool, u32)>
     let boot_id = nv_rs_core::gpu::chip_arch::BootId::from_pmc_boot(g.regs.rd(0), g.regs.rd(0xa00));
     let family = GspFirmwareChipFamily::from_boot_id(&boot_id);
     if fw::uses_tu_falcons(family) && (g.rd(0x1f_a828) >> 4) != 0 {
+        error(
+            pci,
+            b"WPR2 already up at attach: refusing before DMA setup (lo, hi)\0",
+            u64::from(g.rd(0x1f_a824)),
+            u64::from(g.rd(0x1f_a828)),
+            0,
+            0,
+        );
         return Err((EBUSY, false, 0));
     }
     // GA10x addresses 47 bits. nvdriver's probe holds the device at 32 bits for its lifetime: widen the streaming
