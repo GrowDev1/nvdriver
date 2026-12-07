@@ -503,7 +503,7 @@ pub(crate) struct Ga10xGsp {
     rpc_seq: u32,
     seq_save: [u32; 8],
     /// (function, sequence) of requests whose replies were not waited for or timed out: dropped when they come.
-    stale: [(u32, u32); 8],
+    stale: [(u32, u32); fw::RPC_STALE_SLOTS],
     stale_next: usize,
     pub running: bool,
     pub in_lockdown: bool,
@@ -1839,6 +1839,39 @@ impl Ga10xGsp {
             }
         }
     }
+}
+
+impl fw::LargeRpcIo for Ga10xGsp {
+    fn take_seq(&mut self) -> u32 {
+        let s = self.rpc_seq;
+        self.rpc_seq = self.rpc_seq.wrapping_add(1);
+        s
+    }
+
+    fn push_record(
+        &mut self,
+        function: u32,
+        payload: &[u8],
+        seq: u32,
+    ) -> core::result::Result<(), i32> {
+        Ga10xGsp::push(self, function, payload, seq)
+    }
+
+    fn wait_record(
+        &mut self,
+        function: u32,
+        seq: u32,
+        rx: &mut [u8],
+    ) -> core::result::Result<(u32, usize), i32> {
+        Ga10xGsp::wait(self, function, seq, rx, RPC_TIMEOUT_MS)
+    }
+
+    fn mark_stale_record(&mut self, function: u32, seq: u32) {
+        Ga10xGsp::mark_stale(self, function, seq);
+    }
+}
+
+impl Ga10xGsp {
     #[inline(never)]
     fn event(&mut self, m: &fw::RpcReply) -> Result<(), i32> {
         let n = m.payload_len();
@@ -2093,7 +2126,6 @@ impl Ga10xGsp {
 
     /// A request longer than one element, sent as stock rpc.c `_issueRpcLarge` sends it: the first record
     /// carries `function`, the rest are `CONTINUATION_RECORD`s, and each record takes its own sequence.
-    /// GSP-RM replies with as many records at the same sequences; their payloads are joined in `buf`.
     #[inline(never)]
     fn rpc_large(
         &mut self,
@@ -2101,48 +2133,21 @@ impl Ga10xGsp {
         buf: &mut [u8],
         tx_len: usize,
     ) -> Result<(u32, usize), (i32, bool)> {
-        let records = fw::rpc_records(tx_len, RPC_ABI);
-        let first = self.rpc_seq;
-        for k in 0..records {
-            let f = fw::rpc_record_function(function, k);
-            let span = fw::rpc_record_span(tx_len, k, RPC_ABI);
-            let seq = self.rpc_seq;
-            self.rpc_seq = self.rpc_seq.wrapping_add(1);
-            if let Err(e) = self.push(f, &buf[span], seq) {
-                for j in fw::rpc_large_dropped(records, k, false) {
-                    self.mark_stale(
-                        fw::rpc_record_function(function, j),
-                        first.wrapping_add(j as u32),
-                    );
-                }
-                return Err((e, k > 0));
+        fw::rpc_large(self, function, buf, tx_len, RPC_ABI).map_err(|e| match e {
+            fw::LargeRpcErr::TooLarge => (E2BIG, false),
+            fw::LargeRpcErr::Push(e, pushed) => (e, pushed),
+            fw::LargeRpcErr::Wait(e) => (e, true),
+            fw::LargeRpcErr::Overflow => {
+                self.error(
+                    b"rpc: large reply does not fit the buffer (fn, len)\0",
+                    u64::from(function),
+                    tx_len as u64,
+                    0,
+                    0,
+                );
+                (EIO, true)
             }
-        }
-        let mut got = 0usize;
-        let mut result = 0u32;
-        for k in 0..records {
-            let f = fw::rpc_record_function(function, k);
-            let seq = first.wrapping_add(k as u32);
-            let slot = fw::rpc_reply_slot(buf.len(), got);
-            match self.wait(f, seq, &mut buf[slot], RPC_TIMEOUT_MS) {
-                Ok((res, n)) => {
-                    if k == 0 {
-                        result = res;
-                    }
-                    got = fw::rpc_reply_joined(buf.len(), got, n);
-                }
-                Err(e) => {
-                    for j in fw::rpc_large_dropped(records, k, true) {
-                        self.mark_stale(
-                            fw::rpc_record_function(function, j),
-                            first.wrapping_add(j as u32),
-                        );
-                    }
-                    return Err((e, true));
-                }
-            }
-        }
-        Ok((result, got))
+        })
     }
 
     /// Whether the DMA context is closed: GSP-RM and the falcons are stopped and their system memory freed.
