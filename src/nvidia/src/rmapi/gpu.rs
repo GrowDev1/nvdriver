@@ -10509,7 +10509,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                     0x0000_0200 => 0, // MID_POINT / NOMINAL
                     0x0001_0000 => 1, // CUDA_MAX (arch boost clock)
                     0x0000_0800 => 2, // FULL_DEFLECTION / BASE (arch base clock)
-                    0x0000_0400 => 3, // INFLECTION0 / BOOST (arch boost clock)
+                    0x0000_0400 => 3, // INFLECTION0 / BOOST (VBIOS TURBO_BOOST clock)
                     0x0000_0001 | 0x0000_0002 | 0x0000_0004 | 0x0000_0008 | 0x0000_0010
                     | 0x0000_0020 | 0x0000_0040 | 0x0000_0080 | 0x0000_0100 | 0x0000_1000
                     | 0x0000_2000 | 0x0000_4000 | 0x0000_8000 | 0x0002_0000 | 0x0004_0000
