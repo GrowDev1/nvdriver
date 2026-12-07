@@ -21,6 +21,7 @@ use crate::rmapi::memory::{self, Backing, MappingContext, NoOs, OsMemory};
 use crate::rmapi::providers::class_db::{self, DisplayFuse};
 use crate::rmapi::providers::kernel_ce::{self, CeMapping};
 use crate::rmapi::r620_translate;
+use crate::rmapi::rusd;
 use crate::rmapi::server::{self, Alloc, Caller, Control, ControlPlan, NoObjects, Server};
 use crate::rmapi::slab::{DefaultAlloc, RmAlloc, Slab};
 use crate::rmapi::status;
@@ -175,6 +176,8 @@ struct ExportedObject {
     high_priority: bool,
     entry: crate::rmapi::gpu::Entry,
     mem: Option<memory::Object>,
+    /// The export's own reference to an RUSD object (`rusd::Table::add_export_ref`).
+    rusd_ref: Option<(u32, u32)>,
 }
 
 /// One GPU a `/dev/nvidiactl` file attached (`NV_ESC_ATTACH_GPUS_TO_FD`), by GPU ID (not by instance, which a later
@@ -1131,6 +1134,15 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 return status::INSUFFICIENT_RESOURCES;
             }
         }
+        // a copy of a 0xde object is another reference to it (its controls act on the same poll state)
+        let st = self
+            .classes
+            .rusd
+            .add_alias(src_client, src_handle, obj.client, obj.handle);
+        if st != status::OK {
+            rollback(self);
+            return st;
+        }
         if src_entry.kind == Kind::SemaphoreSurface && src_entry.instance != 0 {
             self.classes.inc_semsurf_ref(src_entry.instance);
         }
@@ -1298,12 +1310,19 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     });
                     return status::OK;
                 }
+                // An RUSD buffer (`MEMDESC_FLAGS_USER_READ_ONLY`) maps read-only whatever was asked
+                // (osapi.c `RmGetAllocPrivate`: `if (bReadOnlyMem) *pProtection = NV_PROTECT_READABLE`).
+                let protection = if self.classes.rusd.is_buffer(object.gpu, pages) {
+                    1
+                } else {
+                    memory::map_protection(flags)
+                };
                 let address = match os.user_map(
                     pages,
                     offset / 0x1000,
                     (offset % 0x1000) as u32,
                     length,
-                    memory::map_protection(flags),
+                    protection,
                 ) {
                     Ok(address) => address,
                     Err(status) => return status,
@@ -1319,7 +1338,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 };
                 let result = os.add_context(&MappingContext {
                     descriptor,
-                    protection: memory::map_protection(flags),
+                    protection,
                     pages,
                     page_index,
                     address,
@@ -1641,7 +1660,12 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         };
         let pte_adjust = eff_offset & 0xfff;
         let mem_off_aligned = eff_offset & !0xfff;
-        let Some(mem) = self.classes.memory.find(client, mem_h) else {
+        let Some(mem) = self
+            .classes
+            .memory
+            .find(client, mem_h)
+            .or_else(|| self.compute_mmio_object(client, handle, mem_h, dma_gpu))
+        else {
             return status::INVALID_OBJECT_HANDLE;
         };
         let (phys_gpu, size, backing) = (mem.gpu, mem.size, mem.backing);
@@ -1830,6 +1854,25 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 return status::INVALID_ARGUMENT;
             }
         }
+        let turing_plus = self
+            .gpus
+            .facts_mut(gpu)
+            .is_some_and(|f| !f.is_gv100() && f.arch()[0] >= 0x160);
+        // Checked before the VA reservation and the engine call: an empty backing (a compute
+        // object's MMIO page) only ever maps as its own SMSKED_MESSAGE kind.
+        if let Backing::Video { pte_kind, .. } = backing
+            && memory::backing_is_empty(backing)
+            && !memory::empty_backing_kind_ok(
+                turing_plus,
+                flags,
+                kind_override,
+                pte_kind,
+                virt_kind,
+            )
+        {
+            rollback_va_table(self);
+            return status::INVALID_ARGUMENT;
+        }
         if map_len_aligned != 0 {
             self.retry_overlapping_pending_dma_cleanups(
                 os,
@@ -1855,16 +1898,15 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 rollback_va_table(self);
                 return st;
             }
-            if !self.classes.memory.pin_export(phys_gpu, backing) {
+            // A zero-byte backing (a compute object's MMIO page) holds no memory to pin.
+            if !memory::backing_is_empty(backing)
+                && !self.classes.memory.pin_export(phys_gpu, backing)
+            {
                 self.classes.cancel_dma_map(client, dma, va_aligned);
                 rollback_va_table(self);
                 return status::INSUFFICIENT_RESOURCES;
             }
         }
-        let turing_plus = self
-            .gpus
-            .facts_mut(gpu)
-            .is_some_and(|f| !f.is_gv100() && f.arch()[0] >= 0x160);
         let plan = DmaMapExecPlan {
             client,
             dma,
@@ -1889,6 +1931,48 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             dma_va_slot,
         };
         self.finish_map_memory_dma(os, engine, top, &plan)
+    }
+
+    /// The stand-in memory object that lets `NV_ESC_RM_MAP_MEMORY_DMA` map a compute object
+    /// (`*_COMPUTE_A/B`, class `0x??c0` from Volta on), as `kgrobjSetComputeMmio` and
+    /// `kgrobjGetMemInterMapParams` (580.178.04 `kernel_graphics_object.c`) allow: one 4 KiB
+    /// page of kind SMSKED_MESSAGE whose address the GPU ignores. The object owns no video
+    /// memory, so its backing has zero bytes and nothing is pinned, scrubbed or released for
+    /// it. `None` for every other handle, which keeps `INVALID_OBJECT_HANDLE`.
+    pub fn compute_mmio_object(
+        &self,
+        client: u32,
+        handle: u32,
+        mem_h: u32,
+        dma_gpu: Option<u32>,
+    ) -> Option<memory::Object> {
+        if mem_h != handle {
+            return None;
+        }
+        let object = self.server.object(client, handle)?;
+        if !channel::is_compute_mmio_class(object.class) {
+            return None;
+        }
+        let gpu = dma_gpu.or_else(|| {
+            self.classes
+                .find(client, handle)
+                .and_then(|e| (e.gpu_id != 0).then_some(e.gpu_id))
+        })?;
+        Some(memory::Object {
+            client,
+            handle,
+            gpu,
+            size: memory::COMPUTE_MMIO_BYTES,
+            backing: Backing::Video {
+                offset: 0,
+                bytes: 0,
+                page: memory::COMPUTE_MMIO_BYTES,
+                pte_kind: memory::KIND_SMSKED_MESSAGE_VOLTA,
+                scatter_id: 0,
+            },
+            p2p: 0,
+            duped: true,
+        })
     }
 
     #[inline(never)]
@@ -2218,7 +2302,8 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                         plan.mem_off_aligned / 0x1000,
                         plan.map_len.div_ceil(0x1000),
                         pte_kind,
-                        read_only || shared,
+                        // shared pages and a GPU's RUSD buffer (written by GSP-RM) map read-only
+                        read_only || shared || self.classes.rusd.is_buffer(plan.mem.gpu, pages),
                         volatile,
                         plan.dma_sparse,
                     )
@@ -4899,13 +4984,15 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                         os_record = rec_os.serial;
                     }
                 }
-                let Some(cur) = self.classes.read_semsurf_value(&rec, index, os) else {
-                    return status::INVALID_STATE;
+                let cur = match self.classes.read_semsurf_value(&rec, index, os) {
+                    Ok(v) => v,
+                    Err(st) => return st,
                 };
                 if cur >= wait_val {
                     if new_val != 0 && new_val > cur {
-                        if !self.classes.write_semsurf_value(&rec, index, new_val, os) {
-                            return status::INVALID_STATE;
+                        if let Err(st) = self.classes.write_semsurf_value(&rec, index, new_val, os)
+                        {
+                            return st;
                         }
                     }
                     // Match 580.178.04 `semsurfCtrlCmdRegisterWaiter_IMPL` (`0x26c4ca..0x26c4d9`):
@@ -4930,12 +5017,9 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     callback_arg,
                     os_record,
                     order: 0,
+                    threshold_pending: false,
                 };
-                if !self.classes.add_semsurf_waiter(waiter) {
-                    return status::NO_MEMORY;
-                }
-                self.classes.update_semsurf_threshold(&rec, index, os);
-                status::OK
+                self.classes.register_semsurf_waiter(&rec, waiter, os)
             }
             // NV_SEMAPHORE_SURFACE_CTRL_CMD_SET_VALUE (16 B):
             // +0x00 index (u64), +0x08 newValue (u64).
@@ -4948,8 +5032,8 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 if index >= slot_count {
                     return NvStatus(0x2c); // NV_ERR_OUT_OF_RANGE
                 }
-                if !self.classes.write_semsurf_value(&rec, index, new_val, os) {
-                    return status::INVALID_STATE;
+                if let Err(st) = self.classes.write_semsurf_value(&rec, index, new_val, os) {
+                    return st;
                 }
                 status::OK
             }
@@ -5106,10 +5190,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         }
         let _ = self.classes.remove_entry(client, object);
         if let Some(mem) = self.classes.memory.remove(client, object) {
-            if !self.classes.memory.has_backing_ref(mem.gpu, mem.backing) {
-                self.classes.memory.release_video_scatter(mem.backing);
-                memory::release(&mem, os);
-            }
+            self.classes.release_unreferenced(&mem, os);
         }
     }
 
@@ -5351,6 +5432,10 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         backing: Backing,
     ) {
         classes.memory.unpin_export(gpu, backing);
+        // a GPU's RUSD buffer is only freed by `rusd_release`
+        if matches!(backing, Backing::System { pages, .. } if classes.rusd.is_buffer(gpu, pages)) {
+            return;
+        }
         if !classes.memory.has_backing_ref(gpu, backing) {
             if let Backing::Video {
                 offset,
@@ -5388,6 +5473,9 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         engine: &mut dyn Engine,
         exp: &ExportedObject,
     ) {
+        if let Some((c, h)) = exp.rusd_ref {
+            classes.rusd.remove_object(c, h);
+        }
         if let Some(ref mem) = exp.mem {
             Self::unpin_and_release_backing_raw(
                 classes,
@@ -5437,6 +5525,17 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 return status::INSUFFICIENT_RESOURCES;
             }
         }
+        let rusd_ref = match self.classes.rusd.add_export_ref(client, h_object) {
+            Ok(r) => r,
+            Err(st) => {
+                if let Some(mem_obj) = mem {
+                    self.classes
+                        .memory
+                        .unpin_export(mem_obj.gpu, mem_obj.backing);
+                }
+                return st;
+            }
+        };
         if let Some(ref old_exp) = self.exports.slots[slot_idx] {
             Self::release_exported_object(&mut self.classes, os, engine, old_exp);
         }
@@ -5448,6 +5547,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             high_priority,
             entry,
             mem,
+            rusd_ref,
         });
         status::OK
     }
@@ -5540,6 +5640,25 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 let _ = self.server.free(caller, obj.client, obj.handle, &mut bound);
                 return Err(status::INSUFFICIENT_RESOURCES);
             }
+        }
+        // an imported 0xde object is another reference to the exported one, as a `NV_ESC_RM_DUP_OBJECT` copy is,
+        // reached through the export's own reference (the exported handle may be gone or reused by now)
+        let st = match exp.rusd_ref {
+            Some((c, h)) => self.classes.rusd.add_alias(c, h, obj.client, obj.handle),
+            None => status::OK,
+        };
+        if st != status::OK {
+            let mut no_os = NoOs;
+            let mut no_eng = NoEngine;
+            let mut bound = Bound {
+                classes: &mut self.classes,
+                gpus: &mut self.gpus,
+                os: &mut no_os,
+                engine: &mut no_eng,
+                nested: &mut [],
+            };
+            let _ = self.server.free(caller, obj.client, obj.handle, &mut bound);
+            return Err(st);
         }
         if dup_entry.kind == Kind::SemaphoreSurface && dup_entry.instance != 0 {
             self.classes.inc_semsurf_ref(dup_entry.instance);
@@ -6145,6 +6264,56 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
     /// Frees the devices bound to `gpu_id` (the GPU is going away).
     pub fn detach(&mut self, gpu_id: u32) -> usize {
         self.detach_with(&mut NoOs, gpu_id)
+    }
+
+    /// `gpuCreateRusdMemory_IMPL`'s buffer for `gpu` (`rmapi::rusd`): one zeroed system-memory range GSP-RM and
+    /// userspace share without a sync (`OsMemory::alloc_shared_data`),
+    /// made once and kept while the GPU is listed (GSP-RM restarts relink the same buffer). `tesla` is the GPU's
+    /// `bIsTesla` branding, which sets the default poll interval.
+    pub fn rusd_buffer(
+        &mut self,
+        os: &mut dyn OsMemory,
+        gpu: u32,
+        tesla: bool,
+    ) -> Result<rusd::Buffer, NvStatus> {
+        if let Some(b) = self.classes.rusd.buffer(gpu) {
+            return Ok(b);
+        }
+        let pages = os.alloc_shared_data(gpu, rusd::shared_data_pages())?;
+        if let Err(st) = self.classes.rusd.add_buffer(gpu, pages, tesla) {
+            os.free_pages(gpu, pages, rusd::shared_data_pages(), true, 0);
+            return Err(st);
+        }
+        self.classes.rusd.buffer(gpu).ok_or(status::INVALID_STATE)
+    }
+
+    /// `gpuDestroyRusdMemory_IMPL`'s release, once the GPU goes and GSP-RM no longer writes the buffer
+    /// (`dma_stopped`). Pages a memory object or an export still names are released with the last of them; pages
+    /// GSP-RM may still write are retired and never released.
+    pub fn rusd_release(&mut self, os: &mut dyn OsMemory, gpu: u32, dma_stopped: bool) {
+        if !dma_stopped {
+            // GSP-RM may still write the pages: they stay out of every release path, retired, or (without room
+            // for that) as the GPU's live buffer, and the OS side never hands them back (module unload included)
+            if let Some(b) = self.classes.rusd.buffer(gpu) {
+                let _ = self.classes.rusd.retire_buffer(gpu);
+                os.abandon_pages(gpu, b.pages);
+            }
+            return;
+        }
+        let Some(b) = self.classes.rusd.take_buffer(gpu) else {
+            return;
+        };
+        let backing = Backing::System {
+            pages: b.pages,
+            contiguous: true,
+            cache: 0,
+            gpu_cacheable: false,
+            kernel_mapped: false,
+            shared: false,
+        };
+        if !self.classes.memory.has_backing_ref(gpu, backing) {
+            os.free_pages(gpu, b.pages, rusd::shared_data_pages(), true, 0);
+        }
     }
 
     /// [`Self::detach`] with the operating-system side of memory objects.
