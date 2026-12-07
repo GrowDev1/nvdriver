@@ -3474,6 +3474,11 @@ pub(crate) fn boot(pci: *mut c_void) -> Result<Heap<Ga10xGsp>, (i32, bool, u32)>
             0,
         );
     }
+    let boot_id = nv_rs_core::gpu::chip_arch::BootId::from_pmc_boot(g.regs.rd(0), g.regs.rd(0xa00));
+    let family = GspFirmwareChipFamily::from_boot_id(&boot_id);
+    if fw::uses_tu_falcons(family) && (g.rd(0x1f_a828) >> 4) != 0 {
+        return Err((EBUSY, false, 0));
+    }
     // GA10x addresses 47 bits. nvdriver's probe holds the device at 32 bits for its lifetime: widen the streaming
     // mask first, or the system memory of every client (mapped per page with the DMA API) would be bounced through
     // swiotlb. The coherent mask stays at the probe's width, so our own buffers come from below 4 GiB (a 47-bit context
@@ -3501,8 +3506,7 @@ pub(crate) fn boot(pci: *mut c_void) -> Result<Heap<Ga10xGsp>, (i32, bool, u32)>
     g.dma_open = true;
     // Turing turns bus mastering on only once FWSEC-FRTS is about to run (`fwsec_frts`), so a refusal before it
     // leaves the device as it was
-    let boot_id = nv_rs_core::gpu::chip_arch::BootId::from_pmc_boot(g.regs.rd(0), g.regs.rd(0xa00));
-    if !fw::is_turing(GspFirmwareChipFamily::from_boot_id(&boot_id)) {
+    if !fw::is_turing(family) {
         unsafe { nv_rs_pci_bus_master(pci, true) };
         g.bus_master = true;
     }
