@@ -1306,8 +1306,8 @@ pub enum LargeReply {
     Next(usize),
     /// The reply is complete with this many bytes.
     Done(usize),
-    /// The record does not fit the buffer.
-    Overflow,
+    /// The record does not fit the buffer: the reply bytes it needs (at most usize::MAX).
+    Overflow(usize),
 }
 
 /// Why a large RPC failed.
@@ -1319,8 +1319,8 @@ pub enum LargeRpcErr {
     Push(i32, bool),
     /// The wait for a reply record failed.
     Wait(i32),
-    /// A reply record does not fit the buffer.
-    Overflow,
+    /// A reply record does not fit the buffer: the reply bytes it needs.
+    Overflow(usize),
 }
 
 /// The transport a large RPC runs on.
@@ -1344,6 +1344,8 @@ pub trait LargeRpcIo {
     ) -> core::result::Result<(u32, usize), i32>;
     /// Marks (function, seq) stale so its reply is dropped when it comes.
     fn mark_stale_record(&mut self, function: u32, seq: u32);
+    /// Notes a reply that ended before tx_len bytes were joined (joined bytes, tx_len).
+    fn note_early_end(&mut self, function: u32, joined: usize, tx_len: usize);
 }
 
 /// Receive step of a large RPC, matching rpc.c `_issueRpcLarge`.
@@ -1358,7 +1360,7 @@ pub fn rpc_large_reply(
     abi: GspAbiVersion,
 ) -> LargeReply {
     let Some(joined) = got.checked_add(n).filter(|&j| j <= buf_len) else {
-        return LargeReply::Overflow;
+        return LargeReply::Overflow(got.saturating_add(n));
     };
     // Stock stops once joined bytes reach the request size; a short record also ends the reply.
     if joined >= tx_len || n < max_rpc_payload(abi) || k + 1 >= records {
@@ -1378,6 +1380,7 @@ pub fn rpc_large<T: LargeRpcIo>(
     tx_len: usize,
     abi: GspAbiVersion,
 ) -> core::result::Result<(u32, usize), LargeRpcErr> {
+    let tx_len = tx_len.min(buf.len());
     // rpc.c 2051-2126: one sequence per record, record 0 carries the function
     let records = rpc_records(tx_len, abi);
     if records > RPC_LARGE_MAX_RECORDS {
@@ -1418,6 +1421,9 @@ pub fn rpc_large<T: LargeRpcIo>(
                         k += 1;
                     }
                     LargeReply::Done(joined) => {
+                        if joined < tx_len {
+                            io.note_early_end(function, joined, tx_len);
+                        }
                         for j in rpc_large_dropped(records, k, true) {
                             io.mark_stale_record(
                                 rpc_record_function(function, j),
@@ -1426,14 +1432,14 @@ pub fn rpc_large<T: LargeRpcIo>(
                         }
                         return Ok((result, joined));
                     }
-                    LargeReply::Overflow => {
+                    LargeReply::Overflow(len) => {
                         for j in rpc_large_dropped(records, k, true) {
                             io.mark_stale_record(
                                 rpc_record_function(function, j),
                                 first.wrapping_add(j as u32),
                             );
                         }
-                        return Err(LargeRpcErr::Overflow);
+                        return Err(LargeRpcErr::Overflow(len));
                     }
                 }
             }
@@ -3330,6 +3336,7 @@ mod tests {
         waits: Vec<(u32, u32)>,
         stale: Vec<(u32, u32)>,
         wait_stale: Vec<(u32, u32)>,
+        notes: Vec<(u32, usize, usize)>,
     }
 
     impl Fake {
@@ -3342,6 +3349,7 @@ mod tests {
                 waits: Vec::new(),
                 stale: Vec::new(),
                 wait_stale: Vec::new(),
+                notes: Vec::new(),
             }
         }
     }
@@ -3387,6 +3395,10 @@ mod tests {
 
         fn mark_stale_record(&mut self, function: u32, seq: u32) {
             self.stale.push((function, seq));
+        }
+
+        fn note_early_end(&mut self, function: u32, joined: usize, tx_len: usize) {
+            self.notes.push((function, joined, tx_len));
         }
     }
 
@@ -3456,7 +3468,7 @@ mod tests {
         let mut fake = Fake::new(10, None, vec![(0, max), (0, 2000)]);
         assert_eq!(
             rpc_large(&mut fake, F, &mut buf, tx_len, abi),
-            Err(LargeRpcErr::Overflow)
+            Err(LargeRpcErr::Overflow(max + 2000))
         );
         assert_eq!(fake.waits.len(), 2);
         assert!(fake.stale.is_empty());
@@ -3466,7 +3478,7 @@ mod tests {
         let mut fake = Fake::new(10, None, vec![(0, max), (0, max), (0, 11)]);
         assert_eq!(
             rpc_large(&mut fake, F, &mut buf, tx_len, abi),
-            Err(LargeRpcErr::Overflow)
+            Err(LargeRpcErr::Overflow(2 * max + 11))
         );
     }
 
@@ -3577,6 +3589,85 @@ mod tests {
     }
 
     #[test]
+    fn ga10x_large_rpc_overflow_marks_later_records_stale() {
+        const F: u32 = 0x2080_0001;
+        const C: u32 = super::super::gsp_rpc::func::CONTINUATION_RECORD;
+        let abi = GspAbiVersion::R580;
+        let max = max_rpc_payload(abi);
+        let tx_len = 2 * max + 10;
+        let mut buf = vec![0u8; tx_len];
+
+        let mut fake = Fake::new(10, None, vec![(0, tx_len + 1)]);
+        assert_eq!(
+            rpc_large(&mut fake, F, &mut buf, tx_len, abi),
+            Err(LargeRpcErr::Overflow(tx_len + 1))
+        );
+        assert_eq!(fake.waits, vec![(F, 10)]);
+        assert_eq!(fake.stale, vec![(C, 11), (C, 12)]);
+
+        let mut fake = Fake::new(10, None, vec![(0, max), (0, max + 11)]);
+        assert_eq!(
+            rpc_large(&mut fake, F, &mut buf, tx_len, abi),
+            Err(LargeRpcErr::Overflow(2 * max + 11))
+        );
+        assert_eq!(fake.waits, vec![(F, 10), (C, 11)]);
+        assert_eq!(fake.stale, vec![(C, 12)]);
+        assert!(fake.notes.is_empty());
+    }
+
+    #[test]
+    fn ga10x_large_rpc_early_end_is_noted() {
+        const F: u32 = 0x2080_0001;
+        let abi = GspAbiVersion::R580;
+        let max = max_rpc_payload(abi);
+        let tx_len = 2 * max + 10;
+        let mut buf = vec![0u8; tx_len];
+
+        // a short record before tx_len bytes: one note, same return value
+        let mut fake = Fake::new(10, None, vec![(0, max), (0, 500)]);
+        assert_eq!(
+            rpc_large(&mut fake, F, &mut buf, tx_len, abi),
+            Ok((0, max + 500))
+        );
+        assert_eq!(fake.notes, vec![(F, max + 500, tx_len)]);
+
+        // a complete reply: no note
+        let mut fake = Fake::new(10, None, vec![(0, max), (0, max), (0, 10)]);
+        assert_eq!(
+            rpc_large(&mut fake, F, &mut buf, tx_len, abi),
+            Ok((0, tx_len))
+        );
+        assert!(fake.notes.is_empty());
+
+        // a reply longer than the request is not an early end
+        let tx_len = max + 10;
+        let mut buf = vec![0u8; 2 * MAX_ELEMENT_BYTES];
+        let mut fake = Fake::new(10, None, vec![(0, max), (0, max)]);
+        assert_eq!(
+            rpc_large(&mut fake, F, &mut buf, tx_len, abi),
+            Ok((0, 2 * max))
+        );
+        assert!(fake.notes.is_empty());
+    }
+
+    #[test]
+    fn ga10x_large_rpc_clamps_tx_len_to_the_buffer() {
+        const F: u32 = 0x2080_0001;
+        const C: u32 = super::super::gsp_rpc::func::CONTINUATION_RECORD;
+        let abi = GspAbiVersion::R580;
+        let max = max_rpc_payload(abi);
+        let mut buf = vec![0u8; 2 * max + 10];
+        let mut fake = Fake::new(10, None, vec![(0, max), (0, max), (0, 10)]);
+
+        assert_eq!(
+            rpc_large(&mut fake, F, &mut buf, 3 * max + 1, abi),
+            Ok((0, 2 * max + 10))
+        );
+        assert_eq!(fake.pushes, vec![(F, 10, max), (C, 11, max), (C, 12, 10)]);
+        assert!(fake.notes.is_empty());
+    }
+
+    #[test]
     fn ga10x_large_rpc_stale_ring_holds_the_marks() {
         let abi = GspAbiVersion::R580;
         assert_eq!(
@@ -3606,7 +3697,7 @@ mod tests {
         );
         assert_eq!(
             rpc_large_reply(3, 2 * max + 10, 2 * max + 10, 2, 2 * max, 11, abi),
-            LargeReply::Overflow
+            LargeReply::Overflow(2 * max + 11)
         );
         assert_eq!(
             rpc_large_reply(2, max + 10, max + 10, 1, max, 10, abi),
@@ -3618,7 +3709,7 @@ mod tests {
         );
         assert_eq!(
             rpc_large_reply(2, max + 10, max + 10, 1, usize::MAX, 1, abi),
-            LargeReply::Overflow
+            LargeReply::Overflow(usize::MAX)
         );
         // never past the last sequence sent, even when bytes are still missing
         assert_eq!(

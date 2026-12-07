@@ -1869,6 +1869,16 @@ impl fw::LargeRpcIo for Ga10xGsp {
     fn mark_stale_record(&mut self, function: u32, seq: u32) {
         Ga10xGsp::mark_stale(self, function, seq);
     }
+
+    fn note_early_end(&mut self, function: u32, joined: usize, tx_len: usize) {
+        self.error(
+            b"rpc: large reply ended early (fn, len, tx_len)\0",
+            u64::from(function),
+            joined as u64,
+            tx_len as u64,
+            0,
+        );
+    }
 }
 
 impl Ga10xGsp {
@@ -2133,16 +2143,17 @@ impl Ga10xGsp {
         buf: &mut [u8],
         tx_len: usize,
     ) -> Result<(u32, usize), (i32, bool)> {
+        let buf_len = buf.len();
         fw::rpc_large(self, function, buf, tx_len, RPC_ABI).map_err(|e| match e {
             fw::LargeRpcErr::TooLarge => (E2BIG, false),
             fw::LargeRpcErr::Push(e, pushed) => (e, pushed),
             fw::LargeRpcErr::Wait(e) => (e, true),
-            fw::LargeRpcErr::Overflow => {
+            fw::LargeRpcErr::Overflow(len) => {
                 self.error(
-                    b"rpc: large reply does not fit the buffer (fn, len)\0",
+                    b"rpc: large reply does not fit the buffer (fn, len, buf)\0",
                     u64::from(function),
-                    tx_len as u64,
-                    0,
+                    len as u64,
+                    buf_len as u64,
                     0,
                 );
                 (EIO, true)
