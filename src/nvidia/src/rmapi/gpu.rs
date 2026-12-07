@@ -4961,6 +4961,9 @@ pub struct GpuClasses<const N: usize, A: RmAlloc = DefaultAlloc> {
     /// Test-only fault injector simulating `dma_maps.ensure_slot()` OOM in `record_dma_map`.
     #[cfg(test)]
     pub fail_dma_map_record: bool,
+    /// Test-only fault injector: [`Self::insert`] fails with `INSUFFICIENT_RESOURCES`.
+    #[cfg(test)]
+    pub fail_entry_insert: bool,
     /// Test-only counter incremented at entry to [`Self::alloc_dma_va`].
     #[cfg(test)]
     pub alloc_dma_va_calls: usize,
@@ -4994,6 +4997,8 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             destroyed: std::vec::Vec::new(),
             #[cfg(test)]
             fail_dma_map_record: false,
+            #[cfg(test)]
+            fail_entry_insert: false,
             #[cfg(test)]
             alloc_dma_va_calls: 0,
         }
@@ -5683,6 +5688,10 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         self.len() == 0
     }
     fn insert(&mut self, entry: Entry) -> NvStatus {
+        #[cfg(test)]
+        if self.fail_entry_insert {
+            return status::INSUFFICIENT_RESOURCES;
+        }
         match self.entries.insert(entry) {
             Some(slot) => {
                 self.entry_index.insert(entry.client, entry.handle, slot);
@@ -7438,7 +7447,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             }
         }
         copy_block(&mut params[..memory::PARAMS], &reply);
-        self.memory_entry(
+        let result = self.memory_entry(
             object,
             memory::Object {
                 client: object.client,
@@ -7456,7 +7465,21 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                 p2p: 0,
                 duped: false,
             },
-        )
+        );
+        // No table entry owns the pages after a failed insert.
+        if result != status::OK {
+            if request.kernel_mapping {
+                self.os.kernel_unmap(device.gpu_id, pages);
+            }
+            self.os.free_pages(
+                device.gpu_id,
+                pages,
+                count,
+                request.contiguous,
+                request.cache,
+            );
+        }
+        result
     }
 
     /// 0x50a0 (`memory::virtual_memory`): a range of an RM-managed address space.

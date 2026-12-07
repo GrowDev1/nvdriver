@@ -11000,6 +11000,51 @@ mod pr10_tests {
         assert!(eng.rusd_polls.is_empty());
     }
 
+    /// Forced entry-slab insert failure must free the sysmem pages (0xde fallback and 0x3e).
+    #[test]
+    fn sysmem_entry_insert_failure_frees_pages() {
+        let mut node = Box::new(Node::new());
+        let gpu_id = 0x1083u32;
+        node.gpus.add(ga106(0, gpu_id)).unwrap();
+        node.gpu_open(0).unwrap();
+        let who = caller(83, false, 1);
+        let mut os = TestOs::default();
+        let mut eng = TestEngine::active();
+        let cl = root(&mut node, &who);
+        let (st, dev) = alloc(&mut node, &who, cl, CLASS_DEVICE, &device_block(cl));
+        assert_eq!(st, 0);
+        let (st, sub) = alloc(&mut node, &who, dev, CLASS_SUBDEVICE, &[0; 4]);
+        assert_eq!(st, 0);
+
+        let mut sys_p = [0u8; memory::PARAMS];
+        sys_p[0..4].copy_from_slice(&1u32.to_le_bytes());
+        sys_p[24..28].copy_from_slice(&(1u32 << 25).to_le_bytes());
+        sys_p[64..72].copy_from_slice(&0x2000u64.to_le_bytes());
+        for (class, handle, parent, params) in [
+            (
+                memory::CLASS_USER_SHARED_DATA,
+                0xde11,
+                sub,
+                &mut 0u64.to_le_bytes()[..],
+            ),
+            (memory::CLASS_SYSTEM, 0x3e11, dev, &mut sys_p[..]),
+        ] {
+            node.classes.fail_entry_insert = true;
+            let st = alloc_with(
+                &mut node, &mut os, &mut eng, who, cl, parent, handle, class, params,
+            );
+            node.classes.fail_entry_insert = false;
+            assert_eq!(st, status::INSUFFICIENT_RESOURCES.0);
+            assert!(node.classes.memory.find(cl, handle).is_none());
+            let token = 0x1000_0000 + os.next_token;
+            assert!(
+                os.freed_pages.contains(&token),
+                "leaked pages {token:#x}: freed {:?}",
+                os.freed_pages
+            );
+        }
+    }
+
     #[test]
     fn user_shared_data_00de_shared_backing_read_only_and_poll_mask_union() {
         let mut node = Box::new(Node::new());
