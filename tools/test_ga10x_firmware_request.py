@@ -449,6 +449,7 @@ struct Ga10xGsp {
     fwsec_sb: Hs,
     frts: Hs,
     vbios: *mut u8,
+    gmc: bool,
 }
 
 impl Ga10xGsp {
@@ -457,11 +458,15 @@ impl Ga10xGsp {
             pci: 7usize as *mut c_void, release, fw_family: family, dma: LinuxDma,
             booter_load: old_hs(release, 0), booter_unload: old_hs(release, 1),
             fwsec_sb: unsafe { core::mem::zeroed() }, frts: unsafe { core::mem::zeroed() },
-            vbios: ptr::null_mut(),
+            vbios: ptr::null_mut(), gmc: false,
         }
     }
 
     fn error(&self, _what: &[u8], _a: u64, _b: u64, _c: u64, _d: u64) {}
+    // The GMCAPI (615.71.09) loader is outside this fixture; `gmc` stays false here.
+    fn gsprm_load_gmc(&mut self) -> Result<(), i32> {
+        panic!("GMC GSP-RM load is outside this firmware-request fixture")
+    }
 
     fn tu_falcons(&self) -> bool { fw::uses_tu_falcons(self.fw_family) }
 
@@ -518,9 +523,11 @@ const P196: &str = "nvidia/580.196.07/gsp_ga10x.bin";
 
 mod attach {
     use super::{c_void, fw, nv_rs_core, DmaError, Family as GspFirmwareChipFamily, Heap,
-                EINVAL, EIO, ENOMEM, GSP_PAGE};
+                EINVAL, EIO, GSP_PAGE};
 
     const EBUSY: i32 = -16;
+
+    fn gmc_active() -> bool { false }
 
     #[derive(Default)]
     struct Device { wpr2_hi: u32, bus_master: Vec<bool>, flush_writes: Vec<(u32, u32)> }
@@ -561,6 +568,7 @@ mod attach {
     pub(crate) struct Ga10xGsp {
         pci: *mut c_void, regs: Regs, dma: LinuxDma, dma_open: bool, bus_master: bool,
         fw_family: GspFirmwareChipFamily, sysmem_flush: FlushPage,
+        gmc: bool, launch_reached: bool,
     }
     impl Ga10xGsp {
         @NEW_INTO@
@@ -576,20 +584,22 @@ mod attach {
         fn init(&mut self) -> Result<(), i32> { self.fw_family = GspFirmwareChipFamily::Ga100; Ok(()) }
         fn boot(&mut self) -> Result<(), i32> { self.program_sysmem_flush() }
         fn fini(&mut self) -> FiniStatus { FiniStatus { dma_closed: true, pending_hbm_baseline: 0 } }
+        fn abandon_dma_pci(&mut self) -> bool { panic!("unexpected DMA quarantine") }
     }
     struct FiniStatus { dma_closed: bool, pending_hbm_baseline: u32 }
+    @ALLOC_STATE@
     @BOOT_ENTRY@
 
     #[test]
     fn ga100_inherited_wpr2_refuses_attach_before_shared_dma() {
         let mut dev = Device { wpr2_hi: 0x10, ..Device::default() };
-        let result = boot((&raw mut dev).cast());
+        let result = boot(alloc_state().unwrap(), (&raw mut dev).cast());
         assert!(dev.bus_master.is_empty());
         assert!(dev.flush_writes.is_empty());
-        assert_eq!(result.err(), Some((EBUSY, false, 0)));
+        assert_eq!(result.err(), Some((EBUSY, false, 0, false)));
 
         dev.wpr2_hi = 0xf;
-        assert!(boot((&raw mut dev).cast()).is_ok());
+        assert!(boot(alloc_state().unwrap(), (&raw mut dev).cast()).is_ok());
         assert_eq!(dev.bus_master, [true]);
         assert_eq!(dev.flush_writes, [(0x10_0c40, 0x12), (0x10_0c10, 0x3456_7890)]);
     }
@@ -857,6 +867,7 @@ def make_harness(source: str, image: str, core: str) -> str:
     methods += [name for name in ("booter_build_image", "booter_rebuild_for_release")
                 if re.search(rf"fn {name}\(", source)]
     replacements = {
+        "@ALLOC_STATE@": extract_item(source, r"^pub\(crate\) fn alloc_state\("),
         "@BOOT_ENTRY@": extract_item(source, r"^pub\(crate\) fn boot\("),
         "@NEW_INTO@": extract_item(source, r"^[ \t]*fn new_into\("),
         "@READ_REG@": extract_item(source, r"^[ \t]*fn rd\(&self, a:"),

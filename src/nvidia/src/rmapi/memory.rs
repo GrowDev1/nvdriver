@@ -2029,6 +2029,11 @@ pub struct MappingContext {
 /// The operating-system side of memory objects: the functions of the open kernel interface
 /// layer the original calls on these paths, plus the two hardware operations of this slice.
 pub trait OsMemory {
+    /// Current P4 CE shim configuration, via the retained device-node BAR0 reader.
+    fn gp104_ce_config(&mut self, _gpu: u32) -> Option<u32> {
+        None
+    }
+
     /// `nv_alloc_pages` of `count` 4 KiB pages in granules of `page` bytes (zeroed,
     /// encrypted as the host is; `node` is a NUMA node or -1).
     fn alloc_pages(
@@ -2042,6 +2047,12 @@ pub trait OsMemory {
     ) -> Result<OsToken, NvStatus>;
     /// `nv_free_pages`.
     fn free_pages(&mut self, gpu: u32, pages: OsToken, count: u64, contiguous: bool, cache: u32);
+    /// The GPU's RM User Shared Data buffer of `count` pages (`gpuCreateRusdMemory_IMPL`): zeroed, contiguous and
+    /// seen by GSP-RM and by userspace mappings without a sync. Released with [`Self::free_pages`]. A provider
+    /// without such memory hands out ordinary contiguous pages (the default).
+    fn alloc_shared_data(&mut self, gpu: u32, count: u64) -> Result<OsToken, NvStatus> {
+        self.alloc_pages(gpu, count, 0x1000, true, 0, -1)
+    }
     /// Retains one RM-object reference on a driver-owned shared `OsToken` (e.g. RUSD buffer).
     fn retain_shared_pages(&mut self, _pages: OsToken) -> NvStatus {
         status::NOT_SUPPORTED
@@ -2049,6 +2060,9 @@ pub trait OsMemory {
     /// Drops one RM-object reference on a driver-owned shared `OsToken` without marking the
     /// underlying driver allocation as freed.
     fn release_shared_pages(&mut self, _pages: OsToken) {}
+    /// Leaves `pages` allocated for good: a device may still write them, so no later path, module unload
+    /// included, may hand them back.
+    fn abandon_pages(&mut self, _gpu: u32, _pages: OsToken) {}
     /// `nv_alloc_kernel_mapping` of `size` bytes from the start of the allocation.
     fn kernel_map(&mut self, gpu: u32, pages: OsToken, size: u64) -> Result<(), NvStatus>;
     /// The address of the kernel mapping [`Self::kernel_map`] made. A provider that does
@@ -2177,6 +2191,12 @@ pub trait OsMemory {
     }
     /// Hardware: the end of a BAR0 register-window mapping.
     fn unmap_register(&mut self, _gpu: u32, _address: u64) {}
+    /// Returns `true` when [`Self::kernel_write`] already performs bounded timed retries on
+    /// `BUSY_RETRY` (as in production `KernelOs`), so callers make a single attempt instead of
+    /// multiplying retry loops while holding the RMAPI node mutex.
+    fn kernel_write_retries_busy(&self) -> bool {
+        false
+    }
     /// Stores `bytes` at byte `offset` of a page allocation through its kernel mapping
     /// (`memdescGetKernelMapping`, else `memmgrMemBeginTransfer`/`EndTransfer`): how the
     /// channel code writes a notification record into a client's notifier (0xc36f0108,
@@ -2201,6 +2221,68 @@ pub trait OsMemory {
         _bytes: &mut [u8],
     ) -> NvStatus {
         status::NOT_SUPPORTED
+    }
+    /// Checks whether `[offset, offset + len)` of `pages` supports atomic compare-and-exchange
+    /// (`kernel_cmpxchg_u64` / `kernel_cmpxchg_u32`) without bounce-buffer or non-coherent DMA
+    /// synchronization hazards. Providers implementing CAS must override this alongside
+    /// `kernel_cmpxchg_*`; the default returns `Err(status::NOT_SUPPORTED)`.
+    fn check_atomic_backing(
+        &self,
+        _gpu: u32,
+        _pages: OsToken,
+        _offset: u64,
+        _len: u64,
+    ) -> Result<(), NvStatus> {
+        Err(status::NOT_SUPPORTED)
+    }
+    /// Validates atomic CAS support on `[offset, offset + len)` of `pages` and pins the
+    /// allocation against later bounced / non-coherent DMA mappings until a matching
+    /// [`Self::unpin_atomic_backing`] call.
+    ///
+    /// Defaults to `Err(status::NOT_SUPPORTED)` so providers overriding
+    /// [`Self::check_atomic_backing`] do not silently report a successful pin without blocking
+    /// later incompatible DMA mappings. Providers with immutable backing may explicitly implement
+    /// pinning by delegating to `check_atomic_backing`; providers with mutable DMA admission
+    /// state (such as `KernelOs`) must implement matching `pin_atomic_backing` and
+    /// `unpin_atomic_backing` methods.
+    fn pin_atomic_backing(
+        &mut self,
+        _gpu: u32,
+        _pages: OsToken,
+        _offset: u64,
+        _len: u64,
+    ) -> Result<(), NvStatus> {
+        Err(status::NOT_SUPPORTED)
+    }
+    /// Releases one atomic-CAS pin acquired via [`Self::pin_atomic_backing`].
+    fn unpin_atomic_backing(&mut self, _gpu: u32, _pages: OsToken) {}
+    /// Atomically compares the 8-byte little-endian word at `offset` against `expected` and,
+    /// if equal, replaces it with `desired`, returning the observed prior value.
+    /// Providers must implement atomic compare-and-exchange explicitly; the default returns
+    /// `NOT_SUPPORTED` instead of emulating CAS with a non-atomic read and write.
+    fn kernel_cmpxchg_u64(
+        &mut self,
+        _gpu: u32,
+        _pages: OsToken,
+        _offset: u64,
+        _expected: u64,
+        _desired: u64,
+    ) -> Result<u64, NvStatus> {
+        Err(status::NOT_SUPPORTED)
+    }
+    /// Atomically compares the 4-byte little-endian word at `offset` against `expected` and,
+    /// if equal, replaces it with `desired`, returning the observed prior value.
+    /// Providers must implement atomic compare-and-exchange explicitly; the default returns
+    /// `NOT_SUPPORTED` instead of emulating CAS with a non-atomic read and write.
+    fn kernel_cmpxchg_u32(
+        &mut self,
+        _gpu: u32,
+        _pages: OsToken,
+        _offset: u64,
+        _expected: u32,
+        _desired: u32,
+    ) -> Result<u32, NvStatus> {
+        Err(status::NOT_SUPPORTED)
     }
     /// Reads a kernel-space `NVOS10_EVENT_KERNEL_CALLBACK_EX` (`{ func, arg }`) pair
     /// for class `0x7e` (`NV01_EVENT_KERNEL_CALLBACK_EX`) when invoked by a kernel caller.
@@ -2233,6 +2315,29 @@ pub trait OsMemory {
     /// Reads an 8-byte little-endian value from a system-memory allocation at `offset`.
     fn kernel_read_u64(&self, _pages: OsToken, _offset: u64) -> Option<u64> {
         None
+    }
+    /// Reads an 8-byte little-endian value from an 8-byte aligned `offset` of `pages` using a
+    /// single aligned volatile 64-bit load, preserving exact [`NvStatus`] error reporting (such as
+    /// `NO_MEMORY` on lazy `vmap` failure, `BUSY_RETRY`, `INVALID_ARGUMENT`, `OBJECT_NOT_FOUND`).
+    /// Providers must implement this method explicitly; the default returns `Err(status::NOT_SUPPORTED)`.
+    fn kernel_read_u64_status(
+        &mut self,
+        _gpu: u32,
+        _pages: OsToken,
+        _offset: u64,
+    ) -> Result<u64, NvStatus> {
+        Err(status::NOT_SUPPORTED)
+    }
+    /// Reads a 4-byte little-endian value from a 4-byte aligned `offset` of `pages` using a
+    /// single aligned volatile 32-bit load, preserving exact [`NvStatus`] error reporting.
+    /// Providers must implement this method explicitly; the default returns `Err(status::NOT_SUPPORTED)`.
+    fn kernel_read_u32_status(
+        &mut self,
+        _gpu: u32,
+        _pages: OsToken,
+        _offset: u64,
+    ) -> Result<u32, NvStatus> {
+        Err(status::NOT_SUPPORTED)
     }
     /// Kernel-mode `NvRmMapMemory` (`NVOS33`) for BAR0 registers: `ioremap` and return kernel VA.
     fn kernel_map_register(
@@ -2357,12 +2462,51 @@ pub enum Backing {
         page_size: u64,
         sparse: bool,
     },
+    /// A sparse virtual range whose hardware retirement could not be confirmed while `dma_maps`
+    /// could not allocate a retry record; quarantined by GPU + hardware-root identity
+    /// `(space_pdb, space_id)` so no client sharing that root can reuse the VA range.
+    QuarantinedVirtual {
+        space_pdb: u64,
+        space_id: u64,
+        range: Extent,
+    },
     /// Pinned user pages.
     UserPages {
         lock: OsToken,
         pages: OsToken,
         writable: bool,
     },
+}
+
+/// Returns `true` if a quarantined range keyed by `(obj_gpu, obj_pdb, obj_sid)` applies to a
+/// target allocation on `(gpu, space_pdb, space_id)`.
+///
+/// On a shared native default root (`space_pdb == 0`), all clients on the same GPU share one
+/// hardware page directory regardless of their per-Device software `space_id`. For distinct
+/// explicit/SplitVAS roots (`space_pdb != 0`), matching requires the same root (and matching
+/// nonzero `space_id` when both are known so recycled root addresses stay isolated).
+pub fn hw_space_matches(
+    obj_gpu: u32,
+    obj_pdb: u64,
+    obj_sid: u64,
+    gpu: u32,
+    space_pdb: u64,
+    space_id: u64,
+) -> bool {
+    if obj_gpu != gpu {
+        return false;
+    }
+    if obj_sid != 0 && space_id != 0 && obj_sid == space_id {
+        return true;
+    }
+    if obj_pdb != space_pdb {
+        return false;
+    }
+    if space_pdb != 0 && space_id != 0 && obj_sid != 0 {
+        obj_sid == space_id
+    } else {
+        true
+    }
 }
 
 /// One memory object (the resource server holds its handle).
@@ -2479,6 +2623,18 @@ impl<A: RmAlloc> Default for Table<A> {
 
 /// Canonical identity check for whether two memory objects share the same underlying
 /// OS pages, pinned user range, or GPU VRAM extent.
+/// Bytes of a compute object's MMIO mapping (`RM_PAGE_SIZE` in `kgrobjSetComputeMmio`).
+pub const COMPUTE_MMIO_BYTES: u64 = 0x1000;
+/// `NV_MMU_PTE_KIND_SMSKED_MESSAGE` in the Volta numbering the mapping path translates
+/// (`0xca`, `0x0f` from Turing on, see [`resolve_mapping_pte_kind`]).
+pub const KIND_SMSKED_MESSAGE_VOLTA: u8 = 0xca;
+
+/// True for a video backing of zero bytes: it names no frames, so there is nothing to pin,
+/// scrub or release (a compute object's MMIO page).
+pub const fn backing_is_empty(backing: Backing) -> bool {
+    matches!(backing, Backing::Video { bytes: 0, .. })
+}
+
 pub fn backing_shares_resource(gpu_a: u32, a: Backing, gpu_b: u32, b: Backing) -> bool {
     match (a, b) {
         (Backing::System { pages: pa, .. }, Backing::System { pages: pb, .. }) => {
@@ -2705,6 +2861,11 @@ impl<A: RmAlloc> Table<A> {
                 self.video_cache_on_remove(pin_gpu, pin_backing);
             }
         }
+    }
+
+    #[cfg(test)]
+    pub fn export_pin_count(&self) -> usize {
+        self.export_pins.iter().flatten().count()
     }
 
     fn video_cache_add_extent(&mut self, ext: Extent) {
@@ -3245,7 +3406,8 @@ impl<A: RmAlloc> Table<A> {
             reserved,
             extra_reserved,
             turing_plus,
-            same_space,
+            None,
+            |client, _handle, gpu, space| same_space(client, gpu, space),
             |_| true,
         )
     }
@@ -3258,7 +3420,8 @@ impl<A: RmAlloc> Table<A> {
         reserved: Option<Extent>,
         extra_reserved: Option<Extent>,
         turing_plus: bool,
-        same_space: impl Fn(u32, u32, u32) -> bool,
+        hw_space: Option<(u32, u64, u64)>,
+        same_space: impl Fn(u32, u32, u32, u32) -> bool,
         mut push_pending: impl FnMut(&mut dyn FnMut(Extent) -> bool) -> bool,
     ) -> Result<Option<Extent>, NvStatus> {
         self.scratch.clear();
@@ -3277,20 +3440,35 @@ impl<A: RmAlloc> Table<A> {
             return Err(status::INSUFFICIENT_RESOURCES);
         }
         for object in self.objects.iter().flatten() {
-            if let Backing::Virtual {
-                space: owner,
-                range: Some(ext),
-                ..
-            } = object.backing
-            {
-                if same_space(object.client, object.gpu, owner) && !self.scratch.try_push(ext) {
+            let ext = match object.backing {
+                Backing::Virtual {
+                    space: owner,
+                    range: Some(ext),
+                    ..
+                } if same_space(object.client, object.handle, object.gpu, owner) => Some(ext),
+                Backing::QuarantinedVirtual {
+                    space_pdb,
+                    space_id,
+                    range: ext,
+                } if hw_space.is_some_and(|(gpu, t_pdb, t_sid)| {
+                    hw_space_matches(object.gpu, space_pdb, space_id, gpu, t_pdb, t_sid)
+                }) =>
+                {
+                    Some(ext)
+                }
+                _ => None,
+            };
+            if let Some(ext) = ext {
+                if !self.scratch.try_push(ext) {
                     return Err(status::INSUFFICIENT_RESOURCES);
                 }
             }
         }
         for mapping in self.dma_mappings.iter().flatten() {
             let dma_gpu = self.find(mapping.client, mapping.dma).map_or(0, |o| o.gpu);
-            if mapping.reserves_va && same_space(mapping.client, dma_gpu, mapping.space) {
+            if mapping.reserves_va
+                && same_space(mapping.client, mapping.dma, dma_gpu, mapping.space)
+            {
                 let ext = Extent {
                     base: mapping.base,
                     last: mapping.last,
@@ -3326,6 +3504,36 @@ impl<A: RmAlloc> Table<A> {
         mapped_size: u64,
         mut same_space: impl FnMut(u32, u32) -> bool,
     ) -> Option<(u64, usize)> {
+        self.alloc_dma_va_in_space_with_extra(
+            client,
+            space,
+            dma,
+            memory,
+            size,
+            mapped_size,
+            None,
+            |c, _h, _g, s| same_space(c, s),
+            |_| true,
+        )
+    }
+
+    /// Like [`Self::alloc_dma_va_in_space`], additionally excluding extra occupied extents pushed
+    /// by `push_extra` (such as live cross-client mappings sharing the same `(gpu, space_pdb)`
+    /// root and pending-cleanup DMA ranges whose hardware unmaps have not yet completed) as well
+    /// as quarantined orphan virtual ranges matching `hw_space`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn alloc_dma_va_in_space_with_extra(
+        &mut self,
+        client: u32,
+        space: u32,
+        dma: u32,
+        memory: u32,
+        size: u64,
+        mapped_size: u64,
+        hw_space: Option<(u32, u64, u64)>,
+        mut same_space: impl FnMut(u32, u32, u32, u32) -> bool,
+        mut push_extra: impl FnMut(&mut dyn FnMut(Extent) -> bool) -> bool,
+    ) -> Option<(u64, usize)> {
         const DYN_VA_BASE: u64 = 0x1_2000_0000;
         const DYN_VA_LIMIT: u64 = 0x0000_7fff_ffff_ffff;
         let align: u64 = if size >= 0x20_0000 {
@@ -3336,19 +3544,35 @@ impl<A: RmAlloc> Table<A> {
         let span = size.max(0x1000).checked_add(align - 1)? & !(align - 1);
         self.scratch.clear();
         for object in self.objects.iter().flatten() {
-            if let Backing::Virtual {
-                space: owner,
-                range: Some(ext),
-                ..
-            } = object.backing
-            {
-                if same_space(object.client, owner) && !self.scratch.try_push(ext) {
+            let ext = match object.backing {
+                Backing::Virtual {
+                    space: owner,
+                    range: Some(ext),
+                    ..
+                } if same_space(object.client, object.handle, object.gpu, owner) => Some(ext),
+                Backing::QuarantinedVirtual {
+                    space_pdb,
+                    space_id,
+                    range: ext,
+                } if hw_space.is_some_and(|(gpu, t_pdb, t_sid)| {
+                    hw_space_matches(object.gpu, space_pdb, space_id, gpu, t_pdb, t_sid)
+                }) =>
+                {
+                    Some(ext)
+                }
+                _ => None,
+            };
+            if let Some(ext) = ext {
+                if !self.scratch.try_push(ext) {
                     return None;
                 }
             }
         }
         for mapping in self.dma_mappings.iter().flatten() {
-            if mapping.reserves_va && same_space(mapping.client, mapping.space) {
+            let dma_gpu = self.find(mapping.client, mapping.dma).map_or(0, |o| o.gpu);
+            if mapping.reserves_va
+                && same_space(mapping.client, mapping.dma, dma_gpu, mapping.space)
+            {
                 let ext = Extent {
                     base: mapping.base,
                     last: mapping.last,
@@ -3356,6 +3580,12 @@ impl<A: RmAlloc> Table<A> {
                 if !self.scratch.try_push(ext) {
                     return None;
                 }
+            }
+        }
+        {
+            let scratch = &mut self.scratch;
+            if !push_extra(&mut |ext| scratch.try_push(ext)) {
+                return None;
             }
         }
         sort_extents_by_base(self.scratch.as_mut_slice());
@@ -3692,6 +3922,34 @@ impl<A: RmAlloc> Table<A> {
                 .flatten()
                 .any(|&(g, b)| backing_shares_resource(g, b, gpu, backing))
     }
+    /// Returns `Some((other.client, other.handle))` for another live (non-orphan) memory handle
+    /// besides `(client, handle)` holding a `FLAG_SPARSE` `Backing::Virtual` reservation on `gpu`
+    /// with exact range `ext` whose `(other.client, other.handle, other_space, other.duped)`
+    /// satisfies `same_space`.
+    pub fn has_other_sparse_virtual(
+        &self,
+        client: u32,
+        handle: u32,
+        gpu: u32,
+        ext: Extent,
+        mut same_space: impl FnMut(u32, u32, u32, bool) -> bool,
+    ) -> Option<(u32, u32)> {
+        self.objects.iter().flatten().find_map(|obj| {
+            (obj.handle != 0
+                && (obj.client != client || obj.handle != handle)
+                && obj.gpu == gpu
+                && matches!(
+                    obj.backing,
+                    Backing::Virtual {
+                        space,
+                        range: Some(other_ext),
+                        sparse: true,
+                        ..
+                    } if other_ext == ext && same_space(obj.client, obj.handle, space, obj.duped)
+                ))
+            .then_some((obj.client, obj.handle))
+        })
+    }
     /// Forgets the ranges of the address space `space` that no object holds (a space
     /// that is being destroyed).
     pub fn drop_orphans(&mut self, client: u32, space: u32) {
@@ -4010,7 +4268,10 @@ impl<A: RmAlloc> Table<A> {
 /// Releases what an object holds, in the order the original calls the operating system.
 pub fn release(object: &Object, os: &mut dyn OsMemory) {
     match object.backing {
-        Backing::Video { .. } | Backing::Virtual { .. } | Backing::Register { .. } => {}
+        Backing::Video { .. }
+        | Backing::Virtual { .. }
+        | Backing::QuarantinedVirtual { .. }
+        | Backing::Register { .. } => {}
         Backing::System {
             pages,
             contiguous,
@@ -4208,6 +4469,29 @@ pub fn resolve_mapping_pte_kind(
     Ok(pte_kind)
 }
 
+/// True when an `NVOS46` mapping of an empty backing (a compute object's MMIO page, see
+/// [`backing_is_empty`]) keeps the backing's own SMSKED_MESSAGE kind. Such a backing names
+/// no frames, so a PTE of any other kind, set through an explicit (`0x80000`) or virtual
+/// (`0x08`) kind override, would map physical VRAM page 0, which the caller does not own.
+pub fn empty_backing_kind_ok(
+    turing_plus: bool,
+    dma_flags: u32,
+    kind_override: u32,
+    backing_kind: u8,
+    virt_kind: u8,
+) -> bool {
+    let requested = resolve_mapping_pte_kind(
+        turing_plus,
+        dma_flags,
+        kind_override,
+        false,
+        backing_kind,
+        virt_kind,
+    );
+    let own = resolve_mapping_pte_kind(turing_plus, 0, 0, false, backing_kind, 0);
+    requested.is_ok() && requested == own
+}
+
 /// Resolves `(pte_kind, read_only, volatile)` for `NVOS46` (`MAP_MEMORY_DMA` / `NV00FE` `MAP`)
 /// matching `virtmemMapTo_IMPL` (`virtual_mem.c:1218-1302`) and `dmaUpdateVASpace`
 /// (`virt_mem_allocator_gm107.c:1323-1342`).
@@ -4261,6 +4545,66 @@ mod tests {
 
     fn none(_: usize) -> Option<Extent> {
         None
+    }
+
+    #[test]
+    fn empty_backing_keeps_its_smsked_kind() {
+        for turing_plus in [false, true] {
+            // Default mapping (flags 0, as stock libnvidia-glcore 580.178.04 issues it).
+            assert!(empty_backing_kind_ok(
+                turing_plus,
+                0,
+                0,
+                KIND_SMSKED_MESSAGE_VOLTA,
+                0
+            ));
+            // Explicit override to an ordinary kind maps VRAM page 0: refused.
+            assert!(!empty_backing_kind_ok(
+                turing_plus,
+                0x8_0000,
+                0,
+                KIND_SMSKED_MESSAGE_VOLTA,
+                0
+            ));
+            assert!(!empty_backing_kind_ok(
+                turing_plus,
+                0x8_0000,
+                0x06,
+                KIND_SMSKED_MESSAGE_VOLTA,
+                0
+            ));
+            // Explicit override naming SMSKED_MESSAGE itself stays allowed.
+            assert!(empty_backing_kind_ok(
+                turing_plus,
+                0x8_0000,
+                0xca,
+                KIND_SMSKED_MESSAGE_VOLTA,
+                0
+            ));
+            // Virtual kind override to an ordinary kind: refused.
+            assert!(!empty_backing_kind_ok(
+                turing_plus,
+                0x08,
+                0,
+                KIND_SMSKED_MESSAGE_VOLTA,
+                0x06
+            ));
+            assert!(!empty_backing_kind_ok(
+                turing_plus,
+                0x08,
+                0,
+                KIND_SMSKED_MESSAGE_VOLTA,
+                0
+            ));
+            // Both overrides at once are invalid anyway.
+            assert!(!empty_backing_kind_ok(
+                turing_plus,
+                0x8_0008,
+                0xca,
+                KIND_SMSKED_MESSAGE_VOLTA,
+                0xca
+            ));
+        }
     }
 
     #[test]
