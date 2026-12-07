@@ -388,17 +388,17 @@ impl Ga10xGpu {
         cmd: u32,
         len: usize,
         fill: impl FnOnce(&mut [u8]) -> Result<(), u32>,
-    ) -> Result<(u32, Option<&[u8]>), i32> {
+    ) -> Result<(u32, Option<&[u8]>), (i32, bool)> {
         let h = RM_CONTROL_HEADER_BYTES;
-        let b = self.scratch(h + len)?;
-        fw::wr32(b, 0, client).map_err(|_| EINVAL)?;
-        fw::wr32(b, 4, object).map_err(|_| EINVAL)?;
-        fw::wr32(b, 8, cmd).map_err(|_| EINVAL)?;
-        fw::wr32(b, 16, len as u32).map_err(|_| EINVAL)?;
+        let b = self.scratch(h + len).map_err(|e| (e, false))?;
+        fw::wr32(b, 0, client).map_err(|_| (EINVAL, false))?;
+        fw::wr32(b, 4, object).map_err(|_| (EINVAL, false))?;
+        fw::wr32(b, 8, cmd).map_err(|_| (EINVAL, false))?;
+        fw::wr32(b, 16, len as u32).map_err(|_| (EINVAL, false))?;
         if let Err(st) = fill(&mut b[h..h + len]) {
             return Ok((st, None));
         }
-        let (res, n) = self.rpc_scratch(function::GSP_RM_CONTROL, h + len)?;
+        let (res, n) = self.rpc_scratch_staged(function::GSP_RM_CONTROL, h + len)?;
         let b = unsafe { core::slice::from_raw_parts(self.scratch, SCRATCH_BYTES) };
         let st = if res != 0 {
             res

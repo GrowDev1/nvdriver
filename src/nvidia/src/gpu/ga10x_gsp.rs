@@ -1323,6 +1323,29 @@ pub enum LargeRpcErr {
     Overflow(usize),
 }
 
+/// Returns the control result, or permits native fallback for an unsupported or unsent request.
+pub fn route_control_reply<T>(
+    reply: core::result::Result<(u32, Option<T>), (i32, bool)>,
+) -> Option<core::result::Result<T, u32>> {
+    use crate::rmapi::status::{INVALID_STATE, NOT_SUPPORTED};
+    match reply {
+        Ok((0, body)) => Some(body.ok_or(NOT_SUPPORTED.0)),
+        Ok((st, _)) if st == NOT_SUPPORTED.0 => None,
+        Ok((st, _)) => Some(Err(st)),
+        Err((_, false)) => None,
+        Err((_, true)) => Some(Err(INVALID_STATE.0)),
+    }
+}
+
+/// A successful control with no parameters needs only the reply header.
+pub fn route_control_copyback(
+    reply: core::result::Result<(u32, bool), (i32, bool)>,
+    params_len: usize,
+) -> Option<core::result::Result<bool, u32>> {
+    let reply = reply.map(|(st, copied)| (st, (copied || params_len == 0).then_some(copied)));
+    route_control_reply(reply)
+}
+
 /// The transport a large RPC runs on.
 pub trait LargeRpcIo {
     /// Takes the next RPC sequence.
@@ -3400,6 +3423,45 @@ mod tests {
         fn note_early_end(&mut self, function: u32, joined: usize, tx_len: usize) {
             self.notes.push((function, joined, tx_len));
         }
+    }
+
+    #[test]
+    fn ga10x_control_published_transport_failure_returns_error() {
+        let abi = GspAbiVersion::R580;
+        let len = max_rpc_payload(abi) + 1;
+        let mut buf = vec![0; len];
+        let mut fake = Fake::new(0, Some(1), vec![]);
+        let result = rpc_large(&mut fake, function::GSP_RM_CONTROL, &mut buf, len, abi);
+        let Err(LargeRpcErr::Push(errno, published)) = result else {
+            panic!("expected the second send to fail");
+        };
+        assert_eq!(fake.pushes.len(), 1);
+        let invalid = crate::rmapi::status::INVALID_STATE.0;
+        for error in [(errno, published), (-110, true), (-5, true)] {
+            assert_eq!(route_control_copyback(Err(error), len), Some(Err(invalid)));
+            assert_eq!(route_control_reply::<()>(Err(error)), Some(Err(invalid)));
+        }
+    }
+
+    #[test]
+    fn ga10x_control_unpublished_oversize_allows_native_fallback() {
+        let len = 3 * max_rpc_payload(GspAbiVersion::R580) + 1;
+        for errno in [-7, -22] {
+            assert_eq!(route_control_copyback(Err((errno, false)), len), None);
+            assert_eq!(route_control_reply::<()>(Err((errno, false))), None);
+        }
+    }
+
+    #[test]
+    fn ga10x_control_short_success_returns_not_supported() {
+        let unsupported = crate::rmapi::status::NOT_SUPPORTED.0;
+        assert_eq!(
+            route_control_copyback(Ok((0, false)), 16),
+            Some(Err(unsupported))
+        );
+        assert_eq!(route_control_copyback(Ok((0, false)), 0), Some(Ok(false)));
+        assert_eq!(route_control_copyback(Ok((0, true)), 16), Some(Ok(true)));
+        assert_eq!(route_control_copyback(Ok((unsupported, false)), 16), None);
     }
 
     #[test]

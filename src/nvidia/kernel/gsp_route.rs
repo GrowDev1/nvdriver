@@ -1751,20 +1751,17 @@ pub(crate) fn pre(
     {
         return forward_r620_resized_gsp(g, client, object, cmd, target_len, top, params);
     }
-    let r = g.rm_control_with_copyback(client, object, cmd, params);
+    let r = g.rm_control_with_copyback_staged(client, object, cmd, params);
     trace(
         b"control -> GSP-RM (object, command, size, status)\0",
         object,
         cmd,
         params.len() as u32,
-        err(r.map(|(st, _)| st)),
+        err(r.map(|(st, _)| st).map_err(|(e, _)| e)),
     );
-    // Only fall back to nvdriver's native server when GSP-RM explicitly reports NOT_SUPPORTED
-    // (or a transport error occurs); return real GSP-RM status codes (e.g. INVALID_ARGUMENT) directly.
-    let copied_back = match r {
-        Ok((0, copied_back)) => copied_back,
-        Ok((ST_NOT_SUPPORTED, _)) | Err(_) => return None,
-        Ok((st, _)) => {
+    let copied_back = match fw::route_control_copyback(r, params.len())? {
+        Ok(copied) => copied,
+        Err(st) => {
             wr(top, 28, st);
             return Some(0);
         }
@@ -1851,18 +1848,14 @@ fn forward_r620_resized_gsp(
                 object,
                 cmd,
                 target_len as u32,
-                err(r.as_ref().map(|(st, _)| *st).map_err(|e| *e)),
+                err(r.map(|(st, _)| st).map_err(|(e, _)| e)),
             );
-            match r {
-                Ok((0, Some(v580))) => {
+            let reply = r.map_err(|(e, published)| (e, published || start != 0));
+            match fw::route_control_reply(reply)? {
+                Ok(v580) => {
                     r620::gpu_info_v2_decode_batch(&plan, start, end, v580, params);
                 }
-                Ok((0, None)) => {
-                    wr(top, 28, ST_NOT_SUPPORTED);
-                    return Some(0);
-                }
-                Ok((ST_NOT_SUPPORTED, _)) | Err(_) => return None,
-                Ok((st, _)) => {
+                Err(st) => {
                     wr(top, 28, st);
                     return Some(0);
                 }
@@ -1883,15 +1876,15 @@ fn forward_r620_resized_gsp(
         object,
         cmd,
         target_len as u32,
-        err(r.as_ref().map(|(st, _)| *st).map_err(|e| *e)),
+        err(r.map(|(st, _)| st).map_err(|(e, _)| e)),
     );
-    let st = match r {
-        Ok((0, Some(v580))) => match r620::decode_single_reply(cmd, v580, params) {
+    let st = match fw::route_control_reply(r) {
+        Some(Ok(v580)) => match r620::decode_single_reply(cmd, v580, params) {
             Ok(()) => 0,
             Err(st) => st,
         },
-        Ok((0, None)) => ST_NOT_SUPPORTED,
-        Ok((ST_NOT_SUPPORTED, _)) | Err(_) => {
+        Some(Err(st)) => st,
+        None => {
             // Only fall back to native handlers that explicitly understand R620 buffer layouts.
             if matches!(
                 cmd,
@@ -1901,7 +1894,6 @@ fn forward_r620_resized_gsp(
             }
             ST_NOT_SUPPORTED
         }
-        Ok((st, _)) => st,
     };
     wr(top, 28, st);
     Some(0)
