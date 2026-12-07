@@ -410,7 +410,12 @@ fn blob_for(release: Release, which: u8) -> &'static [u8] {
     }
 }
 fn booters_for(family: Family, release: Release) -> Option<(&'static [u8], &'static [u8])> {
-    if family != Family::Ga10x { return None; }
+    match (family, release) {
+        (Family::Tu10x | Family::Tu11x, Release::V580_178_04 | Release::V580_196_07)
+        | (Family::Ga100, Release::V580_178_04) => return Some((blob_for(release, 0), blob_for(release, 1))),
+        (Family::Ga10x, _) => {}
+        _ => return None,
+    }
     STATE.with(|cell| {
         let mut state = cell.borrow_mut();
         state.selected_release = release;
@@ -457,6 +462,8 @@ impl Ga10xGsp {
     }
 
     fn error(&self, _what: &[u8], _a: u64, _b: u64, _c: u64, _d: u64) {}
+
+    fn tu_falcons(&self) -> bool { fw::uses_tu_falcons(self.fw_family) }
 
     fn note(&self, _what: &[u8], _a: u64, _b: u64, _c: u64, _d: u64) {}
     fn rd(&self, _register: u32) -> u32 { 0 }
@@ -714,8 +721,19 @@ fn failed_booter_rebuild_releases_selected_firmware() {
 }
 
 #[test]
+fn ga100_auto_fallback_skips_release_without_booters() {
+    reset(true, vec![failed(-2, 1), found(2)]);
+    let mut gpu = Ga10xGsp::new(Release::V580_178_04, Family::Ga100);
+    assert_eq!(gpu.gsprm_load(), Err(-2));
+    assert_eq!(gpu.release, Release::V580_178_04);
+    assert_eq!(events(), vec![
+        Event::Request("nvidia/580.178.04/gsp_tu10x.bin".into()), Event::Release(1),
+    ]);
+}
+
+#[test]
 fn non_ga10x_families_keep_their_firmware_paths_and_no_dma_rebuild() {
-    for (family, file) in [(Family::Tu10x, "gsp_tu10x.bin"), (Family::Tu11x, "gsp_tu10x.bin"), (Family::Ga100, "gsp_tu10x.bin"), (Family::Ad10x, "gsp_ga10x.bin")] {
+    for (family, file) in [(Family::Tu10x, "gsp_tu10x.bin"), (Family::Tu11x, "gsp_tu10x.bin"), (Family::Ad10x, "gsp_ga10x.bin")] {
         reset(true, vec![failed(-2, 0), found(2)]);
         let mut gpu = Ga10xGsp::new(Release::V580_178_04, family);
         assert_eq!(gpu.gsprm_load(), Ok(()));

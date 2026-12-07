@@ -1342,11 +1342,13 @@ impl Ga10xGsp {
         };
         let mut active_release = self.release;
         let mut fallback = if auto {
-            match active_release {
+            let next = match active_release {
                 GspFwRelease::V580_178_04 => Some(GspFwRelease::V580_196_07),
                 GspFwRelease::V580_196_07 => Some(GspFwRelease::V580_178_04),
                 _ => None,
-            }
+            };
+            // Turing and GA100 need bundled Booters for the fallback release.
+            next.filter(|&n| !self.tu_falcons() || booters_for(self.fw_family, n).is_some())
         } else {
             None
         };
