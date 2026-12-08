@@ -50,6 +50,7 @@
 //!
 //! Slice 6 adds the channel classes and their controls (`rmapi::channel`, hardware effects
 //! behind `channel::Engine`) and the event class (`rmapi::event`).
+use super::mem_mapper::{MemMapperNode, ObjectIdentities, MM_OBJ_ID_MISSING};
 use crate::mmu::ramin::Aperture;
 use crate::resources::ResourceDescriptor;
 use crate::rmapi::channel::{self, Engine, MemoryInfo, PageDir, Resolver, SpaceInfo};
@@ -3671,7 +3672,7 @@ fn fb_info_index_val(
     idx: u32,
 ) -> Result<u32, NvStatus> {
     let val = match idx {
-        0x7 | 0x10 | 0x17 | 0x18 | 0x30 | 0x32 | 0x33 | 0x34 | 0x36 | 0x3a => 0,
+        0x10 | 0x17 | 0x18 | 0x30 | 0x32 | 0x33 | 0x34 | 0x36 | 0x3a => 0,
         0x4 | 0x19 => match topology {
             Some(t) => t.fbp_count,
             None => return Err(status::NOT_SUPPORTED),
@@ -3682,7 +3683,7 @@ fn fb_info_index_val(
             None => return Err(status::NOT_SUPPORTED),
         },
         0x1d | 0x1f => bar1_avail_kib,
-        0x8 | 0x20 => ram_kib,
+        0x7 | 0x8 | 0x20 => ram_kib,
         0x9 => heap_kib,
         0xa => heap_kib.min(bar1_kib),
         0xb => match topology {
@@ -4006,9 +4007,9 @@ fn fb_info_v1_with_stats(
 }
 
 /// Patches `0x2080_1303` (`NV2080_CTRL_CMD_FB_GET_INFO_V2`) replies returned by GSP-RM so
-/// `RAM_SIZE` (`0x08`, clamped to `ram_cap_bytes` when non-zero), `HEAP_SIZE` (`0x09`),
-/// `LARGEST_FREE_REGION_SIZE_KB` (`0x12`), and `HEAP_FREE` (`0x16`) agree with the
-/// kernel-side capped client heap (`#174`).
+/// `RAM_SIZE` (`0x07`) and `TOTAL_RAM_SIZE` (`0x08`) (clamped to `ram_cap_bytes` when
+/// non-zero), `HEAP_SIZE` (`0x09`), `LARGEST_FREE_REGION_SIZE_KB` (`0x12`), and
+/// `HEAP_FREE` (`0x16`) agree with the kernel-side capped client heap (`#174`, `#817`).
 pub fn patch_fb_info_v2_gsp_reply(
     params: &mut [u8],
     ram_cap_bytes: u64,
@@ -4030,7 +4031,7 @@ pub fn patch_fb_info_v2_gsp_reply(
     for i in 0..count {
         let idx = get(params, 4 + i * 8);
         match idx {
-            0x08 if ram_cap_kib != 0 => {
+            0x07 | 0x08 if ram_cap_kib != 0 => {
                 let gsp_ram_kib = get(params, 8 + i * 8);
                 if gsp_ram_kib == 0 || gsp_ram_kib > ram_cap_kib {
                     put(params, 8 + i * 8, ram_cap_kib);
@@ -4770,6 +4771,8 @@ pub struct DmaMapRecord {
     pub phys_backing: Option<Backing>,
     pub pending_cleanup: bool,
     pub hw_mapped: bool,
+    /// Memory Mapper reservation or recovery record. `hw_mapped` marks the pin handoff.
+    pub mem_mapper_cleanup: bool,
     /// True when `dma` is a `FLAG_SPARSE` virtual allocation (so freeing backing memory while
     /// `dma` remains live restores sparse PTEs).
     pub dma_sparse: bool,
@@ -4975,6 +4978,7 @@ pub struct GpuClasses<const N: usize, A: RmAlloc = DefaultAlloc> {
     entries: Slab<Entry, N, A>,
     /// O(1) chained hash index over `entries` keyed by `(client, handle)`.
     entry_index: HandleIndex<A>,
+    entry_ids: ObjectIdentities<A>,
     spaces: Slab<SpaceEntry, 0, A>,
     next_space_id: u64,
     p2p: Slab<P2pEntry, 0, A>,
@@ -5018,6 +5022,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         Self {
             entries: Slab::new(),
             entry_index: HandleIndex::new(),
+            entry_ids: ObjectIdentities::new(),
             spaces: Slab::new(),
             next_space_id: 1,
             p2p: Slab::new(),
@@ -5775,11 +5780,88 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             })
             .map(|e| e.handle)
     }
+    fn mem_mapper_context_dma(&self, client: u32, handle: u32) -> Option<(u32, u64)> {
+        let slot = self.entry_slot(client, handle)?;
+        let entry = self.entries[slot].as_ref()?;
+        (entry.kind == Kind::ContextDma && entry.instance != 0)
+            .then(|| (entry.instance, self.entry_ids.get(slot)))
+    }
+
+    fn mem_mapper_semsurf_id(&self, client: u32, handle: u32) -> Option<u64> {
+        let slot = self.entry_slot(client, handle)?;
+        let entry = self.entries[slot].as_ref()?;
+        (entry.kind == Kind::SemaphoreSurface && self.find_semsurf(entry.instance).is_some())
+            .then(|| self.entry_ids.get(slot))
+    }
+
+    /// Captures the identities of the handles referenced by a Memory Mapper operation.
+    pub fn stamp_mem_mapper_op(&self, client: u32, h_semsurf: u32, op: &mut MemMapperNode) {
+        op.virt_obj_id = 0;
+        op.phys_obj_id = 0;
+        op.ctxdma_obj_id = 0;
+        op.semsurf_obj_id = 0;
+        if matches!(op.op_type, 1 | 2) {
+            op.virt_obj_id = self
+                .memory
+                .object_id(client, op.h_virt)
+                .unwrap_or(MM_OBJ_ID_MISSING);
+        }
+        if op.op_type == 1 {
+            let (h_phys, ctxdma_id) = self
+                .mem_mapper_context_dma(client, op.h_phys)
+                .unwrap_or((op.h_phys, 0));
+            op.phys_obj_id = self
+                .memory
+                .object_id(client, h_phys)
+                .unwrap_or(MM_OBJ_ID_MISSING);
+            op.ctxdma_obj_id = ctxdma_id;
+        }
+        if matches!(op.op_type, 3 | 4) {
+            op.semsurf_obj_id = self
+                .mem_mapper_semsurf_id(client, h_semsurf)
+                .unwrap_or(MM_OBJ_ID_MISSING);
+        }
+    }
+
+    /// Rejects a queued operation whose handles were freed or reused since submission.
+    pub fn verify_mem_mapper_op(
+        &self,
+        client: u32,
+        h_semsurf: u32,
+        op: &MemMapperNode,
+    ) -> Result<(), NvStatus> {
+        let virt_id = if matches!(op.op_type, 1 | 2) {
+            self.memory.object_id(client, op.h_virt)
+        } else {
+            None
+        };
+        let (phys_id, ctxdma_id) = if op.op_type == 1 {
+            let (h_phys, ctxdma_id) = self
+                .mem_mapper_context_dma(client, op.h_phys)
+                .unwrap_or((op.h_phys, 0));
+            (
+                self.memory.object_id(client, h_phys),
+                (ctxdma_id != 0).then_some(ctxdma_id),
+            )
+        } else {
+            (None, None)
+        };
+        let semsurf_id = if matches!(op.op_type, 3 | 4) {
+            self.mem_mapper_semsurf_id(client, h_semsurf)
+        } else {
+            None
+        };
+        super::mem_mapper::verify_mm_op_identities(op, virt_id, phys_id, ctxdma_id, semsurf_id)
+            .map_err(NvStatus)
+    }
+
     pub fn insert_entry(&mut self, entry: Entry) -> Result<(), NvStatus> {
         let slot = self
             .entries
-            .insert(entry)
+            .alloc_slot()
             .ok_or(status::INSUFFICIENT_RESOURCES)?;
+        self.entry_ids.assign(slot)?;
+        self.entries[slot] = Some(entry);
         self.entry_index.insert(entry.client, entry.handle, slot);
         Ok(())
     }
@@ -5818,13 +5900,8 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         if self.fail_entry_insert {
             return status::INSUFFICIENT_RESOURCES;
         }
-        match self.entries.insert(entry) {
-            Some(slot) => {
-                self.entry_index.insert(entry.client, entry.handle, slot);
-                status::OK
-            }
-            None => status::INSUFFICIENT_RESOURCES,
-        }
+        self.insert_entry(entry)
+            .map_or_else(|st| st, |()| status::OK)
     }
     fn find_mut(&mut self, client: u32, handle: u32) -> Option<&mut Entry> {
         let slot = self.entry_slot(client, handle)?;
@@ -6413,6 +6490,29 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             }
         }
     }
+    pub(super) fn has_overlapping_quarantined_va(
+        &self,
+        gpu: u32,
+        space_pdb: u64,
+        space_id: u64,
+        va: u64,
+        end: u64,
+    ) -> bool {
+        va < end
+            && self.memory.objects.iter().flatten().any(|obj| {
+                matches!(
+                    obj.backing,
+                    Backing::QuarantinedVirtual {
+                        space_pdb: q_pdb,
+                        space_id: q_sid,
+                        range,
+                    } if memory::hw_space_matches(obj.gpu, q_pdb, q_sid, gpu, space_pdb, space_id)
+                        && va <= range.last
+                        && range.base < end
+                )
+            })
+    }
+
     /// Reserves a `dma_maps` slot for `(client, dma, memory, va)` before modifying page tables.
     /// Rejects any overlapping interval in the same `(gpu, space_pdb, space_id)` (including
     /// `Backing::QuarantinedVirtual` extents) or `(client, dma)` unless it is an exact same-key,
@@ -6431,23 +6531,8 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         size: u64,
     ) -> Result<(), NvStatus> {
         let end = va.checked_add(size).ok_or(status::INVALID_ARGUMENT)?;
-        if size != 0 {
-            let end_incl = end - 1;
-            for obj in self.memory.objects.iter().flatten() {
-                if let Backing::QuarantinedVirtual {
-                    space_pdb: q_pdb,
-                    space_id: q_sid,
-                    range: ext,
-                } = obj.backing
-                {
-                    if memory::hw_space_matches(obj.gpu, q_pdb, q_sid, gpu, space_pdb, space_id)
-                        && va <= ext.last
-                        && end_incl >= ext.base
-                    {
-                        return Err(status::INVALID_ARGUMENT);
-                    }
-                }
-            }
+        if self.has_overlapping_quarantined_va(gpu, space_pdb, space_id, va, end) {
+            return Err(status::INVALID_ARGUMENT);
         }
         let mut exact_match = false;
         for slot in self.dma_maps.iter().flatten() {
@@ -6509,6 +6594,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             phys_backing: None,
             pending_cleanup: false,
             hw_mapped: false,
+            mem_mapper_cleanup: false,
             dma_sparse: false,
         });
         Ok(())
@@ -6749,6 +6835,63 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             },
         )
     }
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn has_overlapping_dma_map_in_space(
+        &self,
+        client: u32,
+        dma: u32,
+        gpu: u32,
+        space_pdb: u64,
+        space_id: u64,
+        va: u64,
+        end: u64,
+        pending_cleanup: bool,
+    ) -> bool {
+        self.dma_maps.iter().flatten().any(|rec| {
+            rec.pending_cleanup == pending_cleanup
+                && rec.size != 0
+                && (dma_record_matches_space(rec, gpu, space_pdb, space_id)
+                    || (rec.client != 0 && rec.client == client && rec.dma == dma))
+                && rec.va < end
+                && rec.va.saturating_add(rec.size) > va
+        })
+    }
+
+    pub(super) fn reserve_unconfirmed_dma_map(&mut self, record: DmaMapRecord) -> Option<usize> {
+        #[cfg(test)]
+        if self.fail_dma_map_record {
+            return None;
+        }
+        self.dma_maps.insert(record)
+    }
+
+    pub(super) fn unconfirmed_dma_map_backing(&self, slot: usize) -> (u32, Backing) {
+        let record = self.dma_maps[slot]
+            .as_ref()
+            .expect("reserved Memory Mapper MAP");
+        (
+            record.phys_gpu,
+            record.phys_backing.expect("pinned MAP backing"),
+        )
+    }
+
+    pub(super) fn discard_unconfirmed_dma_map(&mut self, slot: usize) {
+        self.dma_maps.clear_slot(slot);
+    }
+
+    pub(super) fn commit_unconfirmed_dma_map(&mut self, slot: usize, size: u64, dma_sparse: bool) {
+        let record = self.dma_maps[slot]
+            .as_mut()
+            .expect("reserved Memory Mapper MAP");
+        if !dma_sparse {
+            record.client = 0;
+            record.dma = 0;
+        }
+        record.size = size;
+        record.hw_mapped = true;
+        record.dma_sparse = dma_sparse;
+    }
+
     pub fn has_overlapping_dma_map(&self, client: u32, dma: u32, va: u64, size: u64) -> bool {
         if size == 0 {
             return false;
@@ -8166,7 +8309,8 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                 gpu: device.gpu_id,
                 admin: scope.caller.admin,
                 allow_sysmem_userd,
-                owner,
+                owner: channel::IsolationId(owner),
+                userd_owner: channel::UserdFileOwner(scope.caller.owner),
                 params,
                 internal: scope.internal,
             },
@@ -8507,7 +8651,15 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         let Some(rec) = self.classes.dma_maps[idx] else {
             return;
         };
-        if !rec.pending_cleanup {
+        if !rec.pending_cleanup || (rec.mem_mapper_cleanup && !rec.hw_mapped) {
+            return;
+        }
+        if rec.mem_mapper_cleanup
+            && self
+                .engine
+                .space_retired(rec.gpu, rec.space_pdb, rec.space_id)
+        {
+            self.retire_pending_unmap_cleanup_at(idx, rec);
             return;
         }
         let restore_sparse = rec.dma_sparse
@@ -8532,15 +8684,36 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                 restore_sparse,
             );
             st == status::OK
-                || (self.engine.has_engine()
+                || (!rec.mem_mapper_cleanup
+                    && self.engine.has_engine()
                     && !self
                         .engine
                         .space_active(rec.gpu, rec.space_pdb, rec.space_id))
         };
         if can_release {
-            self.classes.dma_maps[idx] = None;
-            if let Some(b) = rec.phys_backing {
-                self.unpin_and_release_backing(rec.phys_gpu, rec.phys_size, b);
+            self.retire_pending_unmap_cleanup_at(idx, rec);
+        }
+    }
+
+    fn retire_pending_unmap_cleanup_at(&mut self, idx: usize, rec: DmaMapRecord) {
+        self.classes.dma_maps.clear_slot(idx);
+        if let Some(backing) = rec.phys_backing {
+            self.unpin_and_release_backing(rec.phys_gpu, rec.phys_size, backing);
+        }
+    }
+
+    #[inline(never)]
+    pub(super) fn recover_mem_mapper_map_pins(&mut self, gpu: u32, hardware_quiesced: bool) {
+        for idx in 0..self.classes.dma_maps.len() {
+            let Some(rec) = self.classes.dma_maps[idx] else {
+                continue;
+            };
+            if rec.gpu == gpu && rec.mem_mapper_cleanup && rec.hw_mapped {
+                if hardware_quiesced {
+                    self.retire_pending_unmap_cleanup_at(idx, rec);
+                } else {
+                    self.drain_pending_unmap_cleanup_at(idx);
+                }
             }
         }
     }
@@ -9708,6 +9881,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                             phys_backing: None,
                             pending_cleanup: true,
                             hw_mapped: true,
+                            mem_mapper_cleanup: false,
                             dma_sparse: false,
                         })
                         .is_err()
