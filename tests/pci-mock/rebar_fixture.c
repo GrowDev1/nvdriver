@@ -69,8 +69,11 @@ static void reset_rebar_mocks(struct pci_dev *p)
     rebar_assign_fail_once = false;
     rebar_assign_zeroes_bar1_flags = false;
     rebar_assign_zeroes_bar3_flags = false;
+    rebar_cmd_read_fail = false;
+    rebar_cmd_write_fail_at = 0;
     dev_infos = 0;
     dev_warns = 0;
+    dev_errs = 0;
 }
 
 int main(void)
@@ -341,6 +344,40 @@ int main(void)
     CHECK(pci_resource_len(&p, 2) == (128ULL << 30));
     CHECK(dev_warns == 1);
     nv_rs_pci_put(lease);
+
+    /* 18. PCI_COMMAND cannot be read: nothing is released or resized, and BAR1 keeps its 128 GiB placement. */
+    p = gb202_rebar_dev();
+    reset_rebar_mocks(&p);
+    rebar_possible_sizes = (1UL << 8) | (1UL << 17) | (1UL << 18);
+    rebar_cmd_read_fail = true;
+    CHECK(!nv_rs_pci_open(&p, &lease));
+    CHECK(rebar_resize_calls == 0 && rebar_releases == 0 && rebar_cmd_writes == 0);
+    CHECK(!(p.resource[2].flags & IORESOURCE_UNSET) && pci_resource_len(&p, 2) == (128ULL << 30));
+    CHECK(dev_warns == 1 && dev_errs == 0);
+    nv_rs_pci_put(lease);
+
+    /* 19. Memory decoding cannot be turned off: nothing is released or resized. */
+    p = gb202_rebar_dev();
+    reset_rebar_mocks(&p);
+    rebar_possible_sizes = (1UL << 8) | (1UL << 17) | (1UL << 18);
+    rebar_cmd_write_fail_at = 1;
+    CHECK(!nv_rs_pci_open(&p, &lease));
+    CHECK(rebar_resize_calls == 0 && rebar_releases == 0 && rebar_cmd_writes == 1);
+    CHECK(rebar_pci_cmd & PCI_COMMAND_MEMORY);
+    CHECK(!(p.resource[2].flags & IORESOURCE_UNSET) && pci_resource_len(&p, 2) == (128ULL << 30));
+    CHECK(dev_warns == 1 && dev_errs == 0);
+    nv_rs_pci_put(lease);
+
+    /* 20. The grow works but PCI_COMMAND cannot be written back: probe fails instead of running with memory
+     * decoding off. */
+    p = gb202_rebar_dev();
+    reset_rebar_mocks(&p);
+    rebar_possible_sizes = (1UL << 8) | (1UL << 17) | (1UL << 18);
+    rebar_cmd_write_fail_at = 2;
+    lease = NULL;
+    CHECK(nv_rs_pci_open(&p, &lease) == -EIO);
+    CHECK(lease == NULL && rebar_resize_calls == 1 && rebar_cmd_writes == 2);
+    CHECK(dev_errs == 1);
 
     CHECK(allocations == 0 && warnings == 0);
     printf("{\"production_rebar_checks\":%u,\"physical_device_access\":false}\n", checks);
