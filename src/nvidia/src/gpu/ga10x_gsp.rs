@@ -4476,10 +4476,29 @@ mod tests {
         );
         // the kernel sends it at boot on GA100 before the class DB sync, which then decides the exposed engines
         let glue = include_str!("../../kernel/ga10x.rs");
-        assert!(glue.contains("Ok(0) => match fw::ga100_pce_lce_map(hub, hubs, gen4, upd) {"));
-        assert!(glue.contains("self.rm_control(c, s, fw::CE_UPDATE_PCE_LCE_V2, upd)"));
         assert!(glue.contains("self.ce_pce_lce_update();"));
         assert!(glue.contains("self.mem.ce_class_db = ga100"));
+    }
+
+    #[test]
+    fn ga100_pce_lce_update_requires_topology_copyback() {
+        let glue = include_str!("../../kernel/ga10x.rs");
+        let (_, body) = glue.split_once("fn ce_pce_lce_update(&mut self) {").unwrap();
+        let (body, _) = body.split_once("\n    }").unwrap();
+        assert!(body.contains(
+            r#"let hubs = match self.rm_control_with_copyback(c, s, fw::HSHUB_GET_NUM_UNITS, &mut n) {
+            Ok((0, true)) => u32::from_le_bytes(n),
+            _ => 0,
+        };"#
+        ));
+        assert!(body.contains(
+            r#"let r = match self.rm_control_with_copyback(c, s, fw::CE_GET_HUB_PCE_MASK_V2, hub) {
+            Ok((0, true)) => match fw::ga100_pce_lce_map(hub, hubs, gen4, upd) {
+                Ok(_) => self.rm_control(c, s, fw::CE_UPDATE_PCE_LCE_V2, upd),
+                Err(_) => Err(EINVAL),
+            },
+            Ok((0, false)) => Err(EINVAL),"#
+        ));
     }
 
     #[test]

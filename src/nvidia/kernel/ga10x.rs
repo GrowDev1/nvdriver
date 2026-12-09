@@ -1528,8 +1528,8 @@ impl Ga10xGpu {
             return;
         };
         let mut n = [0u8; 4];
-        let hubs = match self.rm_control(c, s, fw::HSHUB_GET_NUM_UNITS, &mut n) {
-            Ok(0) => u32::from_le_bytes(n),
+        let hubs = match self.rm_control_with_copyback(c, s, fw::HSHUB_GET_NUM_UNITS, &mut n) {
+            Ok((0, true)) => u32::from_le_bytes(n),
             _ => 0,
         };
         // stock takes the root port speed (in a VM the hypervisor's word at config 0xe8, 0 = Gen4); the GPU's own
@@ -1538,12 +1538,14 @@ impl Ga10xGpu {
         let gen4 = (self.mem.regs.rd(0x8_8088) >> 16) & 0xf >= 4;
         let b = pb.get();
         let (hub, upd) = b.split_at_mut(fw::CE_HUB_PCE_V2_BYTES);
-        let r = match self.rm_control(c, s, fw::CE_GET_HUB_PCE_MASK_V2, hub) {
-            Ok(0) => match fw::ga100_pce_lce_map(hub, hubs, gen4, upd) {
+        let r = match self.rm_control_with_copyback(c, s, fw::CE_GET_HUB_PCE_MASK_V2, hub) {
+            Ok((0, true)) => match fw::ga100_pce_lce_map(hub, hubs, gen4, upd) {
                 Ok(_) => self.rm_control(c, s, fw::CE_UPDATE_PCE_LCE_V2, upd),
                 Err(_) => Err(EINVAL),
             },
-            other => other,
+            Ok((0, false)) => Err(EINVAL),
+            Ok((status, _)) => Ok(status),
+            Err(e) => Err(e),
         };
         let w = |o: &[u8], off: usize| u64::from(fw::rd32(o, off).unwrap_or(0));
         // the map as nibbles: PCE 0..15; then PCE 16, 17, each GRCE as SHARED << 4 | SHARED_LCE (8 bits each),
