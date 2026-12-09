@@ -29,6 +29,21 @@
 #endif
 #endif
 #include "pci_adapter.h"
+
+/* Linux resource index of GPU BAR `bar`: 0 is BAR0 (registers), 1 is BAR1 (the video memory
+ * aperture), 2 is BAR3 (the instance memory window). A 64-bit BAR takes two resource slots, so the
+ * index of a later BAR depends on the width of the BARs before it. Most boards have a 32-bit BAR0
+ * (BAR1 is resource 1, BAR3 is resource 3). RTX PRO 6000 Blackwell Server Edition has a 64-bit
+ * BAR0, so there BAR1 is resource 2 and BAR3 is resource 4. */
+int nv_rs_pci_bar_index(struct pci_dev *pdev, unsigned int bar)
+{
+    int i = 0;
+
+    while (bar--)
+        i += (pci_resource_flags(pdev, i) & IORESOURCE_MEM_64) ? 2 : 1;
+    return i;
+}
+
 #if (!defined(NV_RS_PCI_HOST_FIXTURE) || defined(NV_RS_PCI_TEST_REBAR)) && !defined(NV_RS_PCI_TEST_EDU)
 #if !defined(NV_RS_PCI_HOST_FIXTURE)
 #include "sriov_reveal.h"
@@ -597,8 +612,8 @@ int nv_rs_pci_open(struct pci_dev *pdev, struct nv_rs_pci **out)
              * avoid growing BAR1 into bridge window space that VF BARs may need. */
         } else if (skip_rebar) {
 #if !defined(NV_RS_PCI_HOST_FIXTURE)
-            const int bar1 = 1;
-            const int bar3 = 3;
+            const int bar1 = nv_rs_pci_bar_index(pdev, 1);
+            const int bar3 = nv_rs_pci_bar_index(pdev, 2);
             const int target_bar1_size = 8; /* 256 MiB (1 MiB << 8) */
             bool had_bar1 = nv_rs_pci_bar_is_assigned(pdev, bar1);
             resource_size_t bar1_len = had_bar1 ? pci_resource_len(pdev, bar1) : 0;
@@ -838,8 +853,8 @@ int nv_rs_pci_open(struct pci_dev *pdev, struct nv_rs_pci **out)
             }
 #endif
         } else {
-            const int bar1 = 1;
-            const int bar3 = 3;
+            const int bar1 = nv_rs_pci_bar_index(pdev, 1);
+            const int bar3 = nv_rs_pci_bar_index(pdev, 2);
             resource_size_t bar1_len = pci_resource_len(pdev, bar1);
             unsigned long sizes = bar1_len ? pci_rebar_get_possible_sizes(pdev, bar1) : 0;
             if (sizes != 0) {
@@ -1307,8 +1322,8 @@ int nv_rs_pci_bar2_map(struct nv_rs_pci *p, u64 bytes)
     mutex_lock(&p->access);
     if (nv_rs_pci_is_removed(p)) error = -ENODEV;
     else if (p->bar2) error = -EBUSY;
-    else if (!(pci_resource_flags(p->pdev, 3) & IORESOURCE_MEM) ||
-             !pci_resource_start(p->pdev, 3) || pci_resource_len(p->pdev, 3) < bytes)
+    else if (!(pci_resource_flags(p->pdev, nv_rs_pci_bar_index(p->pdev, 2)) & IORESOURCE_MEM) ||
+             !pci_resource_start(p->pdev, nv_rs_pci_bar_index(p->pdev, 2)) || pci_resource_len(p->pdev, nv_rs_pci_bar_index(p->pdev, 2)) < bytes)
         error = -ENXIO;
     else {
         p->bar2 = pci_iomap(p->pdev, 3, bytes);
@@ -1349,7 +1364,7 @@ int nv_rs_pci_bar2_write32(struct nv_rs_pci *p, u64 offset, u32 value)
 {
     return nv_rs_pci_bar2_access(p, offset, &value, true);
 }
-/* Direct bring-up only: the BAR1 aperture (PCI resource 1 on these GPUs).
+/* Direct bring-up only: the BAR1 aperture (PCI resource nv_rs_pci_bar_index(pdev, 1)).
  * `bytes` reports its PCI size. `map` maps `bytes` of it from `offset`,
  * uncached like the BAR2 window; accesses are relative to that window. The
  * mapping is dropped by unmap or with the lease. */
@@ -1360,9 +1375,9 @@ int nv_rs_pci_bar1_bytes(struct nv_rs_pci *p, u64 *bytes)
     return -ENODEV;
 #else
     if (nv_rs_pci_is_removed(p)) return -ENODEV;
-    if (!(pci_resource_flags(p->pdev, 1) & IORESOURCE_MEM) || !pci_resource_start(p->pdev, 1))
+    if (!(pci_resource_flags(p->pdev, nv_rs_pci_bar_index(p->pdev, 1)) & IORESOURCE_MEM) || !pci_resource_start(p->pdev, nv_rs_pci_bar_index(p->pdev, 1)))
         return -ENXIO;
-    *bytes = pci_resource_len(p->pdev, 1);
+    *bytes = pci_resource_len(p->pdev, nv_rs_pci_bar_index(p->pdev, 1));
     return 0;
 #endif
 }
@@ -1376,12 +1391,12 @@ int nv_rs_pci_bar1_map(struct nv_rs_pci *p, u64 offset, u64 bytes)
     mutex_lock(&p->access);
     if (nv_rs_pci_is_removed(p)) error = -ENODEV;
     else if (p->bar1) error = -EBUSY;
-    else if (!(pci_resource_flags(p->pdev, 1) & IORESOURCE_MEM) ||
-             !pci_resource_start(p->pdev, 1) || pci_resource_len(p->pdev, 1) < bytes ||
-             offset > pci_resource_len(p->pdev, 1) - bytes)
+    else if (!(pci_resource_flags(p->pdev, nv_rs_pci_bar_index(p->pdev, 1)) & IORESOURCE_MEM) ||
+             !pci_resource_start(p->pdev, nv_rs_pci_bar_index(p->pdev, 1)) || pci_resource_len(p->pdev, nv_rs_pci_bar_index(p->pdev, 1)) < bytes ||
+             offset > pci_resource_len(p->pdev, nv_rs_pci_bar_index(p->pdev, 1)) - bytes)
         error = -ENXIO;
     else {
-        p->bar1 = pci_iomap_range(p->pdev, 1, offset, bytes);
+        p->bar1 = pci_iomap_range(p->pdev, nv_rs_pci_bar_index(p->pdev, 1), offset, bytes);
         if (!p->bar1) error = -ENOMEM;
         else p->bar1_length = bytes;
     }
@@ -1436,13 +1451,13 @@ int nv_rs_pci_bar1_zero_wc(struct nv_rs_pci *p, u64 offset, u64 bytes)
     mutex_lock(&p->access);
     if (nv_rs_pci_is_removed(p))
         err = -ENODEV;
-    else if (!(pci_resource_flags(p->pdev, 1) & IORESOURCE_MEM) ||
-             !pci_resource_start(p->pdev, 1) ||
-             bytes > pci_resource_len(p->pdev, 1) ||
-             offset > pci_resource_len(p->pdev, 1) - bytes)
+    else if (!(pci_resource_flags(p->pdev, nv_rs_pci_bar_index(p->pdev, 1)) & IORESOURCE_MEM) ||
+             !pci_resource_start(p->pdev, nv_rs_pci_bar_index(p->pdev, 1)) ||
+             bytes > pci_resource_len(p->pdev, nv_rs_pci_bar_index(p->pdev, 1)) ||
+             offset > pci_resource_len(p->pdev, nv_rs_pci_bar_index(p->pdev, 1)) - bytes)
         err = -ENXIO;
     else
-        bar1_start = pci_resource_start(p->pdev, 1);
+        bar1_start = pci_resource_start(p->pdev, nv_rs_pci_bar_index(p->pdev, 1));
     mutex_unlock(&p->access);
     if (err)
         return err;
@@ -1514,11 +1529,11 @@ int nv_rs_pci_bar1_zero(struct nv_rs_pci *p, u64 offset, u64 bytes)
 
     if (!p || !bytes || ((offset | bytes) & 0xfff)) return -EINVAL;
     if (nv_rs_pci_is_removed(p)) return -ENODEV;
-    if (!(pci_resource_flags(p->pdev, 1) & IORESOURCE_MEM) ||
-        !pci_resource_start(p->pdev, 1) || pci_resource_len(p->pdev, 1) < bytes ||
-        offset > pci_resource_len(p->pdev, 1) - bytes)
+    if (!(pci_resource_flags(p->pdev, nv_rs_pci_bar_index(p->pdev, 1)) & IORESOURCE_MEM) ||
+        !pci_resource_start(p->pdev, nv_rs_pci_bar_index(p->pdev, 1)) || pci_resource_len(p->pdev, nv_rs_pci_bar_index(p->pdev, 1)) < bytes ||
+        offset > pci_resource_len(p->pdev, nv_rs_pci_bar_index(p->pdev, 1)) - bytes)
         return -ENXIO;
-    va = ioremap_wc(pci_resource_start(p->pdev, 1) + offset, bytes);
+    va = ioremap_wc(pci_resource_start(p->pdev, nv_rs_pci_bar_index(p->pdev, 1)) + offset, bytes);
     if (!va) return -ENOMEM;
     memset_io(va, 0, bytes);
     nv_rs_pci_context_wc_flush();
@@ -1540,12 +1555,12 @@ int nv_rs_pci_bar1_wc_map(struct nv_rs_pci *p, u64 offset, u64 bytes)
     mutex_lock(&p->access);
     if (nv_rs_pci_is_removed(p)) error = -ENODEV;
     else if (p->bar1_wc) error = -EBUSY;
-    else if (!(pci_resource_flags(p->pdev, 1) & IORESOURCE_MEM) ||
-             !pci_resource_start(p->pdev, 1) || pci_resource_len(p->pdev, 1) < bytes ||
-             offset > pci_resource_len(p->pdev, 1) - bytes)
+    else if (!(pci_resource_flags(p->pdev, nv_rs_pci_bar_index(p->pdev, 1)) & IORESOURCE_MEM) ||
+             !pci_resource_start(p->pdev, nv_rs_pci_bar_index(p->pdev, 1)) || pci_resource_len(p->pdev, nv_rs_pci_bar_index(p->pdev, 1)) < bytes ||
+             offset > pci_resource_len(p->pdev, nv_rs_pci_bar_index(p->pdev, 1)) - bytes)
         error = -ENXIO;
     else {
-        p->bar1_wc = ioremap_wc(pci_resource_start(p->pdev, 1) + offset, bytes);
+        p->bar1_wc = ioremap_wc(pci_resource_start(p->pdev, nv_rs_pci_bar_index(p->pdev, 1)) + offset, bytes);
         if (!p->bar1_wc) error = -ENOMEM;
         else p->bar1_wc_length = bytes;
     }

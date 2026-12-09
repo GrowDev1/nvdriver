@@ -14,6 +14,7 @@ typedef uint64_t resource_size_t;
 #define __iomem
 #define GFP_KERNEL 0
 #define IORESOURCE_MEM 0x200
+#define IORESOURCE_MEM_64 0x00100000UL
 #define IORESOURCE_UNSET 0x20000000UL
 #define PCI_COMMAND 0x04
 #define PCI_COMMAND_MEMORY 0x02

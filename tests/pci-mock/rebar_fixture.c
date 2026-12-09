@@ -18,9 +18,9 @@ static struct pci_dev base_rebar_dev(void)
     p.start = 0x100000;
     p.length = sizeof mmio;
     p.flags = IORESOURCE_MEM;
-    /* Start with 256 MiB BAR1 (ReBAR size 8) and 32 MiB BAR3. */
+    /* Start with 256 MiB BAR1 (ReBAR size 8, 64-bit as on real GPUs, so BAR3 is resource 3) and 32 MiB BAR3. */
     p.resource[1].len = 256ULL << 20;
-    p.resource[1].flags = IORESOURCE_MEM;
+    p.resource[1].flags = IORESOURCE_MEM | IORESOURCE_MEM_64;
     p.resource[3].len = 32ULL << 20;
     p.resource[3].flags = IORESOURCE_MEM;
     return p;
@@ -164,6 +164,34 @@ int main(void)
     CHECK(rebar_assign_calls == 2);
     CHECK(dev_warns == 2);
     CHECK(rebar_pci_cmd == (PCI_COMMAND_MEMORY | 0x04));
+    nv_rs_pci_put(lease);
+
+    /* 9. BAR index helper. The usual layout has a 32-bit BAR0, so BAR1 is resource 1 and BAR3 is resource 3. */
+    p = base_rebar_dev();
+    CHECK(nv_rs_pci_bar_index(&p, 0) == 0);
+    CHECK(nv_rs_pci_bar_index(&p, 1) == 1);
+    CHECK(nv_rs_pci_bar_index(&p, 2) == 3);
+
+    /* 10. RTX PRO 6000 Blackwell Server Edition (GB202, 10de:2bb5): BAR0 is 64-bit, so BAR1 is resource 2
+     * (128 GiB) and BAR3 is resource 4. Resource 1 is the upper half of BAR0 and has no length. */
+    p = base_rebar_dev();
+    reset_rebar_mocks(&p);
+    p.flags = IORESOURCE_MEM | IORESOURCE_MEM_64;
+    p.resource[2].start = 0x2000000000ULL;
+    p.resource[2].len = 128ULL << 30;
+    p.resource[2].flags = IORESOURCE_MEM | IORESOURCE_MEM_64;
+    p.resource[4] = p.resource[3];
+    p.resource[1] = (struct resource){0};
+    p.resource[3] = (struct resource){0};
+    CHECK(nv_rs_pci_bar_index(&p, 1) == 2);
+    CHECK(nv_rs_pci_bar_index(&p, 2) == 4);
+    CHECK(!nv_rs_pci_open(&p, &lease));
+    {
+        u64 bar1_bytes = 0;
+        CHECK(!nv_rs_pci_bar1_bytes(lease, &bar1_bytes));
+        CHECK(bar1_bytes == (128ULL << 30));
+    }
+    CHECK(rebar_resize_calls == 0);
     nv_rs_pci_put(lease);
 
     CHECK(allocations == 0 && warnings == 0);
