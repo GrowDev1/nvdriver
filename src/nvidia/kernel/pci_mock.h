@@ -148,6 +148,8 @@ static void pci_release_resource(struct pci_dev *p,int bar){rebar_releases++;reb
 static int pci_resize_resource(struct pci_dev *p,int bar,int size){
  if(rebar_resize_calls<8)rebar_resize_history[rebar_resize_calls]=size;
  rebar_resize_calls++;
+ /* As in Linux: a resize needs the BAR released first (3-argument pci_resize_resource()). */
+ if(!(p->resource[bar].flags&IORESOURCE_UNSET))return -EBUSY;
  if(rebar_resize_error_size>=0&&size==rebar_resize_error_size)return -EIO;
  if(rebar_enospc_above_size>=0&&size>rebar_enospc_above_size)return -ENOSPC;
  p->resource[bar].end=p->resource[bar].start+((1ULL<<20)<<size)-1;

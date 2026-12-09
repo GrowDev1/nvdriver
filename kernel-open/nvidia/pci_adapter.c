@@ -926,6 +926,14 @@ int nv_rs_pci_open(struct pci_dev *pdev, struct nv_rs_pci **out)
                         if ((pci_resource_flags(pdev, bar1) & IORESOURCE_UNSET) ||
                             (release_bar3 && (pci_resource_flags(pdev, bar3) & IORESOURCE_UNSET))) {
                             if (resized) {
+#if !defined(NV_RS_PCI_RESIZE_EXCLUDE_BARS) && LINUX_VERSION_CODE < KERNEL_VERSION(6, 19, 0)
+                                /* The 3-argument pci_resize_resource() returns -EBUSY if
+                                 * BAR1 is currently assigned; release moved BARs first. */
+                                if (!(pci_resource_flags(pdev, bar1) & IORESOURCE_UNSET))
+                                    pci_release_resource(pdev, bar1);
+                                if (release_bar3 && !(pci_resource_flags(pdev, bar3) & IORESOURCE_UNSET))
+                                    pci_release_resource(pdev, bar3);
+#endif
 #if defined(NV_RS_PCI_RESIZE_EXCLUDE_BARS) || LINUX_VERSION_CODE >= KERNEL_VERSION(6, 19, 0)
                                 r = pci_resize_resource(pdev, bar1, old_size, 0);
 #else
