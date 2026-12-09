@@ -787,13 +787,12 @@ def hole64_gb_for(bdfs: list[str], *, sysfs: str = "/sys/bus/pci/devices") -> in
     total = 0
     for bdf in bdfs:
         try:
-            lines = Path(sysfs, bdf, "resource").read_text().splitlines()[:6]
-        except OSError:
+            for line in Path(sysfs, bdf, "resource").read_text().splitlines()[:6]:
+                start, end = (int(v, 16) for v in line.split()[:2])
+                if end > start:
+                    total += end - start + 1
+        except (OSError, ValueError):
             continue
-        for line in lines:
-            start, end = (int(v, 16) for v in line.split()[:2])
-            if end > start:
-                total += end - start + 1
     need = 1 << max(0, (2 * total - 1).bit_length() - 30) if total else 0
     return max(floor, need)
 

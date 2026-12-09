@@ -1315,18 +1315,20 @@ static int nv_rs_pci_access(struct nv_rs_pci *p, u64 offset, u32 *value, bool wr
 int nv_rs_pci_bar2_map(struct nv_rs_pci *p, u64 bytes)
 {
     int error = 0;
+    int bar3;
     if (!p || !bytes || (bytes & 0xfff)) return -EINVAL;
 #ifdef NV_RS_PCI_TEST_EDU
     return -ENODEV;
 #else
+    bar3 = nv_rs_pci_bar_index(p->pdev, 2);
     mutex_lock(&p->access);
     if (nv_rs_pci_is_removed(p)) error = -ENODEV;
     else if (p->bar2) error = -EBUSY;
-    else if (!(pci_resource_flags(p->pdev, nv_rs_pci_bar_index(p->pdev, 2)) & IORESOURCE_MEM) ||
-             !pci_resource_start(p->pdev, nv_rs_pci_bar_index(p->pdev, 2)) || pci_resource_len(p->pdev, nv_rs_pci_bar_index(p->pdev, 2)) < bytes)
+    else if (!(pci_resource_flags(p->pdev, bar3) & IORESOURCE_MEM) ||
+             !pci_resource_start(p->pdev, bar3) || pci_resource_len(p->pdev, bar3) < bytes)
         error = -ENXIO;
     else {
-        p->bar2 = pci_iomap(p->pdev, 3, bytes);
+        p->bar2 = pci_iomap(p->pdev, bar3, bytes);
         if (!p->bar2) error = -ENOMEM;
         else p->bar2_length = bytes;
     }
@@ -1364,7 +1366,7 @@ int nv_rs_pci_bar2_write32(struct nv_rs_pci *p, u64 offset, u32 value)
 {
     return nv_rs_pci_bar2_access(p, offset, &value, true);
 }
-/* Direct bring-up only: the BAR1 aperture (PCI resource nv_rs_pci_bar_index(pdev, 1)).
+/* Direct bring-up only: the BAR1 aperture (resource 1, or 2 after a 64-bit BAR0).
  * `bytes` reports its PCI size. `map` maps `bytes` of it from `offset`,
  * uncached like the BAR2 window; accesses are relative to that window. The
  * mapping is dropped by unmap or with the lease. */

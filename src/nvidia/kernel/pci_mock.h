@@ -165,7 +165,8 @@ static int pci_enable_device_mem(struct pci_dev*p){if(fail_at==2)return -EIO;p->
 static void pci_disable_device(struct pci_dev*p){assert(p->enables);p->enables--;}
 static int pci_request_region(struct pci_dev*p,int bar,const char*name){(void)bar;(void)name;if(fail_at==3||p->region)return -EBUSY;p->region=1;return 0;}
 static void pci_release_region(struct pci_dev*p,int bar){(void)bar;assert(p->region);p->region=0;}
-static void*pci_iomap(struct pci_dev*p,int bar,int length){(void)bar;(void)length;if(fail_at==4)return NULL;p->mappings++;return mmio;}
+static int last_iomap_bar=-1;
+static void*pci_iomap(struct pci_dev*p,int bar,int length){(void)length;last_iomap_bar=bar;if(fail_at==4)return NULL;p->mappings++;return mmio;}
 /* A partial mapping of one BAR; the mock has a single window. */
 static void*pci_iomap_range(struct pci_dev*p,int bar,unsigned long offset,unsigned long length){(void)offset;return pci_iomap(p,bar,(int)length);}
 static void pci_iounmap(struct pci_dev*p,void*mem){assert(mem==mmio&&p->mappings);p->mappings--;}

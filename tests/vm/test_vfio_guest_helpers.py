@@ -466,6 +466,10 @@ class Hole64Tests(unittest.TestCase):
     def test_unreadable_resource_falls_back(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             self.assertEqual(vfio.hole64_gb_for(["0000:02:00.0", "0000:03:00.0"], sysfs=td), 128)
+            bad = Path(td) / "0000:04:00.0"
+            bad.mkdir()
+            (bad / "resource").write_text("0x2000000000\nnot-hex 0x0 0x0\n")
+            self.assertEqual(vfio.hole64_gb_for(["0000:04:00.0"], sysfs=td), 64)
 
 
 class BuildQemuCmdTests(unittest.TestCase):

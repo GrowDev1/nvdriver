@@ -181,6 +181,7 @@ int main(void)
     p.resource[2].len = 128ULL << 30;
     p.resource[2].flags = IORESOURCE_MEM | IORESOURCE_MEM_64;
     p.resource[4] = p.resource[3];
+    p.resource[4].start = 0x2ef064000000ULL;
     p.resource[1] = (struct resource){0};
     p.resource[3] = (struct resource){0};
     CHECK(nv_rs_pci_bar_index(&p, 1) == 2);
@@ -191,6 +192,11 @@ int main(void)
         CHECK(!nv_rs_pci_bar1_bytes(lease, &bar1_bytes));
         CHECK(bar1_bytes == (128ULL << 30));
     }
+    /* The BAR1 and BAR3 mappings use resources 2 and 4, not the empty resources 1 and 3. */
+    CHECK(!nv_rs_pci_bar1_map(lease, 0, 2ULL << 20) && last_iomap_bar == 2);
+    nv_rs_pci_bar1_unmap(lease);
+    CHECK(!nv_rs_pci_bar2_map(lease, 32ULL << 20) && last_iomap_bar == 4);
+    nv_rs_pci_bar2_unmap(lease);
     CHECK(rebar_resize_calls == 0);
     nv_rs_pci_put(lease);
 
