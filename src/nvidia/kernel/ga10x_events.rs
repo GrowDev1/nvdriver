@@ -187,8 +187,6 @@ pub(crate) struct Events {
     /// Consecutive level-triggered stall fires without hardware source ack; masks slot at 8 to prevent IRQ storms.
     unhandled_gsp: AtomicU32,
     unhandled_disp: AtomicU32,
-    /// Serializes the hard IRQ handler across MSI-X vectors, as `msix_isr_lock` does in stock.
-    top_lock: AtomicBool,
 }
 
 const INTR: u32 = 0xb8_0000;
@@ -542,22 +540,6 @@ pub(crate) fn dispatch_one_modeset(pm: PendingModeset) {
 unsafe extern "C" fn ga10x_top(ctx: *mut c_void, _vector: u32) -> u32 {
     unsafe {
         let e = &*ctx.cast::<Events>();
-        // Only hard IRQ handlers take this lock, so it cannot be held by interrupted work on this CPU.
-        while e
-            .top_lock
-            .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
-            .is_err()
-        {
-            core::hint::spin_loop();
-        }
-        let result = ga10x_top_locked(e);
-        e.top_lock.store(false, Ordering::Release);
-        result
-    }
-}
-
-unsafe fn ga10x_top_locked(e: &Events) -> u32 {
-    unsafe {
         e.irqs.fetch_add(1, Ordering::Relaxed);
         let got = e.collect();
         if got == 0 {
@@ -1144,7 +1126,6 @@ const GSP_EVENT_EMPTY: core::cell::UnsafeCell<Events> = core::cell::UnsafeCell::
     busy: AtomicU64::new(0),
     unhandled_gsp: AtomicU32::new(0),
     unhandled_disp: AtomicU32::new(0),
-    top_lock: AtomicBool::new(false),
 });
 const GSP_SLOT_FREE: u32 = 0;
 const GSP_SLOT_INIT: u32 = 1;
