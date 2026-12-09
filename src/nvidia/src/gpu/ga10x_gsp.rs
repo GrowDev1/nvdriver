@@ -4483,7 +4483,9 @@ mod tests {
     #[test]
     fn ga100_pce_lce_update_requires_topology_copyback() {
         let glue = include_str!("../../kernel/ga10x.rs");
-        let (_, body) = glue.split_once("fn ce_pce_lce_update(&mut self) {").unwrap();
+        let (_, body) = glue
+            .split_once("fn ce_pce_lce_update(&mut self) {")
+            .unwrap();
         let (body, _) = body.split_once("\n    }").unwrap();
         assert!(body.contains(
             r#"let hubs = match self.rm_control_with_copyback(c, s, fw::HSHUB_GET_NUM_UNITS, &mut n) {
