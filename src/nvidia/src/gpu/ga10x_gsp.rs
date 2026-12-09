@@ -2367,6 +2367,24 @@ pub const fn jt_sbios_caps_enabled(jt_caps: u32) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn ga10x_events_take_msix_then_msi_then_intx() {
+        // GA100 (81:00.0) has only MSI-X (Count=6): an MSI-only request gives -EINVAL ("events off"), so the
+        // non-stall events never arm. Stock takes every MSI-X line up to NV_RM_MAX_MSIX_LINES (8), then MSI,
+        // then INTx (OGKM nv.c nv_start_device, nv-msi.c nv_init_msix [A]).
+        let glue = include_str!("../../kernel/ga10x_events.rs");
+        assert!(!glue.contains("nv_rs_irq_prepare(g.pci, MSI, 1,"));
+        assert!(!glue.contains("nv_rs_irq_prepare(pci, MSI, 1,"));
+        assert_eq!(glue.matches("MSIX | MSI | INTX, 8, &GA10X_OPS").count(), 2);
+        // MSI-X vectors can run at the same time on other CPUs: the top half serializes like stock
+        // nvidia_isr_msix (msix_isr_lock [A]).
+        let i = glue.find("unsafe extern \"C\" fn ga10x_top(").unwrap();
+        let top = &glue[i..i + 600];
+        assert!(top.contains(".top_lock"));
+        assert!(top.contains(".compare_exchange_weak(false, true, Ordering::Acquire"));
+        assert!(glue.contains("e.top_lock.store(false, Ordering::Release);"));
+    }
+
     extern crate std;
     use super::*;
     use std::vec;
