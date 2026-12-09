@@ -75,6 +75,12 @@ static void nv_rs_pci_assign_rebar_resources(struct pci_dev *pdev,
     nv_rs_pci_restore_cleared_bar_metadata(pdev, bar3, orig_bar3);
 }
 
+static void nv_rs_pci_set_saved_rebar_size(struct resource *saved, int size)
+{
+    /* ReBAR size n decodes 1 MiB << n. */
+    saved->end = saved->start + ((resource_size_t)1 << (size + 20)) - 1;
+}
+
 static bool enable_resizable_bar = true;
 #ifndef NV_RS_PCI_HOST_FIXTURE
 module_param(enable_resizable_bar, bool, 0444);
@@ -914,6 +920,8 @@ int nv_rs_pci_open(struct pci_dev *pdev, struct nv_rs_pci **out)
                             }
                             break;
                         }
+                        if (resized)
+                            nv_rs_pci_set_saved_rebar_size(&orig_bar1, requested);
                         nv_rs_pci_assign_rebar_resources(pdev, bar1, &orig_bar1, bar3, &orig_bar3);
                         if ((pci_resource_flags(pdev, bar1) & IORESOURCE_UNSET) ||
                             (release_bar3 && (pci_resource_flags(pdev, bar3) & IORESOURCE_UNSET))) {
@@ -923,7 +931,10 @@ int nv_rs_pci_open(struct pci_dev *pdev, struct nv_rs_pci **out)
 #else
                                 r = pci_resize_resource(pdev, bar1, old_size);
 #endif
-                                if (r != 0)
+                                /* A reset BAR1 must come back at the size the ReBAR register holds. */
+                                if (r == 0)
+                                    nv_rs_pci_set_saved_rebar_size(&orig_bar1, old_size);
+                                else
                                     dev_warn(&pdev->dev,
                                              "nvdriver: failed to restore original BAR1 size (%d)\n", r);
                                 nv_rs_pci_assign_rebar_resources(pdev, bar1, &orig_bar1, bar3, &orig_bar3);

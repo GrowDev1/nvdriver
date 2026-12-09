@@ -296,6 +296,52 @@ int main(void)
     CHECK(dev_warns == 1);
     nv_rs_pci_put(lease);
 
+    /* 15. The grow resize works, the assignment resets BAR1, and the resize back to 128 GiB fails before it
+     * writes the ReBAR register: the card still decodes 256 GiB, so BAR1 must be put back at 256 GiB, not at
+     * the old size, before the second assignment. */
+    p = gb202_rebar_dev();
+    reset_rebar_mocks(&p);
+    rebar_possible_sizes = (1UL << 8) | (1UL << 17) | (1UL << 18);
+    rebar_resize_error_size = 17;
+    rebar_assign_zeroes_bar1_flags = true;
+    rebar_assign_fail_once = true;
+    CHECK(!nv_rs_pci_open(&p, &lease));
+    CHECK(rebar_resize_calls == 2 && rebar_resize_history[0] == 18 && rebar_resize_history[1] == 17);
+    CHECK(rebar_assign_calls == 2);
+    CHECK((p.resource[2].flags & (IORESOURCE_MEM | IORESOURCE_MEM_64)) == (IORESOURCE_MEM | IORESOURCE_MEM_64));
+    CHECK(!(p.resource[2].flags & IORESOURCE_UNSET));
+    CHECK(pci_resource_len(&p, 2) == (256ULL << 30));
+    CHECK(nv_rs_pci_bar_index(&p, 2) == 4);
+    CHECK(dev_warns == 1);
+    nv_rs_pci_put(lease);
+
+    /* 16. As 15, but every assignment resets BAR1: the second reset must also restore 256 GiB. */
+    p = gb202_rebar_dev();
+    reset_rebar_mocks(&p);
+    rebar_possible_sizes = (1UL << 8) | (1UL << 17) | (1UL << 18);
+    rebar_resize_error_size = 17;
+    rebar_assign_zeroes_bar1_flags = true;
+    CHECK(!nv_rs_pci_open(&p, &lease));
+    CHECK(rebar_resize_calls == 2 && rebar_assign_calls == 2);
+    CHECK((p.resource[2].flags & (IORESOURCE_MEM | IORESOURCE_MEM_64 | IORESOURCE_UNSET)) ==
+          (IORESOURCE_MEM | IORESOURCE_MEM_64 | IORESOURCE_UNSET));
+    CHECK(pci_resource_len(&p, 2) == (256ULL << 30));
+    CHECK(dev_warns == 2);
+    nv_rs_pci_put(lease);
+
+    /* 17. The resize back to 128 GiB works but the second assignment resets BAR1 again: it comes back at
+     * 128 GiB, the size the card now decodes. */
+    p = gb202_rebar_dev();
+    reset_rebar_mocks(&p);
+    rebar_possible_sizes = (1UL << 8) | (1UL << 17) | (1UL << 18);
+    rebar_assign_zeroes_bar1_flags = true;
+    CHECK(!nv_rs_pci_open(&p, &lease));
+    CHECK(rebar_resize_calls == 2 && rebar_resize_history[1] == 17 && rebar_assign_calls == 2);
+    CHECK(p.resource[2].flags & IORESOURCE_UNSET);
+    CHECK(pci_resource_len(&p, 2) == (128ULL << 30));
+    CHECK(dev_warns == 1);
+    nv_rs_pci_put(lease);
+
     CHECK(allocations == 0 && warnings == 0);
     printf("{\"production_rebar_checks\":%u,\"physical_device_access\":false}\n", checks);
     return 0;
