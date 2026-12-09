@@ -2378,7 +2378,9 @@ mod tests {
                 "nv_rs_irq_prepare({pci}, MSIX | MSI | INTX, 8, &GA10X_OPS"
             )));
         }
-        let (_, top) = glue.split_once("unsafe extern \"C\" fn ga10x_top(").unwrap();
+        let (_, top) = glue
+            .split_once("unsafe extern \"C\" fn ga10x_top(")
+            .unwrap();
         let (top, _) = top.split_once("\n}").unwrap();
         for spin in ["AtomicBool", "compare_exchange", "spin_loop"] {
             assert!(!top.contains(spin));
@@ -2386,9 +2388,13 @@ mod tests {
 
         // Serialize vectors in the IRQ adapter so forced IRQ threads get priority inheritance on RT.
         let adapter = include_str!("../../../../kernel-open/nvidia/irq_adapter.c");
-        let (_, top) = adapter.split_once("static irqreturn_t nv_rs_irq_top(").unwrap();
+        let (_, top) = adapter
+            .split_once("static irqreturn_t nv_rs_irq_top(")
+            .unwrap();
         let (top, _) = top.split_once("\n}").unwrap();
-        let (before, after) = top.split_once("owner->ops.top(owner->context, v->index)").unwrap();
+        let (before, after) = top
+            .split_once("owner->ops.top(owner->context, v->index)")
+            .unwrap();
         assert!(before.contains("spin_lock_irqsave(&owner->top_lock, flags);"));
         assert!(after.contains("spin_unlock_irqrestore(&owner->top_lock, flags);"));
     }
