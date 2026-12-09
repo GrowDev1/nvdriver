@@ -9080,7 +9080,7 @@ static bool nv_rs_rmapi_console_mapped(struct pci_dev *pdev, u64 addr)
  * (num_registered_fb, CONFIG_FB) that stock reads first is not. */
 static u8 nv_rs_rmapi_primary_device(struct pci_dev *pdev)
 {
-    static const int bars[2] = { 1, 3 };
+    const int bars[2] = { nv_rs_pci_bar_index(pdev, 1), nv_rs_pci_bar_index(pdev, 2) };
     int i;
     if ((pci_resource_flags(pdev, PCI_ROM_RESOURCE) & IORESOURCE_ROM_SHADOW) == IORESOURCE_ROM_SHADOW)
         return 1;
@@ -9100,7 +9100,7 @@ static u8 nv_rs_rmapi_primary_device(struct pci_dev *pdev)
 #endif
     for (i = 0; i < 2; i++) {
         struct resource *res;
-        resource_size_t want = pci_resource_start(pdev, bars[i]) + (bars[i] == 3 ? 0x1000000 : 0);
+        resource_size_t want = pci_resource_start(pdev, bars[i]) + (i == 1 ? 0x1000000 : 0);
         if (pci_resource_len(pdev, bars[i]) == 0)
             continue;
         for (res = pdev->resource[bars[i]].child; res; res = res->sibling) {

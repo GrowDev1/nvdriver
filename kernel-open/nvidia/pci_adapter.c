@@ -48,6 +48,33 @@ int nv_rs_pci_bar_index(struct pci_dev *pdev, unsigned int bar)
 #if !defined(NV_RS_PCI_HOST_FIXTURE)
 #include "sriov_reveal.h"
 #endif
+
+static void nv_rs_pci_restore_cleared_bar_metadata(struct pci_dev *pdev, int bar,
+                                                   const struct resource *saved)
+{
+    struct resource *r = &pdev->resource[bar];
+    resource_size_t size = resource_size(saved);
+
+    if (r->flags != 0 || !(saved->flags & IORESOURCE_MEM) || size == 0)
+        return;
+
+    r->flags = (saved->flags & ~IORESOURCE_BUSY) | IORESOURCE_UNSET;
+    r->start = 0;
+    r->end = size - 1;
+}
+
+static void nv_rs_pci_assign_rebar_resources(struct pci_dev *pdev,
+                                             int bar1, const struct resource *orig_bar1,
+                                             int bar3, const struct resource *orig_bar3)
+{
+    pci_assign_unassigned_bus_resources(pdev->bus);
+
+    /* Failed assignment can clear the BAR's flags, start and size. Restore its size and flags,
+     * marked unassigned for rollback. Keep IORESOURCE_MEM_64 so later BAR indices stay correct. */
+    nv_rs_pci_restore_cleared_bar_metadata(pdev, bar1, orig_bar1);
+    nv_rs_pci_restore_cleared_bar_metadata(pdev, bar3, orig_bar3);
+}
+
 static bool enable_resizable_bar = true;
 #ifndef NV_RS_PCI_HOST_FIXTURE
 module_param(enable_resizable_bar, bool, 0444);
@@ -124,20 +151,6 @@ static bool nv_rs_pci_bar_is_assigned(const struct pci_dev *pdev, int bar)
            r->parent != NULL &&
            r->start != 0 &&
            resource_size(r) != 0;
-}
-
-static void nv_rs_pci_restore_cleared_bar_metadata(struct pci_dev *pdev, int bar,
-                                                   const struct resource *saved)
-{
-    struct resource *r = &pdev->resource[bar];
-    resource_size_t size = resource_size(saved);
-
-    if (r->flags != 0 || !(saved->flags & IORESOURCE_MEM) || size == 0)
-        return;
-
-    r->flags = (saved->flags & ~IORESOURCE_BUSY) | IORESOURCE_UNSET;
-    r->start = 0;
-    r->end = size - 1;
 }
 #endif
 #endif
@@ -870,6 +883,7 @@ int nv_rs_pci_open(struct pci_dev *pdev, struct nv_rs_pci **out)
                     } else {
                         u16 cmd = 0;
                         int r;
+                        struct resource orig_bar1 = pdev->resource[bar1], orig_bar3 = pdev->resource[bar3];
                         bool release_bar3 = pci_resource_len(pdev, bar3) != 0 &&
                                             !(pci_resource_flags(pdev, bar3) & IORESOURCE_UNSET);
                         bool resized = false;
@@ -900,7 +914,7 @@ int nv_rs_pci_open(struct pci_dev *pdev, struct nv_rs_pci **out)
                             }
                             break;
                         }
-                        pci_assign_unassigned_bus_resources(pdev->bus);
+                        nv_rs_pci_assign_rebar_resources(pdev, bar1, &orig_bar1, bar3, &orig_bar3);
                         if ((pci_resource_flags(pdev, bar1) & IORESOURCE_UNSET) ||
                             (release_bar3 && (pci_resource_flags(pdev, bar3) & IORESOURCE_UNSET))) {
                             if (resized) {
@@ -912,7 +926,7 @@ int nv_rs_pci_open(struct pci_dev *pdev, struct nv_rs_pci **out)
                                 if (r != 0)
                                     dev_warn(&pdev->dev,
                                              "nvdriver: failed to restore original BAR1 size (%d)\n", r);
-                                pci_assign_unassigned_bus_resources(pdev->bus);
+                                nv_rs_pci_assign_rebar_resources(pdev, bar1, &orig_bar1, bar3, &orig_bar3);
                             }
                             if (pci_resource_flags(pdev, bar1) & IORESOURCE_UNSET)
                                 dev_warn(&pdev->dev,

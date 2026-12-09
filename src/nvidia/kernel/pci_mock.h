@@ -16,6 +16,7 @@ typedef uint64_t resource_size_t;
 #define IORESOURCE_MEM 0x200
 #define IORESOURCE_MEM_64 0x00100000UL
 #define IORESOURCE_UNSET 0x20000000UL
+#define IORESOURCE_BUSY 0x80000000UL
 #define PCI_COMMAND 0x04
 #define PCI_COMMAND_MEMORY 0x02
 #define PCI_COMMAND_MASTER 0x04
@@ -70,7 +71,8 @@ static inline void device_unlock(struct device *d)
 { assert(d->locked); d->locked = false; }
 struct pci_driver {const char *name;};
 #ifdef NV_RS_PCI_TEST_REBAR
-struct resource {struct resource *child; resource_size_t start,len; unsigned long flags;};
+struct resource {struct resource *child; resource_size_t start,end; unsigned long flags;};
+static inline resource_size_t resource_size(const struct resource *r){return r->end-r->start+1;}
 struct pci_host_bridge {bool preserve_config;};
 #endif
 struct pci_dev {struct pci_driver *driver;unsigned int vendor,class,domain,bus,slot,function;struct device dev;int references,enables,region,mappings;bool disconnected,master;resource_size_t start,length;unsigned long flags;
@@ -115,7 +117,8 @@ static int pci_read_config_dword(struct pci_dev*p,unsigned int offset,u32*value)
 #ifdef NV_RS_PCI_TEST_REBAR
 static unsigned long pci_resource_flags(struct pci_dev*p,int bar){return bar==0?p->flags:p->resource[bar].flags;}
 static resource_size_t pci_resource_start(struct pci_dev*p,int bar){return bar==0?p->start:p->resource[bar].start;}
-static resource_size_t pci_resource_len(struct pci_dev*p,int bar){return bar==0?p->length:p->resource[bar].len;}
+/* As in Linux: a resource whose end is 0 has no length. */
+static resource_size_t pci_resource_len(struct pci_dev*p,int bar){return bar==0?p->length:(p->resource[bar].end?resource_size(&p->resource[bar]):0);}
 static unsigned long rebar_possible_sizes;
 static struct pci_host_bridge rebar_host_bridge;
 static struct pci_dev *rebar_vga_default;
@@ -128,6 +131,8 @@ static int rebar_resize_error_size;
 static bool rebar_assign_leaves_bar1_unset;
 static bool rebar_assign_leaves_bar3_unset;
 static bool rebar_assign_fail_once;
+static bool rebar_assign_zeroes_bar1_flags,rebar_assign_zeroes_bar3_flags;
+int nv_rs_pci_bar_index(struct pci_dev *pdev, unsigned int bar);
 static int fls(unsigned long x){int r=0;while(x){x>>=1;r++;}return r;}
 static void clear_bit(int nr,unsigned long *addr){*addr &= ~(1UL<<nr);}
 static unsigned long pci_rebar_get_possible_sizes(struct pci_dev *p,int bar){(void)p;(void)bar;return rebar_possible_sizes;}
@@ -145,16 +150,29 @@ static int pci_resize_resource(struct pci_dev *p,int bar,int size){
  rebar_resize_calls++;
  if(rebar_resize_error_size>=0&&size==rebar_resize_error_size)return -EIO;
  if(rebar_enospc_above_size>=0&&size>rebar_enospc_above_size)return -ENOSPC;
- p->resource[bar].len=(1ULL<<20)<<size;
+ p->resource[bar].end=p->resource[bar].start+((1ULL<<20)<<size)-1;
  return 0;
 }
 static void pci_assign_unassigned_bus_resources(unsigned int bus){
  (void)bus;rebar_assign_calls++;
  bool fail_this = !rebar_assign_fail_once || rebar_assign_calls == 1;
+ /* Index-aware, so the 64-bit BAR0 layout (BAR1 = resource 2, BAR3 = resource 4) is covered too. */
+ int bar1=nv_rs_pci_bar_index(current,1),bar3=nv_rs_pci_bar_index(current,2);
+ if(fail_this && rebar_assign_zeroes_bar1_flags){
+  /* Linux 6.18+ resets a BAR it fails to assign: start, size and flags all become 0. */
+  current->resource[bar1]=(struct resource){0};
+  current->resource[bar3].flags &= ~IORESOURCE_UNSET;
+  return;
+ }
+ if(fail_this && rebar_assign_zeroes_bar3_flags){
+  current->resource[bar3]=(struct resource){0};
+  current->resource[bar1].flags &= ~IORESOURCE_UNSET;
+  return;
+ }
  if(!(fail_this && rebar_assign_leaves_bar1_unset))
-  current->resource[1].flags &= ~IORESOURCE_UNSET;
+  current->resource[bar1].flags &= ~IORESOURCE_UNSET;
  if(!(fail_this && rebar_assign_leaves_bar3_unset))
-  current->resource[3].flags &= ~IORESOURCE_UNSET;
+  current->resource[bar3].flags &= ~IORESOURCE_UNSET;
 }
 #else
 static unsigned long pci_resource_flags(struct pci_dev*p,int bar){(void)bar;return p->flags;}
