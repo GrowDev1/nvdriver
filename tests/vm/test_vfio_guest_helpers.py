@@ -489,6 +489,42 @@ class Hole64Tests(unittest.TestCase):
             self.assertEqual(vfio.hole64_gb_for(["0000:04:00.0"], sysfs=td), 64)
 
 
+class HostApertureTests(unittest.TestCase):
+    """The guest address width must fit the host IOMMU aperture, checked before any vfio handoff."""
+
+    @staticmethod
+    def _dmar(td: str, caps: list[str]) -> str:
+        for i, cap in enumerate(caps):
+            d = Path(td, f"dmar{i}", "intel-iommu")
+            d.mkdir(parents=True)
+            (d / "cap").write_text(f"{cap}\n")
+        return td
+
+    def test_aperture_is_smallest_mgaw(self) -> None:
+        # MGAW is cap bits 21:16, plus one. 0xd2008c40660462 -> 39 bits; 0xf9ed008cee780c66 -> 57 bits.
+        with tempfile.TemporaryDirectory() as td:
+            self.assertEqual(vfio.host_iommu_aperture_bits(sys_class=self._dmar(td, ["f9ed008cee780c66"])), 57)
+        with tempfile.TemporaryDirectory() as td:
+            root = self._dmar(td, ["f9ed008cee780c66", "d2008c40660462"])
+            self.assertEqual(vfio.host_iommu_aperture_bits(sys_class=root), 39)
+
+    def test_no_intel_iommu_is_unknown(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            self.assertIsNone(vfio.host_iommu_aperture_bits(sys_class=td))
+            Path(td, "ivhd0", "amd-iommu").mkdir(parents=True)
+            self.assertIsNone(vfio.host_iommu_aperture_bits(sys_class=td))
+            self.assertIsNone(vfio.host_iommu_aperture_bits(sys_class=self._dmar(td, ["not-hex"])))
+
+    def test_check_refuses_guest_wider_than_aperture(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = self._dmar(td, ["d2008c40660462"])
+            vfio.check_host_aperture(39, sys_class=root)
+            with self.assertRaisesRegex(RuntimeError, "40-bit.*39-bit"):
+                vfio.check_host_aperture(40, sys_class=root)
+        with tempfile.TemporaryDirectory() as td:
+            vfio.check_host_aperture(57, sys_class=td)
+
+
 class BuildQemuCmdTests(unittest.TestCase):
     """QEMU argument assembly is pure, so its shape can be asserted without a GPU."""
 
