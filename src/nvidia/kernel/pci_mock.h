@@ -101,6 +101,11 @@ static int config_read_error;
 static int dev_infos,dev_warns;
 #define dev_info(d,...) ((void)(d),++dev_infos)
 #define dev_warn(d,...) ((void)(d),++dev_warns)
+#ifdef NV_RS_PCI_TEST_REBAR
+/* Only the ReBAR paths log errors. */
+static int dev_errs;
+#define dev_err(d,...) ((void)(d),++dev_errs)
+#endif
 static void *kzalloc(size_t n,int flags){(void)flags;if(fail_at==1)return NULL;void*p=calloc(1,n);if(p)allocations++;return p;}
 static void kfree(void*p){if(p){allocations--;free(p);}}
 static struct pci_dev*pci_dev_get(struct pci_dev*p){p->references++;return p;}
@@ -124,6 +129,8 @@ static struct pci_host_bridge rebar_host_bridge;
 static struct pci_dev *rebar_vga_default;
 static bool rebar_video_primary;
 static u16 rebar_pci_cmd;
+static bool rebar_cmd_read_fail;
+static unsigned int rebar_cmd_write_fail_at; /* 1-based PCI_COMMAND write that fails; 0 = none */
 static unsigned int rebar_cmd_writes,rebar_releases,rebar_release_mask,rebar_resize_calls,rebar_assign_calls;
 static int rebar_resize_history[8];
 static int rebar_enospc_above_size;
@@ -142,12 +149,14 @@ static struct pci_dev *vga_default_device(void){return rebar_vga_default;}
 #ifdef NV_RS_HAVE_VIDEO_IS_PRIMARY_DEVICE
 static inline bool video_is_primary_device(struct device *dev){(void)dev;return rebar_video_primary;}
 #endif
-static int pci_read_config_word(struct pci_dev *p,int where,u16 *val){(void)p;assert(where==PCI_COMMAND);*val=rebar_pci_cmd;return 0;}
-static int pci_write_config_word(struct pci_dev *p,int where,u16 val){(void)p;assert(where==PCI_COMMAND);rebar_pci_cmd=val;rebar_cmd_writes++;return 0;}
+static int pci_read_config_word(struct pci_dev *p,int where,u16 *val){(void)p;assert(where==PCI_COMMAND);if(rebar_cmd_read_fail)return -EIO;*val=rebar_pci_cmd;return 0;}
+static int pci_write_config_word(struct pci_dev *p,int where,u16 val){(void)p;assert(where==PCI_COMMAND);rebar_cmd_writes++;if(rebar_cmd_writes==rebar_cmd_write_fail_at)return -EIO;rebar_pci_cmd=val;return 0;}
 static void pci_release_resource(struct pci_dev *p,int bar){rebar_releases++;rebar_release_mask|=(1u<<bar);p->resource[bar].flags|=IORESOURCE_UNSET;}
 static int pci_resize_resource(struct pci_dev *p,int bar,int size){
  if(rebar_resize_calls<8)rebar_resize_history[rebar_resize_calls]=size;
  rebar_resize_calls++;
+ /* As in Linux: a resize needs the BAR released first (3-argument pci_resize_resource()). */
+ if(!(p->resource[bar].flags&IORESOURCE_UNSET))return -EBUSY;
  if(rebar_resize_error_size>=0&&size==rebar_resize_error_size)return -EIO;
  if(rebar_enospc_above_size>=0&&size>rebar_enospc_above_size)return -ENOSPC;
  p->resource[bar].end=p->resource[bar].start+((1ULL<<20)<<size)-1;

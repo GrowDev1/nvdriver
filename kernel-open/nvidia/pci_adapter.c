@@ -75,6 +75,12 @@ static void nv_rs_pci_assign_rebar_resources(struct pci_dev *pdev,
     nv_rs_pci_restore_cleared_bar_metadata(pdev, bar3, orig_bar3);
 }
 
+static void nv_rs_pci_set_saved_rebar_size(struct resource *saved, int size)
+{
+    /* ReBAR size n decodes 1 MiB << n. */
+    saved->end = saved->start + ((resource_size_t)1 << (size + 20)) - 1;
+}
+
 static bool enable_resizable_bar = true;
 #ifndef NV_RS_PCI_HOST_FIXTURE
 module_param(enable_resizable_bar, bool, 0444);
@@ -888,51 +894,76 @@ int nv_rs_pci_open(struct pci_dev *pdev, struct nv_rs_pci **out)
                                             !(pci_resource_flags(pdev, bar3) & IORESOURCE_UNSET);
                         bool resized = false;
 
-                        pci_read_config_word(pdev, PCI_COMMAND, &cmd);
-                        pci_write_config_word(pdev, PCI_COMMAND, cmd & ~PCI_COMMAND_MEMORY);
-                        pci_release_resource(pdev, bar1);
-                        if (release_bar3)
-                            pci_release_resource(pdev, bar3);
-                        for (;;) {
+                        if (pci_read_config_word(pdev, PCI_COMMAND, &cmd) != PCIBIOS_SUCCESSFUL) {
+                            dev_warn(&pdev->dev,
+                                     "nvidia_rs: failed to read PCI_COMMAND; skipping BAR1 ReBAR resize\n");
+                        } else if (pci_write_config_word(pdev, PCI_COMMAND,
+                                                         cmd & ~PCI_COMMAND_MEMORY) != PCIBIOS_SUCCESSFUL) {
+                            dev_warn(&pdev->dev,
+                                     "nvidia_rs: failed to disable PCI_COMMAND_MEMORY; skipping BAR1 ReBAR resize\n");
+                        } else {
+                            pci_release_resource(pdev, bar1);
+                            if (release_bar3)
+                                pci_release_resource(pdev, bar3);
+                            for (;;) {
 #if defined(NV_RS_PCI_RESIZE_EXCLUDE_BARS) || LINUX_VERSION_CODE >= KERNEL_VERSION(6, 19, 0)
-                            r = pci_resize_resource(pdev, bar1, requested, 0);
+                                r = pci_resize_resource(pdev, bar1, requested, 0);
 #else
-                            r = pci_resize_resource(pdev, bar1, requested);
+                                r = pci_resize_resource(pdev, bar1, requested);
 #endif
-                            if (r == 0) {
-                                resized = (requested != old_size);
+                                if (r == 0) {
+                                    resized = (requested != old_size);
+                                    break;
+                                }
+                                if (r == -ENOSPC && requested > old_size) {
+                                    clear_bit(requested, &sizes);
+                                    if (sizes == 0)
+                                        break;
+                                    requested = fls(sizes) - 1;
+                                    if (requested <= old_size)
+                                        break;
+                                    continue;
+                                }
                                 break;
                             }
-                            if (r == -ENOSPC && requested > old_size) {
-                                clear_bit(requested, &sizes);
-                                if (sizes == 0)
-                                    break;
-                                requested = fls(sizes) - 1;
-                                if (requested <= old_size)
-                                    break;
-                                continue;
-                            }
-                            break;
-                        }
-                        nv_rs_pci_assign_rebar_resources(pdev, bar1, &orig_bar1, bar3, &orig_bar3);
-                        if ((pci_resource_flags(pdev, bar1) & IORESOURCE_UNSET) ||
-                            (release_bar3 && (pci_resource_flags(pdev, bar3) & IORESOURCE_UNSET))) {
-                            if (resized) {
-#if defined(NV_RS_PCI_RESIZE_EXCLUDE_BARS) || LINUX_VERSION_CODE >= KERNEL_VERSION(6, 19, 0)
-                                r = pci_resize_resource(pdev, bar1, old_size, 0);
-#else
-                                r = pci_resize_resource(pdev, bar1, old_size);
+                            if (resized)
+                                nv_rs_pci_set_saved_rebar_size(&orig_bar1, requested);
+                            nv_rs_pci_assign_rebar_resources(pdev, bar1, &orig_bar1, bar3, &orig_bar3);
+                            if ((pci_resource_flags(pdev, bar1) & IORESOURCE_UNSET) ||
+                                (release_bar3 && (pci_resource_flags(pdev, bar3) & IORESOURCE_UNSET))) {
+                                if (resized) {
+#if !defined(NV_RS_PCI_RESIZE_EXCLUDE_BARS) && LINUX_VERSION_CODE < KERNEL_VERSION(6, 19, 0)
+                                    /* The 3-argument pci_resize_resource() returns -EBUSY if
+                                     * BAR1 is currently assigned; release moved BARs first. */
+                                    if (!(pci_resource_flags(pdev, bar1) & IORESOURCE_UNSET))
+                                        pci_release_resource(pdev, bar1);
+                                    if (release_bar3 && !(pci_resource_flags(pdev, bar3) & IORESOURCE_UNSET))
+                                        pci_release_resource(pdev, bar3);
 #endif
-                                if (r != 0)
+#if defined(NV_RS_PCI_RESIZE_EXCLUDE_BARS) || LINUX_VERSION_CODE >= KERNEL_VERSION(6, 19, 0)
+                                    r = pci_resize_resource(pdev, bar1, old_size, 0);
+#else
+                                    r = pci_resize_resource(pdev, bar1, old_size);
+#endif
+                                    /* A reset BAR1 must come back at the size the ReBAR register holds. */
+                                    if (r == 0)
+                                        nv_rs_pci_set_saved_rebar_size(&orig_bar1, old_size);
+                                    else
+                                        dev_warn(&pdev->dev,
+                                                 "nvdriver: failed to restore original BAR1 size (%d)\n", r);
+                                    nv_rs_pci_assign_rebar_resources(pdev, bar1, &orig_bar1, bar3, &orig_bar3);
+                                }
+                                if (pci_resource_flags(pdev, bar1) & IORESOURCE_UNSET)
                                     dev_warn(&pdev->dev,
-                                             "nvdriver: failed to restore original BAR1 size (%d)\n", r);
-                                nv_rs_pci_assign_rebar_resources(pdev, bar1, &orig_bar1, bar3, &orig_bar3);
+                                             "nvdriver: BAR1 remained unassigned after ReBAR resize attempt\n");
                             }
-                            if (pci_resource_flags(pdev, bar1) & IORESOURCE_UNSET)
-                                dev_warn(&pdev->dev,
-                                         "nvdriver: BAR1 remained unassigned after ReBAR resize attempt\n");
+                            if (pci_write_config_word(pdev, PCI_COMMAND, cmd) != PCIBIOS_SUCCESSFUL) {
+                                dev_err(&pdev->dev,
+                                        "nvidia_rs: failed to restore PCI_COMMAND (0x%04x) after BAR1 ReBAR resize; failing probe\n",
+                                        cmd);
+                                return -EIO;
+                            }
                         }
-                        pci_write_config_word(pdev, PCI_COMMAND, cmd);
                     }
                 }
             }
