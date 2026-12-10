@@ -249,13 +249,14 @@ fn read_sem(g: &Ga10xGpu) -> Option<u32> {
     if g.scrub_rc_pending() || !g.scrub.ring.live {
         return None;
     }
-    match g.scrub.ring.try_rd32(g.sys.dma(), SEM_OFF) {
-        Ok(v) => {
-            fence(Ordering::Acquire);
-            Some(v)
-        }
-        Err(_) => None,
-    }
+    let v = g.scrub.ring.try_rd32(g.sys.dma(), SEM_OFF).ok()?;
+    let ring = &g.scrub.ring;
+    // After the load. A failed `dma_rmb` is not a completed fence.
+    g.sys
+        .dma()
+        .sync_cpu_shared(&ring.backing, &ring.mapping, SEM_OFF, 4)
+        .ok()?;
+    Some(v)
 }
 
 /// Waits until the semaphore has reached `seq` (wrap-safe). Does not retire on timeout.

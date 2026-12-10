@@ -1033,6 +1033,41 @@ pub fn release_video_scrub(
     true
 }
 
+/// A free while the client is still live. Record the frames so recovery zeros
+/// them after the client stops. Do not CPU-zero now: the client may still be
+/// writing. A record that does not land closes the gpu, so a later arm cannot
+/// grant those frames Clean.
+#[inline(never)]
+fn note_blocked_free<A: RmAlloc>(
+    memory: &mut memory::Table<A>,
+    engine: &mut dyn Engine,
+    gpu: u32,
+    offset: u64,
+    bytes: u64,
+    scatter_id: u32,
+) {
+    let Ok(n) = memory.stage_video_extents(offset, bytes, scatter_id) else {
+        memory.disarm_scrub(gpu);
+        return;
+    };
+    // Seq 0 is already reached by any small `done`, so collect would drop the span.
+    let seq = engine
+        .video_scrub_sample(gpu)
+        .unwrap_or(0)
+        .wrapping_add(1)
+        .max(1);
+    let mut i = 0;
+    while i < n {
+        let ext = memory.staged_video_extent(i);
+        let len = ext.last.saturating_sub(ext.base).saturating_add(1);
+        if !memory.mark_scrubbing(gpu, ext.base, len, seq) {
+            memory.disarm_scrub(gpu);
+            return;
+        }
+        i += 1;
+    }
+}
+
 /// Scrub-on-free for every physical piece of a freed video backing.
 #[inline(never)]
 pub fn scrub_freed_video<A: RmAlloc>(
@@ -1046,7 +1081,11 @@ pub fn scrub_freed_video<A: RmAlloc>(
     if bytes == 0 {
         return;
     }
+    if let Some(done) = engine.video_scrub_sample(gpu) {
+        memory.collect_scrubbed(gpu, done);
+    }
     if matches!(settle_scrub_fault(memory, engine, gpu), ScrubSettle::Held) {
+        note_blocked_free(memory, engine, gpu, offset, bytes, scatter_id);
         return;
     }
     let staged = memory.stage_video_extents(offset, bytes, scatter_id);
@@ -1073,7 +1112,7 @@ pub fn scrub_freed_video<A: RmAlloc>(
         let len = ext.last.saturating_sub(ext.base).saturating_add(1);
         if engine.video_scrub_active(gpu) {
             if !release_video_scrub(engine, gpu, ext.base, len, &mut |base, len, seq| {
-                memory.mark_scrubbing(gpu, base, len, seq, false)
+                memory.mark_scrubbing(gpu, base, len, seq)
             }) {
                 if engine.video_scrub_sync_zero(gpu, ext.base, len) != status::OK {
                     let _ = settle_scrub_fault(memory, engine, gpu);

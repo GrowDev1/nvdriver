@@ -1239,14 +1239,12 @@ pub struct Video {
 }
 
 /// One PMA run whose attribute bit 3 (SCRUBBING, `0x08`) is set. Spec 5.2 line 651.
-/// `initial` is the heap scrub started before the first client alloc (spec 5.1 step 14, line 687).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct ScrubSpan {
     gpu: u32,
     base: u64,
     last: u64,
     seq: u32,
-    initial: bool,
 }
 
 /// A video grant. `Clean` is a run whose frames are already scrubbed: the caller must not
@@ -2646,14 +2644,16 @@ pub struct Table<A: RmAlloc = DefaultAlloc> {
     /// GPUs whose frees scrub on the CE. Stays set after the spans drain, so a clean grant
     /// does not fall back to an alloc-time zero.
     scrub_gpus: DynVec<u32, A>,
-    /// GPUs that were armed and then disarmed. A later boot must not arm them again:
-    /// frames freed while the CE was down are not in the span list.
+    /// A disarm closed this gpu. A later boot must not arm it: frames freed while the
+    /// CE was down are not in the span list.
     scrub_closed: DynVec<u32, A>,
     /// `scrub_closed` could not record another gpu. Every later arm fails closed.
     scrub_close_overflow: bool,
     /// GPUs whose scrub channel may still be writing. Every video alloc fails closed until
-    /// the next boot clears the id. Cap 32, same as `scrub_gpus`.
+    /// the id is cleared. Cap 32, same as `scrub_gpus`.
     scrub_hold: DynVec<u32, A>,
+    /// The hold list could not record another gpu. Every video alloc fails closed.
+    scrub_hold_overflow: bool,
     /// Frames with SCRUBBING set. A frame is allocatable only when this and the occupied
     /// set are both clear (spec 5.2 lines 697-698).
     scrub_spans: Slab<ScrubSpan, 0, A>,
@@ -2746,6 +2746,7 @@ impl<A: RmAlloc> Table<A> {
             scrub_closed: DynVec::new(),
             scrub_close_overflow: false,
             scrub_hold: DynVec::new(),
+            scrub_hold_overflow: false,
             scrub_spans: Slab::new(),
             scrub_block: DynVec::new(),
             scrub_block_len: 0,
@@ -3244,10 +3245,9 @@ impl<A: RmAlloc> Table<A> {
     }
 
     /// Drops `gpu` from the armed set and clears its SCRUBBING spans. The next alloc
-    /// takes the synchronous zero path. An armed gpu stays closed: a later boot must
-    /// not arm it again.
+    /// takes the synchronous zero path. The gpu stays closed even when it was not
+    /// armed: a later boot must not grant frames freed in that window as Clean.
     pub fn disarm_scrub(&mut self, gpu: u32) {
-        let was = self.scrub_armed(gpu);
         let mut i = 0;
         while i < self.scrub_spans.len() {
             let drop = self.scrub_spans[i].is_some_and(|span| span.gpu == gpu);
@@ -3257,9 +3257,7 @@ impl<A: RmAlloc> Table<A> {
             i += 1;
         }
         Self::without_gpu(&mut self.scrub_gpus, gpu);
-        if was {
-            self.note_scrub_closed(gpu);
-        }
+        self.note_scrub_closed(gpu);
     }
 
     fn note_scrub_closed(&mut self, gpu: u32) {
@@ -3292,19 +3290,24 @@ impl<A: RmAlloc> Table<A> {
     }
 
     /// Fail-closed: no video alloc on `gpu` until [`Self::clear_video_hold`]. False when the
-    /// list is full (32). The caller then leaves SCRUBBING spans in place.
+    /// list cannot grow. That failure sticks for every gpu (`video_held`), because the
+    /// caller has no slot left to remember this one.
     pub fn hold_video(&mut self, gpu: u32) -> bool {
-        if self.video_held(gpu) {
-            return true;
-        }
-        if self.scrub_hold.len() >= 32 {
+        if self.scrub_hold_overflow {
             return false;
         }
-        self.scrub_hold.try_push(gpu)
+        if self.scrub_hold.iter().any(|id| *id == gpu) {
+            return true;
+        }
+        if self.scrub_hold.len() >= 32 || !self.scrub_hold.try_push(gpu) {
+            self.scrub_hold_overflow = true;
+            return false;
+        }
+        true
     }
 
     pub fn video_held(&self, gpu: u32) -> bool {
-        self.scrub_hold.iter().any(|id| *id == gpu)
+        self.scrub_hold_overflow || self.scrub_hold.iter().any(|id| *id == gpu)
     }
 
     pub fn clear_video_hold(&mut self, gpu: u32) {
@@ -3331,16 +3334,9 @@ impl<A: RmAlloc> Table<A> {
 
     /// Marks `[base, base+len)` SCRUBBING at fence `seq` (spec 5.3 lines 756-766).
     /// False when `gpu` is not armed, `len` is 0, or the span cannot be recorded.
-    /// Adjacent spans with the same gpu, seq and initial flag are coalesced.
+    /// Adjacent spans with the same gpu and seq are coalesced.
     /// Nothing is dropped to make room: a full table returns false.
-    pub fn mark_scrubbing(
-        &mut self,
-        gpu: u32,
-        base: u64,
-        len: u64,
-        seq: u32,
-        initial: bool,
-    ) -> bool {
+    pub fn mark_scrubbing(&mut self, gpu: u32, base: u64, len: u64, seq: u32) -> bool {
         if !self.scrub_armed(gpu) || len == 0 {
             return false;
         }
@@ -3350,7 +3346,7 @@ impl<A: RmAlloc> Table<A> {
         let mut i = 0;
         while i < self.scrub_spans.len() {
             if let Some(span) = self.scrub_spans[i].as_mut() {
-                if span.gpu == gpu && span.seq == seq && span.initial == initial {
+                if span.gpu == gpu && span.seq == seq {
                     let touches =
                         base <= span.last.saturating_add(1) && span.base <= last.saturating_add(1);
                     if touches {
@@ -3372,7 +3368,6 @@ impl<A: RmAlloc> Table<A> {
                 base,
                 last,
                 seq,
-                initial,
             })
             .is_some()
     }
@@ -3383,9 +3378,9 @@ impl<A: RmAlloc> Table<A> {
     /// line 674). `fence(Some(seq))` waits for that seq. `None` back from the fence means
     /// the scrubber is no longer valid (spec 5.1 step 17 line 691): `INSUFFICIENT_RESOURCES`.
     ///
-    /// A clean run is returned without the caller touching VRAM. `NO_MEMORY` while an initial
-    /// scrub is in progress waits until that scrub's last seq (step 14 line 687). A further
-    /// `NO_MEMORY` with a pending free-scrub waits for the earliest seq that would free a
+    /// A clean run is returned without the caller touching VRAM. `NO_MEMORY`, or
+    /// `INVALID_ARGUMENT` from an align the discontiguous path rejects while a scrub
+    /// span still fragments the heap, waits for the earliest seq that would free a
     /// fit, once (step 16 lines 689-690). The second miss is `NO_MEMORY`.
     #[inline(never)]
     pub fn alloc_video_scrubbed(
@@ -3410,18 +3405,6 @@ impl<A: RmAlloc> Table<A> {
         self.collect_finished(gpu, done);
         if let Some(video) = self.try_video(gpu, block, region, turing_plus)? {
             return Ok(ScrubGrant::Clean(video));
-        }
-        if let Some(seq) = self.max_initial_seq(gpu) {
-            let Some(done) = fence(Some(seq)) else {
-                return Err(status::INSUFFICIENT_RESOURCES);
-            };
-            self.collect_finished(gpu, done);
-            if self.max_initial_seq(gpu).is_some() {
-                return Err(status::INSUFFICIENT_RESOURCES);
-            }
-            if let Some(video) = self.try_video(gpu, block, region, turing_plus)? {
-                return Ok(ScrubGrant::Clean(video));
-            }
         }
         let Some(seq) = self.earliest_unblock(gpu, block, region, turing_plus)? else {
             return Err(status::NO_MEMORY);
@@ -3496,6 +3479,9 @@ impl<A: RmAlloc> Table<A> {
         match self.video_alloc_for_arch(gpu, block, region, turing_plus) {
             Ok(video) => Ok(Some(video)),
             Err(st) if st == status::NO_MEMORY => Ok(None),
+            // A span, not the request, is what made contiguous fail. Wait it out.
+            // The same status with no visible span is a real align error.
+            Err(st) if st == status::INVALID_ARGUMENT && self.visible_span(gpu) => Ok(None),
             Err(st) => Err(st),
         }
     }
@@ -3512,19 +3498,27 @@ impl<A: RmAlloc> Table<A> {
         }
     }
 
-    fn max_initial_seq(&self, gpu: u32) -> Option<u32> {
-        let mut max: Option<u32> = None;
-        for span in self.scrub_spans.iter().flatten() {
-            if span.gpu != gpu || !span.initial {
-                continue;
-            }
-            max = Some(match max {
-                Some(prev) if scrub_seq_reached(span.seq, prev) => span.seq,
-                Some(prev) => prev,
-                None => span.seq,
-            });
-        }
-        max
+    /// Drops spans whose seq `done` has reached. A free calls this before it adds
+    /// another span, so a finished scrub does not sit in the table until the next alloc.
+    pub fn collect_scrubbed(&mut self, gpu: u32, done: u32) {
+        self.collect_finished(gpu, done);
+    }
+
+    pub fn scrub_pending(&self, gpu: u32) -> usize {
+        self.scrub_spans
+            .iter()
+            .flatten()
+            .filter(|span| span.gpu == gpu)
+            .count()
+    }
+
+    /// A SCRUBBING span the current hide has not reached. That span can be why a
+    /// contiguous place failed.
+    fn visible_span(&self, gpu: u32) -> bool {
+        self.scrub_spans
+            .iter()
+            .flatten()
+            .any(|span| span.gpu == gpu && !span_hidden(self.scrub_hide, span.seq))
     }
 
     /// Earliest pending seq such that treating every span that seq has reached as free
@@ -3591,6 +3585,9 @@ impl<A: RmAlloc> Table<A> {
                 Ok(true)
             }
             Err(st) if st == status::NO_MEMORY => Ok(false),
+            // Still fragmented by a span this seq has not reached. Try the next seq.
+            // Once every span is hidden, the same status is a real align error.
+            Err(st) if st == status::INVALID_ARGUMENT && self.visible_span(gpu) => Ok(false),
             Err(st) => Err(st),
         }
     }
@@ -6591,7 +6588,7 @@ mod tests {
             last: 0x1_ffff,
         };
         assert!(table.arm_scrub(7));
-        assert!(table.mark_scrubbing(7, 0, PAGE_64K, 1, false));
+        assert!(table.mark_scrubbing(7, 0, PAGE_64K, 1));
         let mut block = scrub_block(PAGE_64K);
         let mut waited = false;
         let grant = table
@@ -6619,7 +6616,7 @@ mod tests {
             last: 0x1_ffff,
         };
         assert!(table.arm_scrub(7));
-        assert!(table.mark_scrubbing(7, 0, PAGE_64K, 3, false));
+        assert!(table.mark_scrubbing(7, 0, PAGE_64K, 3));
         let mut block = scrub_block(PAGE_64K);
         let grant = table
             .alloc_video_scrubbed(7, &mut block, &region, false, &mut |wait| {
@@ -6643,7 +6640,7 @@ mod tests {
             last: 0xffff,
         };
         assert!(table.arm_scrub(7));
-        assert!(table.mark_scrubbing(7, 0, PAGE_64K, 4, false));
+        assert!(table.mark_scrubbing(7, 0, PAGE_64K, 4));
         let mut block = scrub_block(PAGE_64K);
         let mut done = 0u32;
         let mut waits = 0u32;
@@ -6665,38 +6662,6 @@ mod tests {
         }
     }
 
-    /// Spec 5.1 step 14 (line 687): an alloc that finds NO_MEMORY while the initial heap
-    /// scrub is still running waits for it. The grant is a clean run.
-    #[test]
-    fn initial_scrub_pending_waits() {
-        let mut table: Table = Table::new();
-        let region = VideoRegion {
-            base: 0,
-            last: 0xffff,
-        };
-        assert!(table.arm_scrub(7));
-        assert!(table.mark_scrubbing(7, 0, PAGE_64K, 9, true));
-        let mut block = scrub_block(PAGE_64K);
-        let mut done = 0u32;
-        let mut waited = false;
-        let grant = table
-            .alloc_video_scrubbed(7, &mut block, &region, false, &mut |wait| match wait {
-                None => Some(done),
-                Some(seq) => {
-                    waited = true;
-                    assert_eq!(seq, 9);
-                    done = seq;
-                    Some(seq)
-                }
-            })
-            .unwrap();
-        assert!(waited);
-        match grant {
-            ScrubGrant::Clean(video) => assert_eq!(video.offset, 0),
-            other => panic!("expected a clean frame after the initial scrub, got {other:?}"),
-        }
-    }
-
     /// CE scrubber absent: frees do not become SCRUBBING, and alloc stays on the synchronous
     /// zero path (spec 5.3 step 3, line 760, `bScrubValid == false` -> STATE_FREE).
     #[test]
@@ -6706,7 +6671,7 @@ mod tests {
             base: 0,
             last: 0x1_ffff,
         };
-        assert!(!table.mark_scrubbing(7, 0, PAGE_64K, 1, false));
+        assert!(!table.mark_scrubbing(7, 0, PAGE_64K, 1));
         let mut block = scrub_block(PAGE_64K);
         let mut calls = 0u32;
         let grant = table
@@ -6731,7 +6696,7 @@ mod tests {
             last: PAGE_64K * 2 - 1,
         };
         assert!(table.arm_scrub(7));
-        assert!(table.mark_scrubbing(7, 0, PAGE_64K, 1, false));
+        assert!(table.mark_scrubbing(7, 0, PAGE_64K, 1));
         let mut block = scrub_block(PAGE_64K);
         let st = table
             .alloc_video_scrubbed(7, &mut block, &region, false, &mut |_| None)
@@ -6754,7 +6719,7 @@ mod tests {
             last: size - 1,
         };
         assert!(table.arm_scrub(7));
-        assert!(table.mark_scrubbing(7, 0, size, 1, false));
+        assert!(table.mark_scrubbing(7, 0, size, 1));
         table.disarm_scrub(7);
         let mut block = scrub_block(size);
         let video = table
@@ -6771,6 +6736,105 @@ mod tests {
             ScrubGrant::Fallback(video) => assert_eq!(video.offset, 0),
             other => panic!("expected the synchronous fallback, got {other:?}"),
         }
+    }
+
+    /// A disarm of a gpu that never armed still stays closed. A later arm would
+    /// grant frames freed while the scrubber was down as Clean.
+    #[test]
+    fn disarm_of_an_unarmed_gpu_stays_closed() {
+        let mut table: Table = Table::new();
+        table.disarm_scrub(7);
+        assert!(table.scrub_closed(7));
+        assert!(!table.arm_scrub(7));
+    }
+
+    /// The hold list's 32nd failure sticks for every gpu. Clearing one id does not
+    /// open the rest: there is no slot left to remember who is held.
+    #[test]
+    fn hold_overflow_blocks_every_gpu() {
+        let mut table: Table = Table::new();
+        let mut gpu = 0u32;
+        while gpu < 32 {
+            assert!(table.hold_video(gpu));
+            gpu += 1;
+        }
+        assert!(!table.hold_video(32));
+        assert!(table.video_held(99));
+        table.clear_video_hold(0);
+        assert!(table.video_held(99));
+        let region = VideoRegion {
+            base: 0,
+            last: 0x1_ffff,
+        };
+        let mut block = scrub_block(PAGE_64K);
+        let st = table
+            .alloc_video_scrubbed(7, &mut block, &region, false, &mut |_| Some(0))
+            .unwrap_err();
+        assert_eq!(st, status::INSUFFICIENT_RESOURCES);
+    }
+
+    /// Two scrub spans fragment a 16 MiB heap so a 10 MiB ALLOW_NONCONTIGUOUS alloc
+    /// with a 4 MiB align cannot place. That is a wait, not `INVALID_ARGUMENT`.
+    /// Hiding only seq 1 still leaves seq 2 in the way. Hiding seq 2 frees both.
+    #[test]
+    fn allow_noncontiguous_align_waits_out_scrub_spans() {
+        let region = VideoRegion {
+            base: 0,
+            last: 0x00ff_ffff,
+        };
+        let mut table: Table = Table::new();
+        assert!(table.arm_scrub(7));
+        assert!(table.mark_scrubbing(7, 0, 0x0040_0000, 1));
+        assert!(table.mark_scrubbing(7, 0x0040_0000, 0x0040_0000, 2));
+        let mut block = make_video_block(0x00a0_0000, 3, FLAG_ALIGNMENT_FORCE, 0x0040_0000);
+        let mut waited = None;
+        let grant = table
+            .alloc_video_scrubbed(7, &mut block, &region, false, &mut |wait| match wait {
+                None => Some(0),
+                Some(seq) => {
+                    waited = Some(seq);
+                    Some(seq)
+                }
+            })
+            .unwrap();
+        assert_eq!(waited, Some(2));
+        match grant {
+            ScrubGrant::Clean(video) => assert_eq!(video.offset, 0),
+            other => panic!("expected a clean run after seq 2, got {other:?}"),
+        }
+    }
+
+    /// The same align over a live object, with no scrub span, stays `INVALID_ARGUMENT`.
+    #[test]
+    fn allow_noncontiguous_over_align_stays_invalid_without_a_span() {
+        let region = VideoRegion {
+            base: 0,
+            last: 0x00ff_ffff,
+        };
+        let mut table: Table = Table::new();
+        table
+            .insert(Object {
+                client: 1,
+                handle: 1,
+                gpu: 7,
+                size: 0x0040_0000,
+                backing: Backing::Video {
+                    offset: 0x0040_0000,
+                    bytes: 0x0040_0000,
+                    page: PAGE_2M,
+                    pte_kind: 0,
+                    scatter_id: 0,
+                },
+                p2p: 0,
+                duped: false,
+            })
+            .unwrap();
+        assert!(table.arm_scrub(7));
+        let mut block = make_video_block(0x00a0_0000, 3, FLAG_ALIGNMENT_FORCE, 0x0040_0000);
+        let st = table
+            .alloc_video_scrubbed(7, &mut block, &region, false, &mut |_| Some(0))
+            .unwrap_err();
+        assert_eq!(st, status::INVALID_ARGUMENT);
     }
 
     /// A channel that did not stop blocks every video alloc, including one with no span.

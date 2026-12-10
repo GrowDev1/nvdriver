@@ -2487,11 +2487,15 @@ fn start_client_heap_scrub(gpu_id: u32, g: &mut Ga10xGpu, base: u64, last: u64) 
     }
     if !crate::ga10x_scrub::activate(g) {
         hold_if_unclean(gpu_id, g);
+        // Never armed, so a later fresh boot must not grant frames freed in this
+        // window as Clean.
+        unsafe { crate::rmapi_node::ga10x_disarm_scrub(gpu_id) };
         return;
     }
     if !unsafe { crate::rmapi_node::ga10x_arm_scrub(gpu_id) } {
         crate::ga10x_scrub::fail(g);
         hold_if_unclean(gpu_id, g);
+        unsafe { crate::rmapi_node::ga10x_disarm_scrub(gpu_id) };
     }
 }
 

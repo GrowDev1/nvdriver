@@ -3374,6 +3374,11 @@ pub unsafe extern "C" fn nv_rs_rmapi_gpu_remove(
         {
             let _ = crate::ga10x::end(gpu_id, true);
             ga10x_disarm_scrub(gpu_id);
+            // A later GPU at this BDF must not inherit a hold. While DMA is
+            // quarantined the CE may still write, so the hold stays.
+            if !crate::ga10x::dma_quarantined(gpu_id) {
+                ga10x_clear_video_hold(gpu_id);
+            }
             crate::gsp_route::forget_gpu(gpu_id, Some(&mut (*node).gpu_nice));
         }
         // Devices bound to the GPU go first, whoever owns them.

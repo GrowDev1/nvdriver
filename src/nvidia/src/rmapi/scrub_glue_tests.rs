@@ -368,3 +368,36 @@ fn disarm_then_rearm_alloc_is_fallback() {
         other => panic!("expected Fallback after disarm, got {other:?}"),
     }
 }
+
+/// A free during a hold is not zeroed while the client may still write.
+/// Recovery zeros that span before the next grant, which is not a dirty Clean.
+#[test]
+fn free_during_hold_is_zeroed_before_rearm() {
+    let (mut table, mut engine) = armed();
+    engine.unclean = true;
+    free_frame(&mut table, &mut engine);
+    assert!(engine.zeros.is_empty());
+    assert!(table.video_held(7));
+    assert!(table.scrub_pending(7) >= 1);
+
+    engine.unclean = false;
+    engine.fault = Some(true);
+    let grant = grant(&mut table, &mut engine).unwrap();
+    assert!(engine.zeros.contains(&(0, PAGE_64K)));
+    match grant {
+        memory::ScrubGrant::Clean(video) | memory::ScrubGrant::Fallback(video) => {
+            assert_eq!(video.offset, 0);
+        }
+    }
+}
+
+/// A later free drops a span whose seq has already completed.
+#[test]
+fn free_drops_a_finished_span() {
+    let (mut table, mut engine) = armed();
+    free_frame(&mut table, &mut engine);
+    assert_eq!(table.scrub_pending(7), 1);
+    engine.sem = 1;
+    channel::scrub_freed_video(&mut table, &mut engine, 7, PAGE_64K, PAGE_64K, 0);
+    assert_eq!(table.scrub_pending(7), 1);
+}
