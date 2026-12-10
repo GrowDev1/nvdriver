@@ -5300,12 +5300,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         }
     }
 
-    pub fn release_semsurf_ref(
-        &mut self,
-        id: u32,
-        os: &mut dyn OsMemory,
-        engine: &mut dyn Engine,
-    ) {
+    pub fn release_semsurf_ref(&mut self, id: u32, os: &mut dyn OsMemory, engine: &mut dyn Engine) {
         if id == 0 {
             return;
         }
@@ -7885,7 +7880,10 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             // and ZBC flags in `reply`, and scrub with the uncompressed kind.
             // `COMPR_REQUIRED` (`compr_req == 1`) continues to fail closed.
             if scrub_res == Err(status::NOT_SUPPORTED)
-                && matches!(clean_grant_compr(pte_kind, compr_req), ComprPolicy::Downgrade)
+                && matches!(
+                    clean_grant_compr(pte_kind, compr_req),
+                    ComprPolicy::Downgrade
+                )
             {
                 pte_kind = downgrade_compressible(&mut reply);
                 scrub_res = self.classes.memory.visit_video_extents(
@@ -8893,12 +8891,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             return;
         }
         if !self.classes.memory.has_backing_ref(gpu, backing) {
-            channel::release_video_final(
-                &mut self.classes.memory,
-                &mut *self.engine,
-                gpu,
-                backing,
-            );
+            channel::release_video_final(&mut self.classes.memory, &mut *self.engine, gpu, backing);
             let tmp = memory::Object {
                 client: 0,
                 handle: 0,
