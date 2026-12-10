@@ -600,6 +600,8 @@ struct nv_rs_rmapi_file {
     wait_queue_head_t wait;
     /* bit 0 = a dataless OS event was posted to this file (nv_rs_rmapi_file_post) */
     unsigned long events;
+    /* NV_ESC_REGISTER_FD of nvidia-caps minor 1 (MIG config). Not a control-file reference. */
+    bool mig_config;
 };
 struct nv_rs_rmapi_gpu_node {
     struct miscdevice misc;
@@ -1941,9 +1943,20 @@ static void nv_rs_proc_exit(void)
     }
     nv_rs_caps_chrdev_exit();
 }
+/* nvidia-caps minor 1: MIG config. Mode 0400, so only root or a holder of this open file. */
+static bool nv_rs_file_is_mig_config(const struct file *file)
+{
+    return file && file->f_op == &nv_rs_caps_fops &&
+           iminor(file_inode(file)) == NV_RS_CAP_MINOR_MIG_CONFIG;
+}
 #else
 static inline void nv_rs_proc_init(void) {}
 static inline void nv_rs_proc_exit(void) {}
+static bool nv_rs_file_is_mig_config(const struct file *file)
+{
+    (void)file;
+    return false;
+}
 #endif
 
 static u32 nv_rs_sysmem_pool_pop_pages(struct page **pages, u32 limit)
@@ -7940,6 +7953,26 @@ static u32 nv_rs_rmapi_gpu_access(const struct nv_rs_rmapi_access *access)
     return mask;
 }
 
+/* Valid only across nv_rs_rmapi_execute, and only while nv_rs_rmapi_lock is held. */
+static bool nv_rs_mig_config_for_execute;
+
+bool nv_rs_caller_has_mig_config(void)
+{
+    return nv_rs_mig_config_for_execute;
+}
+
+static int nv_rs_rmapi_match_mig_config(const void *cookie, struct file *file, unsigned int fd)
+{
+    bool *found = (bool *)cookie;
+
+    (void)fd;
+    if (nv_rs_file_is_mig_config(file)) {
+        *found = true;
+        return 1;
+    }
+    return 0;
+}
+
 /* NV_ESC_REGISTER_FD: associates a control file with the calling file. */
 static int nv_rs_rmapi_register(struct file *file, const u8 *top, size_t size)
 {
@@ -7951,6 +7984,13 @@ static int nv_rs_rmapi_register(struct file *file, const u8 *top, size_t size)
         return -EINVAL;
     memcpy(&fd, top, sizeof(fd));
     target = fget(fd);
+    /* MIG config capability. Do not store it as context->control: that pointer is an
+     * rmapi file. Recording the flag is enough for SET_PARTITIONS. */
+    if (nv_rs_file_is_mig_config(target)) {
+        fput(target);
+        context->mig_config = true;
+        return 0;
+    }
     if (target && target->f_op == &nv_rs_rmapi_operations)
         target_context = target->private_data;
     mutex_lock(&nv_rs_rmapi_lock);
@@ -8420,6 +8460,7 @@ static long nv_rs_rmapi_ioctl(struct file *file, unsigned int command, unsigned 
     bool reply_copied = true;
     bool admin = capable(CAP_SYS_ADMIN), control_node = context->gpu < 0;
     bool owner_resolved = false;
+    bool mig_config = false;
     struct nv_rs_rmapi_access access = { 0 };
     struct nv_rs_dmabuf_pending dmabuf_pending = { 0 };
     u32 gpu_access;
@@ -8479,6 +8520,11 @@ static long nv_rs_rmapi_ioctl(struct file *file, unsigned int command, unsigned 
      * on all other RM escapes to avoid taking files->file_lock on every ioctl. */
     if (request.command == 0x2b && request.size >= 16 && *(u32 *)(top + 12) == 0x80u)
         iterate_fd(current->files, 0, nv_rs_rmapi_match_gpu, &access);
+    /* SET_PARTITIONS only. The walk takes the files lock and must stay outside
+     * nv_rs_rmapi_lock. Admin is re-checked in Rust via capable(); this flag is the cap fd. */
+    mig_config = context->mig_config;
+    if (request.command == 0x2a && request.size >= 12 && *(u32 *)(top + 8) == 0x20800174u)
+        iterate_fd(current->files, 0, nv_rs_rmapi_match_mig_config, &mig_config);
     /* Only NV_ESC_RM_CONTROL (0x2a) and channel NV_ESC_RM_ALLOC (0x2b with
      * 368-byte R580 NV_CHANNEL_ALLOC_PARAMS, which grows to 376 B on R620+
      * userspace) inspect server/version state during prepare(). Every other
@@ -8592,9 +8638,11 @@ static long nv_rs_rmapi_ioctl(struct file *file, unsigned int command, unsigned 
     if (request.command == 0x2a || request.command == 0x2b)
         nv_rs_gpu_nice_apply_params_locked(false);
     gpu_access = nv_rs_rmapi_gpu_access(&access);
+    nv_rs_mig_config_for_execute = mig_config;
     result = nv_rs_rmapi_execute(nv_rs_rmapi_state, owner, file_owner, admin, control_node,
                                  gpu_access, request.command, top, request.size, params, length,
                                  nested, nested_len, writes, &write_count, &build_major);
+    nv_rs_mig_config_for_execute = false;
     /* Reserve storage before userspace can see a successful version reply. */
     if (build_major) {
         build_reservation = nv_rs_rmapi_reserve_build_version();

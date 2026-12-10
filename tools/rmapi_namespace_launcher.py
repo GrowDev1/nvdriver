@@ -138,6 +138,13 @@ class HostFacts:
     modprobe_exists: bool
     strace_path: Optional[str]
     env: Dict[str, str]
+    # /proc/driver/nvidia/version. nvidia_rs contains "nvdriver" or "clean-room".
+    version_text: Optional[str] = None
+    # Relative paths under /proc/driver/nvidia, copied only for an nvidia_rs host.
+    cap_proc_files: Dict[str, str] = dataclasses.field(default_factory=dict)
+    cap_proc_dirs: List[str] = dataclasses.field(default_factory=list)
+    # Basenames under /dev/nvidia-caps/.
+    cap_nodes: Dict[str, NodeInfo] = dataclasses.field(default_factory=dict)
 
 
 @dataclasses.dataclass
@@ -212,6 +219,24 @@ def gather_host_facts(config: Config) -> HostFacts:
     for module in MODULES:
         text = read_text("/sys/module/%s/initstate" % module)
         initstate[module] = text.strip() if text is not None else None
+    version_text = read_text("/proc/driver/nvidia/version")
+    cap_proc_files: Dict[str, str] = {}
+    cap_proc_dirs: List[str] = []
+    cap_nodes: Dict[str, NodeInfo] = {}
+    if rust_driver_version(version_text):
+        cap_root = "/proc/driver/nvidia/capabilities"
+        if os.path.isdir(cap_root):
+            for dirpath, _dirnames, filenames in os.walk(cap_root):
+                rel_dir = os.path.relpath(dirpath, "/proc/driver/nvidia").replace("\\", "/")
+                cap_proc_dirs.append(rel_dir)
+                for filename in filenames:
+                    rel = rel_dir + "/" + filename
+                    text = read_text(os.path.join(dirpath, filename))
+                    if text is not None:
+                        cap_proc_files[rel] = text
+        for name in list_dir("/dev/nvidia-caps"):
+            if name.startswith("nvidia-cap"):
+                cap_nodes[name] = stat_node("/dev/nvidia-caps/" + name)
     return HostFacts(
         nodes={path: stat_node(path) for path in paths},
         params_text=read_text(PARAMS_PATH),
@@ -223,6 +248,10 @@ def gather_host_facts(config: Config) -> HostFacts:
         modprobe_exists=os.path.lexists(MODPROBE),
         strace_path=shutil.which("strace"),
         env={name: os.environ[name] for name in REPORTED_ENV if name in os.environ},
+        version_text=version_text,
+        cap_proc_files=cap_proc_files,
+        cap_proc_dirs=cap_proc_dirs,
+        cap_nodes=cap_nodes,
     )
 
 
@@ -243,11 +272,24 @@ def render_params(host_text: Optional[str]) -> str:
     return "\n".join(out) + "\n"
 
 
+def rust_driver_version(text: Optional[str]) -> bool:
+    """True when the host /proc/driver/nvidia/version is nvidia_rs, not stock."""
+    if not text:
+        return False
+    folded = text.lower()
+    return "nvdriver" in folded or "clean-room" in folded
+
+
 def forbidden_majors(facts: HostFacts) -> List[int]:
-    """Majors owned by the original driver stack; no such node may be presented."""
+    """Majors owned by the original driver stack; no such node may be presented.
+
+    An nvidia_rs host's own nvidia-caps major is the MIG capability device, so it
+    is not forbidden. A stock nvidia-caps major stays forbidden.
+    """
     majors = {NVIDIA_MAJOR}
+    own_caps = rust_driver_version(facts.version_text)
     majors.update(major for name, major in facts.chrdev_majors.items()
-                  if name in ORIGINAL_CHRDEV_NAMES)
+                  if name in ORIGINAL_CHRDEV_NAMES and not (own_caps and name == "nvidia-caps"))
     return sorted(majors)
 
 
@@ -282,6 +324,52 @@ def _mkdir(path: str, mode: int = 0o755) -> Step:
 
 def _symlink(path: str, target: str) -> Step:
     return Step("symlink", "%s -> %s" % (path, target), detail={"path": path, "target": target})
+
+
+def _cap_dev_steps(stage_dev: str, facts: HostFacts, blocked: Sequence[int]) -> List[Step]:
+    """Bind nvidia_rs /dev/nvidia-caps nodes. Missing nodes are a note, not a failure.
+
+    Modes are the host's (config is 0400). A --user that cannot open them is not a
+    plan error: stock leaves MIG config to root and to holders of that node.
+    """
+    steps = [_mkdir(os.path.join(stage_dev, "nvidia-caps"))]
+    rust_major = facts.chrdev_majors.get("nvidia-caps")
+    bound = 0
+    for name in sorted(facts.cap_nodes):
+        node = facts.cap_nodes[name]
+        if not (node.exists and node.is_chr and rust_major is not None
+                and node.major == rust_major and node.major not in blocked):
+            continue
+        steps.extend(_bind_node(stage_dev, os.path.join("nvidia-caps", name),
+                                "/dev/nvidia-caps/" + name, node, "nvidia_rs capability node"))
+        bound += 1
+    if bound == 0:
+        steps.append(Step(
+            "note",
+            "no nvidia_rs /dev/nvidia-caps node to present; MIG config stays unavailable "
+            "in this namespace (CUDA is unaffected)",
+            status=SKIPPED))
+    return steps
+
+
+def _cap_proc_steps(proc_nvidia: str, facts: HostFacts) -> List[Step]:
+    """Copy the host capability proc files into the staged /proc/driver/nvidia tree."""
+    dirs = set(facts.cap_proc_dirs)
+    for rel in facts.cap_proc_files:
+        parent = os.path.dirname(rel.replace("\\", "/"))
+        while parent and parent != ".":
+            dirs.add(parent)
+            parent = os.path.dirname(parent)
+    steps: List[Step] = []
+    for rel in sorted(dirs, key=lambda path: (path.count("/"), path)):
+        parts = [part for part in rel.split("/") if part and part != "."]
+        if parts:
+            steps.append(_mkdir(os.path.join(proc_nvidia, *parts), 0o555))
+    for rel, content in sorted(facts.cap_proc_files.items()):
+        parts = [part for part in rel.replace("\\", "/").split("/") if part and part != "."]
+        steps.append(_file(os.path.join(proc_nvidia, *parts), content, 0o444,
+                           "capability file " + rel))
+    return steps
 
 
 def _bind_node(stage_dev: str, name: str, source: str, node: NodeInfo, what: str) -> List[Step]:
@@ -388,6 +476,9 @@ def build_plan(config: Config, facts: HostFacts) -> Plan:
             "and CUDA initialisation is expected to fail (error code not established)."
             % config.uvm_node, status=SKIPPED))
 
+    if rust_driver_version(facts.version_text):
+        steps.extend(_cap_dev_steps(stage_dev, facts, blocked))
+
     steps.append(_mkdir(os.path.join(stage_dev, "char")))
     for name, minor in presented.items():
         steps.append(_symlink(os.path.join(stage_dev, "char", "%d:%d" % (NVIDIA_MAJOR, minor)),
@@ -399,8 +490,13 @@ def build_plan(config: Config, facts: HostFacts) -> Plan:
     # --- /proc/driver/nvidia ------------------------------------------------
     if facts.proc_driver_nvidia_exists:
         proc_nvidia = os.path.join(workdir, "proc-driver-nvidia")
-        final_mounts.append(_mount("cover /proc/driver/nvidia (hides the original's files, "
-                                   "including capabilities/)", proc_nvidia, "/proc/driver/nvidia",
+        if rust_driver_version(facts.version_text):
+            cover_summary = ("cover /proc/driver/nvidia (params, gpus/, and the host "
+                             "capability files)")
+        else:
+            cover_summary = ("cover /proc/driver/nvidia (hides the original's files, "
+                             "including capabilities/)")
+        final_mounts.append(_mount(cover_summary, proc_nvidia, "/proc/driver/nvidia",
                                    None, ["bind"]))
     else:
         cover = os.path.join(workdir, "proc-driver")
@@ -420,6 +516,8 @@ def build_plan(config: Config, facts: HostFacts) -> Plan:
         steps.append(Step("mkdir", "create empty directory %s for GPU %d: numa_status stays "
                           "absent (ENOENT, as under the original); no information file"
                           % (path, minor), detail={"path": path, "mode": 0o555}))
+    if rust_driver_version(facts.version_text):
+        steps.extend(_cap_proc_steps(proc_nvidia, facts))
 
     # --- /sys/module/<m>/initstate -------------------------------------------
     missing_modules = [m for m in MODULES if facts.module_initstate.get(m) is None]
@@ -609,6 +707,8 @@ class Executor:
         forbidden = set(detail["forbidden_majors"])
         entries = ["/dev/" + name for name in os.listdir("/dev")]
         entries += ["/dev/char/" + name for name in os.listdir("/dev/char")]
+        if os.path.isdir("/dev/nvidia-caps"):
+            entries += ["/dev/nvidia-caps/" + name for name in os.listdir("/dev/nvidia-caps")]
         for path in entries:
             node = stat_node(path)
             if node.exists and node.is_chr and node.major in forbidden:
@@ -890,6 +990,57 @@ def self_check() -> None:
                                "  8 sd\n") == {"misc": 10, "nvidia": 195}
     assert render_params("A: 1\n") == "ModifyDeviceFiles: 0\nA: 1\n"
     assert forbidden_majors(facts()) == [195, 510]
+
+    # nvidia_rs presents its own MIG capability nodes. Mode 0400 stays unopenable
+    # by a non-root user, and that is not a plan failure. Stock caps stay hidden.
+    rust_version = ("NVRM version: NVIDIA UNIX Open Kernel Module for x86_64  "
+                    "580.178.04  Release Build  (nvdriver clean-room Rust)\n")
+    stock_version = ("NVRM version: NVIDIA UNIX Open Kernel Module for x86_64  "
+                     "580.178.04  Release Build\n")
+    caps_majors = {"misc": 10, "nvidia": 195, "nvidia-uvm": 510, "nvidia-caps": 234}
+    config_cap = NodeInfo(True, True, 234, 1, 0o400, 0, 0)
+    monitor_cap = NodeInfo(True, True, 234, 2, 0o444, 0, 0)
+    cap_files = {"capabilities/mig/config":
+                 "DeviceFileMinor: 1\nDeviceFileMode: 256\nDeviceFileModify: 0\n"}
+    plan = build_plan(config(), facts(
+        version_text=rust_version, chrdev_majors=caps_majors,
+        cap_nodes={"nvidia-cap1": config_cap, "nvidia-cap2": monitor_cap},
+        cap_proc_files=cap_files, cap_proc_dirs=["capabilities", "capabilities/mig"]))
+    assert plan.problems == [], plan.problems
+    assert 234 not in forbidden_majors(facts(version_text=rust_version, chrdev_majors=caps_majors))
+    cap_target = os.path.join(work, "dev", "nvidia-caps", "nvidia-cap1")
+    assert any(m["target"] == cap_target for m in mounts(plan)), \
+        [m["target"] for m in mounts(plan)]
+    assert not user_can_open(config_cap, (1000, 1000))
+    cap_file = os.path.join(work, "proc-driver-nvidia", "capabilities", "mig", "config")
+    written = {s.detail["path"]: s.detail["content"] for s in plan.steps if s.kind == "write_file"}
+    assert written[cap_file].startswith("DeviceFileMinor: 1\n")
+    rdonly_at = next(i for i, s in enumerate(plan.steps)
+                     if s.kind == "mount" and s.detail.get("flags") ==
+                     ["remount", "bind", "rdonly", "nosuid", "nodev", "noexec"])
+    cap_at = next(i for i, s in enumerate(plan.steps)
+                  if s.kind == "mount" and s.detail.get("target") == cap_target)
+    assert cap_at < rdonly_at
+
+    plan = build_plan(config(), facts(
+        version_text=stock_version, chrdev_majors=caps_majors,
+        cap_nodes={"nvidia-cap1": config_cap}, cap_proc_files=cap_files))
+    assert not any(str(m.get("target", "")).endswith("nvidia-cap1") for m in mounts(plan))
+    assert 234 in forbidden_majors(facts(version_text=stock_version, chrdev_majors=caps_majors))
+    assert not any("capabilities" in str(s.detail.get("path", "")) for s in plan.steps)
+
+    plan = build_plan(config(), facts(version_text=rust_version, chrdev_majors=caps_majors))
+    assert plan.problems == [], plan.problems
+    assert any(s.kind == "note" and "nvidia-caps" in s.summary for s in plan.steps)
+
+    openable = NodeInfo(True, True, 10, 120, 0o666, 0, 0)
+    owned = dict(facts().nodes)
+    owned[DEFAULT_CTL_NODE] = openable
+    owned["/dev/rs-gpu0"] = openable
+    plan = build_plan(config(user=(1000, 1000)), facts(
+        nodes=owned, version_text=rust_version, chrdev_majors=caps_majors,
+        cap_nodes={"nvidia-cap1": config_cap}))
+    assert plan.problems == [], plan.problems
 
     # Omitting --gpu-node fails with a clear usage error unless --allow-no-gpu is passed (#57).
     parser = build_parser()

@@ -35,6 +35,9 @@ unsafe extern "C" {
     fn nv_rs_ga10x_route_trace() -> bool;
     fn nv_rs_os_capable_admin() -> bool;
     fn nv_rs_os_capable_nice() -> bool;
+    /// True only while `nv_rs_rmapi_execute` holds the RM lock for this ioctl.
+    #[cfg(not(test))]
+    fn nv_rs_caller_has_mig_config() -> bool;
     fn nv_rs_rmapi_os_page_dma(gpu_id: u32, token: u64, page_index: u64, dma: *mut u64) -> u32;
     fn nv_rs_rmapi_os_kernel_address(token: u64) -> u64;
     fn nv_rs_rusd_schedule(ms: u32);
@@ -936,6 +939,18 @@ fn validate(
         return Err(ST_INSUFFICIENT_PERMISSIONS); // kernel-only
     }
     Ok(())
+}
+
+/// MIG config capability for the ioctl inside `nv_rs_rmapi_execute`. The C side sets it from
+/// CAP_SYS_ADMIN's sibling check: an open `nvidia-caps` minor 1, or one recorded by
+/// `NV_ESC_REGISTER_FD`. It is false in host tests, which never enter that ioctl.
+fn caller_has_mig_config() -> bool {
+    #[cfg(not(test))]
+    unsafe {
+        nv_rs_caller_has_mig_config()
+    }
+    #[cfg(test)]
+    false
 }
 
 /// Before native execution: a control aimed at a mirrored object goes to GSP-RM, or is answered here when it is the
@@ -2052,7 +2067,23 @@ pub(crate) fn pre(
             return forward_r620_resized_gsp(g, client, object, cmd, target_len, top, params);
         }
     }
-    let r = g.rm_control_with_copyback_staged(client, object, cmd, params);
+    let mut r = g.rm_control_with_copyback_staged(client, object, cmd, params);
+    // SET_PARTITIONS is NON_PRIVILEGED in the table, but GSP-RM still returns 0x1b for the
+    // userspace client. Stock CPU-RM checks the MIG config capability and reissues it on the
+    // kernel client. A caller who is neither admin nor a config-cap holder keeps 0x1b.
+    if let Ok((st, _)) = r {
+        if nv_rs_core::rmapi::status::mig_set_partitions_kernel_retry(
+            cmd,
+            st,
+            unsafe { nv_rs_os_capable_admin() },
+            caller_has_mig_config(),
+        ) {
+            let (ic, isub) = (g.mem.info.client, g.mem.info.subdevice);
+            if ic != 0 && isub != 0 {
+                r = g.rm_control_with_copyback_staged(ic, isub, cmd, params);
+            }
+        }
+    }
     // Remove artificial GeForce 8-session concurrent NVENC limit (`0x2080_8163`, kind 0) when
     // GSP-RM rejects session 9+ with `0x69`, preserving staged fallback for all other outcomes.
     // On `0x69`, GSP-RM does not copy the 4-byte input param back (`copied == false`), so return

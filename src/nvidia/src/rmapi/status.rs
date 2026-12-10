@@ -46,3 +46,66 @@ pub const INVALID_OWNER: NvStatus = NvStatus(0x39);
 pub const INVALID_EVENT: NvStatus = NvStatus(0x28);
 /// No channel group id is left (`kfifoChidMgrAllocChannelGroupHwID`).
 pub const NO_FREE_FIFOS: NvStatus = NvStatus(0x4f);
+
+/// `NV2080_CTRL_CMD_GPU_SET_PARTITIONS`.
+pub const CMD_GPU_SET_PARTITIONS: u32 = 0x2080_0174;
+
+/// Stock CPU-RM sends SET_PARTITIONS on the kernel client only after the caller
+/// is admin or holds the MIG config capability (`nvidia-caps` minor 1). GSP-RM
+/// answers the userspace client with [`INSUFFICIENT_PERMISSIONS`]. A caller with
+/// neither does not get that retry. Other commands, including GI/CI subscription
+/// controls, stay on the userspace client.
+pub fn mig_set_partitions_kernel_retry(
+    cmd: u32,
+    status: u32,
+    admin: bool,
+    mig_config: bool,
+) -> bool {
+    cmd == CMD_GPU_SET_PARTITIONS && status == INSUFFICIENT_PERMISSIONS.0 && (admin || mig_config)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mig_set_partitions_retry_is_admin_or_config_cap_only() {
+        let denied = INSUFFICIENT_PERMISSIONS.0;
+        assert!(!mig_set_partitions_kernel_retry(
+            CMD_GPU_SET_PARTITIONS,
+            denied,
+            false,
+            false
+        ));
+        assert!(mig_set_partitions_kernel_retry(
+            CMD_GPU_SET_PARTITIONS,
+            denied,
+            true,
+            false
+        ));
+        assert!(mig_set_partitions_kernel_retry(
+            CMD_GPU_SET_PARTITIONS,
+            denied,
+            false,
+            true
+        ));
+        assert!(!mig_set_partitions_kernel_retry(
+            CMD_GPU_SET_PARTITIONS,
+            OK.0,
+            true,
+            true
+        ));
+        assert!(!mig_set_partitions_kernel_retry(
+            0x2080_0173,
+            denied,
+            true,
+            true
+        ));
+        assert!(!mig_set_partitions_kernel_retry(
+            0xc637_0101,
+            denied,
+            true,
+            true
+        ));
+    }
+}
