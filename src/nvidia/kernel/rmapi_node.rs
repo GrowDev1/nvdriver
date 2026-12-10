@@ -16,7 +16,6 @@ use core::{mem, ptr, slice};
 use memory_os::KernelOs;
 use nv_rs_abi::{CardInfo, PciInfo};
 use nv_rs_core::inventory::CardInventory;
-use nv_rs_core::rmapi::channel::Engine;
 use nv_rs_core::rmapi::client::UserWrites;
 use nv_rs_core::rmapi::gpu::{self, GpuFacts, PciBars};
 use nv_rs_core::rmapi::node::{self, Call, ControlNode, FileRole, Step, ATTACH_REGISTERS};
@@ -255,27 +254,6 @@ pub(crate) unsafe fn ga10x_clear_video_hold(gpu_id: u32) {
             return;
         }
         (*node_ptr).classes.memory.clear_video_hold(gpu_id);
-    }
-}
-
-/// The caller holds the RM API node's lock.
-#[cfg(not(nv_rs_edu_guest))]
-pub(crate) unsafe fn ga10x_note_scrub(
-    gpu_id: u32,
-    base: u64,
-    len: u64,
-    seq: u32,
-    initial: bool,
-) -> bool {
-    unsafe {
-        let node_ptr = RMAPI_NODE_PTR;
-        if node_ptr.is_null() {
-            return false;
-        }
-        (*node_ptr)
-            .classes
-            .memory
-            .mark_scrubbing(gpu_id, base, len, seq, initial)
     }
 }
 
