@@ -7400,22 +7400,16 @@ pub fn grant_client_video<A: RmAlloc>(
         let video = memory.video_alloc_for_arch(gpu_id, block, region, turing_plus)?;
         return Ok(memory::ScrubGrant::Fallback(video));
     }
-    match memory.alloc_video_scrubbed(
-        gpu_id,
-        block,
-        region,
-        turing_plus,
-        &mut |wait| match wait {
-            None => match engine.video_scrub_sample(gpu_id) {
-                Some(seq) => Some(seq),
-                None => {
-                    engine.video_scrub_retire(gpu_id);
-                    None
-                }
-            },
-            Some(seq) => (engine.video_scrub_wait(gpu_id, seq) == status::OK).then_some(seq),
+    match memory.alloc_video_scrubbed(gpu_id, block, region, turing_plus, &mut |wait| match wait {
+        None => match engine.video_scrub_sample(gpu_id) {
+            Some(seq) => Some(seq),
+            None => {
+                engine.video_scrub_retire(gpu_id);
+                None
+            }
         },
-    ) {
+        Some(seq) => (engine.video_scrub_wait(gpu_id, seq) == status::OK).then_some(seq),
+    }) {
         Ok(grant) => Ok(grant),
         Err(st) => match engine.video_scrub_take_fault(gpu_id) {
             Some(true) => {
