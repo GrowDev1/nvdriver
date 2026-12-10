@@ -16,8 +16,9 @@ use core::{mem, ptr, slice};
 use memory_os::KernelOs;
 use nv_rs_abi::{CardInfo, PciInfo};
 use nv_rs_core::inventory::CardInventory;
+use nv_rs_core::rmapi::channel::Engine;
 use nv_rs_core::rmapi::client::UserWrites;
-use nv_rs_core::rmapi::gpu::{GpuFacts, PciBars};
+use nv_rs_core::rmapi::gpu::{self, GpuFacts, PciBars};
 use nv_rs_core::rmapi::node::{self, Call, ControlNode, FileRole, Step, ATTACH_REGISTERS};
 use nv_rs_core::rmapi::server::Caller;
 use nv_rs_core::rmapi::system::{Gpu, ESC_CHECK_VERSION_STR};
@@ -3796,10 +3797,23 @@ pub(crate) unsafe fn modeset_vram_alloc(
         wr64(block, 64, size);
         wr64(block, 72, eff_align);
 
-        let granted = match node.classes.memory.video_alloc(gpu_id, block, &region) {
-            Ok(v) => v,
-            Err(st) if st == nv_rs_core::rmapi::status::INVALID_ARGUMENT => return EINVAL,
-            Err(_) => return -12, // -ENOMEM
+        // Same fault latch and scrub wait as a client 0x40 alloc. `video_alloc` alone
+        // neither skips a live SCRUBBING span nor sees an unclean CE retire.
+        let granted = {
+            let engine = &mut *ptr::addr_of_mut!(LIVE_ENGINES);
+            match gpu::grant_client_video(
+                &mut node.classes.memory,
+                engine,
+                gpu_id,
+                block,
+                &region,
+                is_turing_plus,
+            ) {
+                Ok(nv_rs_core::rmapi::memory::ScrubGrant::Clean(video))
+                | Ok(nv_rs_core::rmapi::memory::ScrubGrant::Fallback(video)) => video,
+                Err(st) if st == nv_rs_core::rmapi::status::INVALID_ARGUMENT => return EINVAL,
+                Err(_) => return -12, // -ENOMEM
+            }
         };
 
         let mut handle = 0u32;
@@ -3817,6 +3831,7 @@ pub(crate) unsafe fn modeset_vram_alloc(
             }
         }
         if handle == 0 {
+            node.classes.memory.free_scatter_id(granted.scatter_id);
             return -12; // -ENOMEM
         }
         let pte_kind = if (flags & 2) != 0 {
@@ -3841,13 +3856,14 @@ pub(crate) unsafe fn modeset_vram_alloc(
                     bytes: granted.size,
                     page: granted.page,
                     pte_kind,
-                    scatter_id: 0,
+                    scatter_id: granted.scatter_id,
                 },
                 p2p: 0,
                 duped: false,
             })
             .is_err()
         {
+            node.classes.memory.free_scatter_id(granted.scatter_id);
             return -12; // -ENOMEM
         }
 

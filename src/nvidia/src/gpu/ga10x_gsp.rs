@@ -4613,4 +4613,22 @@ mod tests {
             assert_eq!(rd32(&out, 4 * i).unwrap(), 0xf);
         }
     }
+
+    /// Boot arms the scrubber and does not submit the client heap. Stock's wired
+    /// `memmgrEccScrubInProgress` returns false, so that heap is not a CE job at load.
+    /// A boot submit lands on the first async CE, which is the H2D engine.
+    #[test]
+    fn client_heap_boot_does_not_submit_a_ce_scrub() {
+        let glue = include_str!("../../kernel/ga10x.rs");
+        let body = glue
+            .split_once("fn start_client_heap_scrub(")
+            .unwrap()
+            .1
+            .split_once("fn publish_heap_locked(")
+            .unwrap()
+            .0;
+        assert!(body.contains("ga10x_arm_scrub"));
+        assert!(!body.contains("submit_range"));
+        assert!(!body.contains("stage_free_runs"));
+    }
 }

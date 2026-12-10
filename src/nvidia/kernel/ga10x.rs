@@ -2415,10 +2415,17 @@ fn boot(pci: *mut c_void, gpu_id: u32) -> Result<(), i32> {
                 return Err(EIO);
             }
             let _ = h.into_raw();
+            {
+                let _ver_guard = crate::rmapi_node::VersionLockGuard::acquire();
+                nv_rs_core::rmapi::client::sync_auto_booted_driver_version(booted_ver);
+            }
+            // Facts and the armed scrubber are published before this lock drops, so a
+            // client alloc cannot run against a heap whose scrubber is still down.
             #[cfg(not(test))]
-            drop(publish_guard);
-            let _ver_guard = crate::rmapi_node::VersionLockGuard::acquire();
-            nv_rs_core::rmapi::client::sync_auto_booted_driver_version(booted_ver);
+            {
+                publish_heap_locked(gpu_id);
+                drop(publish_guard);
+            }
             Ok(())
         }
         Err((e, dma_leaked, pending_hbm)) => {
@@ -2437,15 +2444,20 @@ fn hold_if_unclean(gpu_id: u32, g: &Ga10xGpu) {
     }
 }
 
-/// Initial heap scrub (PMA spec 5.1 step 14, line 687). Runs under the RM node lock, before
-/// any client alloc. Each push is its own seq and is marked initial. A failed submit or a
-/// failed note retires the CE and leaves the gpu unarmed, so allocs use the synchronous zero.
+/// Arms scrub-on-free. Does not CE-scrub the client heap. Runs under the RM node lock.
+///
+/// Open 580.178.04 registers that region with `memmgrEccScrubInProgress`, and the wired
+/// stub returns false (`g_mem_mgr_nvoc.h`). The CE scrubber is constructed afterwards
+/// and used when pages are freed (`mem_mgr_scrub_gp100.c`). Spec line 687 is the alloc
+/// wait for that flag, not a boot memset. A boot memset of this heap runs on the first
+/// async CE (COPY4, engine 0xd), which is also the H2D engine, so the first userspace
+/// copies share it. `base` and `last` only reject an empty range.
 #[inline(never)]
 fn start_client_heap_scrub(gpu_id: u32, g: &mut Ga10xGpu, base: u64, last: u64) {
     if last < base || !unsafe { crate::rmapi_node::ga10x_memory_ready() } {
         return;
     }
-    // A live scrubber that already owns this heap must not zero it again.
+    // A live scrubber that already owns this heap must not be rebuilt under it.
     if unsafe { crate::rmapi_node::ga10x_scrub_armed(gpu_id) } && crate::ga10x_scrub::is_active(g)
     {
         return;
@@ -2455,7 +2467,7 @@ fn start_client_heap_scrub(gpu_id: u32, g: &mut Ga10xGpu, base: u64, last: u64) 
         return;
     }
     unsafe { crate::rmapi_node::ga10x_clear_video_hold(gpu_id) };
-    // Armed from a previous boot whose CE is gone: drop the stale spans and scrub again.
+    // Armed from a previous boot whose CE is gone: drop the stale spans.
     if unsafe { crate::rmapi_node::ga10x_scrub_armed(gpu_id) } {
         unsafe { crate::rmapi_node::ga10x_disarm_scrub(gpu_id) };
     }
@@ -2463,27 +2475,19 @@ fn start_client_heap_scrub(gpu_id: u32, g: &mut Ga10xGpu, base: u64, last: u64) 
         hold_if_unclean(gpu_id, g);
         return;
     }
-    let bytes = last - base + 1;
-    if crate::ga10x_scrub::submit_range(g, base, bytes).is_err() {
-        hold_if_unclean(gpu_id, g);
-        return;
-    }
     if !unsafe { crate::rmapi_node::ga10x_arm_scrub(gpu_id) } {
         crate::ga10x_scrub::fail(g);
         hold_if_unclean(gpu_id, g);
-        return;
     }
-    let n = crate::ga10x_scrub::noted_len();
-    let mut i = 0;
-    while i < n {
-        let (chunk_base, len, seq) = crate::ga10x_scrub::noted_chunk(i);
-        if !unsafe { crate::rmapi_node::ga10x_note_scrub(gpu_id, chunk_base, len, seq, true) } {
-            unsafe { crate::rmapi_node::ga10x_disarm_scrub(gpu_id) };
-            crate::ga10x_scrub::fail(g);
-            hold_if_unclean(gpu_id, g);
-            return;
-        }
-        i += 1;
+}
+
+/// Facts and the armed scrubber. The caller holds the RM node lock.
+fn publish_heap_locked(gpu_id: u32) {
+    if let Some(g) = get(gpu_id) {
+        let (base, last, uuid) = (g.mem.info.heap_base, g.mem.client_last, g.mem.info.uuid);
+        let mobile = g.mem.info.is_mobile;
+        unsafe { crate::rmapi_node::ga10x_facts(gpu_id, base, last, uuid, mobile) };
+        start_client_heap_scrub(gpu_id, g, base, last);
     }
 }
 
@@ -2492,11 +2496,8 @@ fn start_client_heap_scrub(gpu_id: u32, g: &mut Ga10xGpu, base: u64, last: u64) 
 fn publish_facts(gpu_id: u32) {
     // the GPU is looked up and read under the lock: its removal (`end`) frees it under the same lock
     unsafe { nv_rs_rmapi_node_lock() };
+    publish_heap_locked(gpu_id);
     if let Some(g) = get(gpu_id) {
-        let (base, last, uuid) = (g.mem.info.heap_base, g.mem.client_last, g.mem.info.uuid);
-        let mobile = g.mem.info.is_mobile;
-        unsafe { crate::rmapi_node::ga10x_facts(gpu_id, base, last, uuid, mobile) };
-        start_client_heap_scrub(gpu_id, g, base, last);
         unsafe { crate::rmapi_node::ga10x_rusd_link(g) };
         g.apply_boot_clock_offsets_locked();
         g.poll_telemetry_locked(true);
