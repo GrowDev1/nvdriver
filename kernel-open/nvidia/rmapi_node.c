@@ -7956,6 +7956,7 @@ static u32 nv_rs_rmapi_gpu_access(const struct nv_rs_rmapi_access *access)
 /* Valid only across nv_rs_rmapi_execute, and only while nv_rs_rmapi_lock is held. */
 static bool nv_rs_mig_config_for_execute;
 
+bool nv_rs_caller_has_mig_config(void);
 bool nv_rs_caller_has_mig_config(void)
 {
     return nv_rs_mig_config_for_execute;
