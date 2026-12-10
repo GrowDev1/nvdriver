@@ -234,9 +234,9 @@ def gather_host_facts(config: Config) -> HostFacts:
                     text = read_text(os.path.join(dirpath, filename))
                     if text is not None:
                         cap_proc_files[rel] = text
-        for name in list_dir("/dev/nvidia-caps"):
-            if name.startswith("nvidia-cap"):
-                cap_nodes[name] = stat_node("/dev/nvidia-caps/" + name)
+            for name in list_dir("/dev/nvidia-caps"):
+                if name.startswith("nvidia-cap"):
+                    cap_nodes[name] = stat_node("/dev/nvidia-caps/" + name)
     return HostFacts(
         nodes={path: stat_node(path) for path in paths},
         params_text=read_text(PARAMS_PATH),
@@ -280,14 +280,31 @@ def rust_driver_version(text: Optional[str]) -> bool:
     return "nvdriver" in folded or "clean-room" in folded
 
 
+def nvidia_rs_owns_caps(facts: HostFacts) -> bool:
+    """True only when nvidia_rs published /proc/driver/nvidia/capabilities.
+
+    A rust version string is not enough: on a mixed host nvidia_rs skips the
+    nvidia-caps chrdev because stock already owns /proc/driver/nvidia-caps.
+    """
+    if not rust_driver_version(facts.version_text):
+        return False
+
+    def under_capabilities(rel: str) -> bool:
+        rel = rel.replace("\\", "/")
+        return rel == "capabilities" or rel.startswith("capabilities/")
+
+    return any(under_capabilities(rel) for rel in facts.cap_proc_dirs) or any(
+        under_capabilities(rel) for rel in facts.cap_proc_files)
+
+
 def forbidden_majors(facts: HostFacts) -> List[int]:
     """Majors owned by the original driver stack; no such node may be presented.
 
-    An nvidia_rs host's own nvidia-caps major is the MIG capability device, so it
-    is not forbidden. A stock nvidia-caps major stays forbidden.
+    nvidia-caps is exempt only when nvidia_rs published capabilities/. A stock
+    nvidia-caps major, including one still present on a mixed host, stays forbidden.
     """
     majors = {NVIDIA_MAJOR}
-    own_caps = rust_driver_version(facts.version_text)
+    own_caps = nvidia_rs_owns_caps(facts)
     majors.update(major for name, major in facts.chrdev_majors.items()
                   if name in ORIGINAL_CHRDEV_NAMES and not (own_caps and name == "nvidia-caps"))
     return sorted(majors)
@@ -476,7 +493,7 @@ def build_plan(config: Config, facts: HostFacts) -> Plan:
             "and CUDA initialisation is expected to fail (error code not established)."
             % config.uvm_node, status=SKIPPED))
 
-    if rust_driver_version(facts.version_text):
+    if nvidia_rs_owns_caps(facts):
         steps.extend(_cap_dev_steps(stage_dev, facts, blocked))
 
     steps.append(_mkdir(os.path.join(stage_dev, "char")))
@@ -1002,12 +1019,14 @@ def self_check() -> None:
     monitor_cap = NodeInfo(True, True, 234, 2, 0o444, 0, 0)
     cap_files = {"capabilities/mig/config":
                  "DeviceFileMinor: 1\nDeviceFileMode: 256\nDeviceFileModify: 0\n"}
-    plan = build_plan(config(), facts(
+    owned_caps = facts(
         version_text=rust_version, chrdev_majors=caps_majors,
         cap_nodes={"nvidia-cap1": config_cap, "nvidia-cap2": monitor_cap},
-        cap_proc_files=cap_files, cap_proc_dirs=["capabilities", "capabilities/mig"]))
+        cap_proc_files=cap_files, cap_proc_dirs=["capabilities", "capabilities/mig"])
+    plan = build_plan(config(), owned_caps)
     assert plan.problems == [], plan.problems
-    assert 234 not in forbidden_majors(facts(version_text=rust_version, chrdev_majors=caps_majors))
+    assert 234 not in forbidden_majors(owned_caps)
+    assert 234 in forbidden_majors(facts(version_text=rust_version, chrdev_majors=caps_majors))
     cap_target = os.path.join(work, "dev", "nvidia-caps", "nvidia-cap1")
     assert any(m["target"] == cap_target for m in mounts(plan)), \
         [m["target"] for m in mounts(plan)]
@@ -1029,7 +1048,17 @@ def self_check() -> None:
     assert 234 in forbidden_majors(facts(version_text=stock_version, chrdev_majors=caps_majors))
     assert not any("capabilities" in str(s.detail.get("path", "")) for s in plan.steps)
 
-    plan = build_plan(config(), facts(version_text=rust_version, chrdev_majors=caps_majors))
+    # P1-4: rust version plus stock nvidia-caps nodes, but no capabilities/ proc.
+    mixed = facts(
+        version_text=rust_version, chrdev_majors=caps_majors,
+        cap_nodes={"nvidia-cap1": config_cap})
+    assert 234 in forbidden_majors(mixed)
+    plan = build_plan(config(), mixed)
+    assert not any(str(m.get("target", "")).endswith("nvidia-cap1") for m in mounts(plan))
+
+    plan = build_plan(config(), facts(
+        version_text=rust_version, chrdev_majors=caps_majors,
+        cap_proc_dirs=["capabilities"]))
     assert plan.problems == [], plan.problems
     assert any(s.kind == "note" and "nvidia-caps" in s.summary for s in plan.steps)
 

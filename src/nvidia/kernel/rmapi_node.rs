@@ -4779,6 +4779,7 @@ pub unsafe extern "C" fn nv_rs_rmapi_close(node: *mut Node, owner: u64) -> i32 {
         {
             (&*node).server.for_each_client_of_owner(owner, |client| {
                 crate::gsp_bringup::remove_client_tracking(client);
+                crate::gsp_route::release_mig_config_client(client);
             });
             let freed = (&mut *node).close_full(
                 &mut KernelOs,

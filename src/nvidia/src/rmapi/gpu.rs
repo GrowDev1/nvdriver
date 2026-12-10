@@ -9739,6 +9739,9 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             | event::CLASS_KERNEL_CALLBACK_EX => {
                 self.event(object, object.class, scope.caller.is_kernel(), params)
             }
+            // `AMPERE_SMC_CONFIG_SESSION` (`0xc639`): CPU-RM only. The kernel dups the
+            // cap fd after this object is in the table (`gsp_route::bind_mig_config_session`).
+            0xc639 => self.child(object, Kind::BinaryApi),
             // No other class has a constructor yet.
             _ => status::NOT_SUPPORTED,
         }

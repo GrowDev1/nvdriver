@@ -35,9 +35,17 @@ unsafe extern "C" {
     fn nv_rs_ga10x_route_trace() -> bool;
     fn nv_rs_os_capable_admin() -> bool;
     fn nv_rs_os_capable_nice() -> bool;
-    /// True only while `nv_rs_rmapi_execute` holds the RM lock for this ioctl.
+    /// Dup the caller's MIG config cap fd onto this `0xc639` session. `0` on success.
+    /// `0x56` when the caps device is not registered. Runs under the RM lock.
     #[cfg(not(test))]
-    fn nv_rs_caller_has_mig_config() -> bool;
+    fn nv_rs_mig_cap_acquire(client: u32, object: u32, cap_descriptor: u64) -> u32;
+    /// `has_session` / `dup_open` for `client`, sampled now. Both are `0` or `1`.
+    #[cfg(not(test))]
+    fn nv_rs_mig_cap_facts(client: u32, has_session: *mut u8, dup_open: *mut u8);
+    #[cfg(not(test))]
+    fn nv_rs_mig_cap_release_client(client: u32);
+    #[cfg(not(test))]
+    fn nv_rs_mig_cap_release_object(client: u32, object: u32);
     fn nv_rs_rmapi_os_page_dma(gpu_id: u32, token: u64, page_index: u64, dma: *mut u64) -> u32;
     fn nv_rs_rmapi_os_kernel_address(token: u64) -> u64;
     fn nv_rs_rusd_schedule(ms: u32);
@@ -941,16 +949,89 @@ fn validate(
     Ok(())
 }
 
-/// MIG config capability for the ioctl inside `nv_rs_rmapi_execute`. The C side sets it from
-/// CAP_SYS_ADMIN's sibling check: an open `nvidia-caps` minor 1, or one recorded by
-/// `NV_ESC_REGISTER_FD`. It is false in host tests, which never enter that ioctl.
-fn caller_has_mig_config() -> bool {
+/// This client's config-session fd, checked in the calling process at this call.
+/// Host tests have no cap fd, so the result is false.
+fn mig_config_live(client: u32) -> bool {
+    let (has_session, dup_open) = {
+        #[cfg(not(test))]
+        unsafe {
+            let mut has: u8 = 0;
+            let mut open: u8 = 0;
+            nv_rs_mig_cap_facts(client, &mut has, &mut open);
+            (has != 0, open != 0)
+        }
+        #[cfg(test)]
+        {
+            let _ = client;
+            (false, false)
+        }
+    };
+    nv_rs_core::rmapi::status::mig_config_fd_live_at_use(has_session, dup_open)
+}
+
+pub(crate) fn release_mig_config_client(client: u32) {
     #[cfg(not(test))]
     unsafe {
-        nv_rs_caller_has_mig_config()
+        nv_rs_mig_cap_release_client(client);
     }
     #[cfg(test)]
-    false
+    {
+        let _ = client;
+    }
+}
+
+fn release_mig_config_object(client: u32, object: u32) {
+    #[cfg(not(test))]
+    unsafe {
+        nv_rs_mig_cap_release_object(client, object);
+    }
+    #[cfg(test)]
+    {
+        let _ = (client, object);
+    }
+}
+
+/// After the host accepted `0xc639`. A failed cap acquire revokes that object.
+fn bind_mig_config_session(
+    node: &mut Node,
+    os: &mut dyn nv_rs_core::rmapi::memory::OsMemory,
+    owner: u64,
+    client: u32,
+    object: u32,
+    params: &[u8],
+    top: &mut [u8],
+    st_off: usize,
+) {
+    let cap = if params.len() >= 8 {
+        rd64(params, 0)
+    } else {
+        u64::MAX
+    };
+    let st = {
+        #[cfg(not(test))]
+        unsafe {
+            nv_rs_mig_cap_acquire(client, object, cap)
+        }
+        #[cfg(test)]
+        {
+            let _ = (client, object, cap);
+            ST_NOT_SUPPORTED
+        }
+    };
+    if st == 0 {
+        return;
+    }
+    // Caps device absent: stock keeps the alloc for admin and rejects everyone else.
+    if st == ST_NOT_SUPPORTED && unsafe { nv_rs_os_capable_admin() } {
+        return;
+    }
+    let fail = if st == ST_NOT_SUPPORTED {
+        ST_INSUFFICIENT_PERMISSIONS
+    } else {
+        st
+    };
+    node.drop_failed_alloc(os, owner, client, object);
+    wr(top, st_off, fail);
 }
 
 /// Before native execution: a control aimed at a mirrored object goes to GSP-RM, or is answered here when it is the
@@ -2069,14 +2150,15 @@ pub(crate) fn pre(
     }
     let mut r = g.rm_control_with_copyback_staged(client, object, cmd, params);
     // SET_PARTITIONS is NON_PRIVILEGED in the table, but GSP-RM still returns 0x1b for the
-    // userspace client. Stock CPU-RM checks the MIG config capability and reissues it on the
-    // kernel client. A caller who is neither admin nor a config-cap holder keeps 0x1b.
+    // userspace client. Stock CPU-RM checks the MIG config capability on this client and
+    // reissues it on the kernel client. The cap fd is checked here, at this call. A caller
+    // who is neither admin nor holding that live session keeps 0x1b.
     if let Ok((st, _)) = r {
         if nv_rs_core::rmapi::status::mig_set_partitions_kernel_retry(
             cmd,
             st,
             unsafe { nv_rs_os_capable_admin() },
-            caller_has_mig_config(),
+            mig_config_live(client),
         ) {
             let (ic, isub) = (g.mem.info.client, g.mem.info.subdevice);
             if ic != 0 && isub != 0 {
@@ -2935,6 +3017,12 @@ pub(crate) fn post(
                 return;
             }
             let (client, parent, object, class) = (rd(top, 0), rd(top, 4), rd(top, 8), rd(top, 12));
+            // `0xc639` is CPU-RM only. The host object is already in the table; the cap
+            // dup is taken here, and a failed acquire removes that object before return.
+            if class == 0xc639 {
+                bind_mig_config_session(node, os, owner, client, object, params, top, st_off);
+                return;
+            }
             if let Some(st) = post_alloc(node, client, parent, object, class, params, owner) {
                 if st != 0 {
                     node.drop_failed_alloc(os, owner, client, object);
@@ -2949,8 +3037,10 @@ pub(crate) fn post(
             }
             let (root, parent, object) = (rd(top, 0), rd(top, 4), rd(top, 8));
             if object == root {
+                release_mig_config_client(root);
                 free_client(&mut node.gpu_nice, root);
             } else {
+                release_mig_config_object(root, object);
                 // Cancel any queued or in-flight `0x78`/`0x7e` callbacks for this object before
                 // returning to the caller.
                 purge_deferred_kcbs(root, object);

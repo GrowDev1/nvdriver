@@ -16,6 +16,7 @@
 #include <linux/dma-mapping.h>
 #include <linux/dma-map-ops.h>
 #include <linux/iommu.h>
+#include <linux/fcntl.h>
 #include <linux/fdtable.h>
 #include <linux/file.h>
 #include <linux/fs.h>
@@ -600,8 +601,6 @@ struct nv_rs_rmapi_file {
     wait_queue_head_t wait;
     /* bit 0 = a dataless OS event was posted to this file (nv_rs_rmapi_file_post) */
     unsigned long events;
-    /* NV_ESC_REGISTER_FD of nvidia-caps minor 1 (MIG config). Not a control-file reference. */
-    bool mig_config;
 };
 struct nv_rs_rmapi_gpu_node {
     struct miscdevice misc;
@@ -1050,6 +1049,11 @@ static char *nv_rs_compat_devnode(struct device *dev, umode_t *mode)
 }
 
 static DEFINE_MUTEX(nv_rs_sysmem_pool_lock);
+
+u32 nv_rs_mig_cap_acquire(u32 client, u32 object, u64 cap_descriptor);
+void nv_rs_mig_cap_facts(u32 client, u8 *has_session, u8 *dup_open);
+void nv_rs_mig_cap_release_client(u32 client);
+void nv_rs_mig_cap_release_object(u32 client, u32 object);
 
 #ifdef CONFIG_PROC_FS
 #ifndef NV_RS_PCI_TEST_EDU
@@ -1949,13 +1953,169 @@ static bool nv_rs_file_is_mig_config(const struct file *file)
     return file && file->f_op == &nv_rs_caps_fops &&
            iminor(file_inode(file)) == NV_RS_CAP_MINOR_MIG_CONFIG;
 }
+
+/* ponytail: 32 sessions. Upgrade path is a heap list. Every call is under nv_rs_rmapi_lock. */
+#define NV_RS_MIG_SESSIONS 32
+struct nv_rs_mig_session {
+    u32 client;
+    u32 object;
+    int dup_fd;
+    struct file *file;
+    bool used;
+};
+static struct nv_rs_mig_session nv_rs_mig_sessions[NV_RS_MIG_SESSIONS];
+
+/* Close dup_fd only when it is still this session's cap file. Matches stock nv_cap_close_fd. */
+static void nv_rs_mig_close_if_ours(struct nv_rs_mig_session *slot)
+{
+    struct file *file;
+
+    if (slot->dup_fd < 0)
+        return;
+    task_lock(current);
+    if (current->files == NULL) {
+        task_unlock(current);
+        return;
+    }
+    file = fget(slot->dup_fd);
+    if (file != NULL && file == slot->file && nv_rs_file_is_mig_config(file)) {
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 11, 0)
+        close_fd(slot->dup_fd);
+#else
+        __close_fd(current->files, slot->dup_fd);
+#endif
+    }
+    if (file)
+        fput(file);
+    task_unlock(current);
+}
+
+static void nv_rs_mig_session_clear(struct nv_rs_mig_session *slot)
+{
+    if (!slot->used)
+        return;
+    nv_rs_mig_close_if_ours(slot);
+    if (slot->file)
+        fput(slot->file);
+    slot->file = NULL;
+    slot->dup_fd = -1;
+    slot->client = 0;
+    slot->object = 0;
+    slot->used = false;
+}
+
+/* Dup the caller's nvidia-caps minor 1 fd. 0x56 if caps are not registered. */
+u32 nv_rs_mig_cap_acquire(u32 client, u32 object, u64 cap_descriptor)
+{
+    struct file *file;
+    int fd, dup_fd, i, free_slot = -1;
+
+    if (!nv_rs_caps_registered)
+        return 0x56u;
+    if (cap_descriptor > 0x7fffffffu)
+        return 0x1bu;
+    for (i = 0; i < NV_RS_MIG_SESSIONS; i++) {
+        if (!nv_rs_mig_sessions[i].used) {
+            if (free_slot < 0)
+                free_slot = i;
+            continue;
+        }
+        if (nv_rs_mig_sessions[i].client == client)
+            return 0x63u;
+    }
+    if (free_slot < 0)
+        return 0x1au;
+    fd = (int)cap_descriptor;
+    file = fget(fd);
+    if (!nv_rs_file_is_mig_config(file)) {
+        if (file)
+            fput(file);
+        return 0x1bu;
+    }
+    dup_fd = get_unused_fd_flags(O_CLOEXEC);
+    if (dup_fd < 0) {
+        fput(file);
+        return 0x1au;
+    }
+    /* fd_install consumes the fget ref. The extra ref identifies this open later. */
+    get_file(file);
+    fd_install(dup_fd, file);
+    nv_rs_mig_sessions[free_slot].client = client;
+    nv_rs_mig_sessions[free_slot].object = object;
+    nv_rs_mig_sessions[free_slot].dup_fd = dup_fd;
+    nv_rs_mig_sessions[free_slot].file = file;
+    nv_rs_mig_sessions[free_slot].used = true;
+    return 0;
+}
+
+void nv_rs_mig_cap_facts(u32 client, u8 *has_session, u8 *dup_open)
+{
+    int i;
+
+    *has_session = 0;
+    *dup_open = 0;
+    for (i = 0; i < NV_RS_MIG_SESSIONS; i++) {
+        struct nv_rs_mig_session *slot = &nv_rs_mig_sessions[i];
+        struct file *file;
+
+        if (!slot->used || slot->client != client)
+            continue;
+        *has_session = 1;
+        file = fget(slot->dup_fd);
+        if (file != NULL && file == slot->file && nv_rs_file_is_mig_config(file))
+            *dup_open = 1;
+        if (file)
+            fput(file);
+        return;
+    }
+}
+
+void nv_rs_mig_cap_release_client(u32 client)
+{
+    int i;
+
+    for (i = 0; i < NV_RS_MIG_SESSIONS; i++)
+        if (nv_rs_mig_sessions[i].used && nv_rs_mig_sessions[i].client == client)
+            nv_rs_mig_session_clear(&nv_rs_mig_sessions[i]);
+}
+
+void nv_rs_mig_cap_release_object(u32 client, u32 object)
+{
+    int i;
+
+    for (i = 0; i < NV_RS_MIG_SESSIONS; i++)
+        if (nv_rs_mig_sessions[i].used && nv_rs_mig_sessions[i].client == client &&
+            nv_rs_mig_sessions[i].object == object)
+            nv_rs_mig_session_clear(&nv_rs_mig_sessions[i]);
+}
 #else
 static inline void nv_rs_proc_init(void) {}
 static inline void nv_rs_proc_exit(void) {}
-static bool nv_rs_file_is_mig_config(const struct file *file)
+
+u32 nv_rs_mig_cap_acquire(u32 client, u32 object, u64 cap_descriptor)
 {
-    (void)file;
-    return false;
+    (void)client;
+    (void)object;
+    (void)cap_descriptor;
+    return 0x56u;
+}
+
+void nv_rs_mig_cap_facts(u32 client, u8 *has_session, u8 *dup_open)
+{
+    (void)client;
+    *has_session = 0;
+    *dup_open = 0;
+}
+
+void nv_rs_mig_cap_release_client(u32 client)
+{
+    (void)client;
+}
+
+void nv_rs_mig_cap_release_object(u32 client, u32 object)
+{
+    (void)client;
+    (void)object;
 }
 #endif
 
@@ -7953,27 +8113,6 @@ static u32 nv_rs_rmapi_gpu_access(const struct nv_rs_rmapi_access *access)
     return mask;
 }
 
-/* Valid only across nv_rs_rmapi_execute, and only while nv_rs_rmapi_lock is held. */
-static bool nv_rs_mig_config_for_execute;
-
-bool nv_rs_caller_has_mig_config(void);
-bool nv_rs_caller_has_mig_config(void)
-{
-    return nv_rs_mig_config_for_execute;
-}
-
-static int nv_rs_rmapi_match_mig_config(const void *cookie, struct file *file, unsigned int fd)
-{
-    bool *found = (bool *)cookie;
-
-    (void)fd;
-    if (nv_rs_file_is_mig_config(file)) {
-        *found = true;
-        return 1;
-    }
-    return 0;
-}
-
 /* NV_ESC_REGISTER_FD: associates a control file with the calling file. */
 static int nv_rs_rmapi_register(struct file *file, const u8 *top, size_t size)
 {
@@ -7985,13 +8124,8 @@ static int nv_rs_rmapi_register(struct file *file, const u8 *top, size_t size)
         return -EINVAL;
     memcpy(&fd, top, sizeof(fd));
     target = fget(fd);
-    /* MIG config capability. Do not store it as context->control: that pointer is an
-     * rmapi file. Recording the flag is enough for SET_PARTITIONS. */
-    if (nv_rs_file_is_mig_config(target)) {
-        fput(target);
-        context->mig_config = true;
-        return 0;
-    }
+    /* A capability fd is not a control file, so register_fd rejects it. MIG config
+     * is the 0xc639 session's own fd, checked at the control. */
     if (target && target->f_op == &nv_rs_rmapi_operations)
         target_context = target->private_data;
     mutex_lock(&nv_rs_rmapi_lock);
@@ -8461,7 +8595,6 @@ static long nv_rs_rmapi_ioctl(struct file *file, unsigned int command, unsigned 
     bool reply_copied = true;
     bool admin = capable(CAP_SYS_ADMIN), control_node = context->gpu < 0;
     bool owner_resolved = false;
-    bool mig_config = false;
     struct nv_rs_rmapi_access access = { 0 };
     struct nv_rs_dmabuf_pending dmabuf_pending = { 0 };
     u32 gpu_access;
@@ -8521,11 +8654,6 @@ static long nv_rs_rmapi_ioctl(struct file *file, unsigned int command, unsigned 
      * on all other RM escapes to avoid taking files->file_lock on every ioctl. */
     if (request.command == 0x2b && request.size >= 16 && *(u32 *)(top + 12) == 0x80u)
         iterate_fd(current->files, 0, nv_rs_rmapi_match_gpu, &access);
-    /* SET_PARTITIONS only. The walk takes the files lock and must stay outside
-     * nv_rs_rmapi_lock. Admin is re-checked in Rust via capable(); this flag is the cap fd. */
-    mig_config = context->mig_config;
-    if (request.command == 0x2a && request.size >= 12 && *(u32 *)(top + 8) == 0x20800174u)
-        iterate_fd(current->files, 0, nv_rs_rmapi_match_mig_config, &mig_config);
     /* Only NV_ESC_RM_CONTROL (0x2a) and channel NV_ESC_RM_ALLOC (0x2b with
      * 368-byte R580 NV_CHANNEL_ALLOC_PARAMS, which grows to 376 B on R620+
      * userspace) inspect server/version state during prepare(). Every other
@@ -8639,11 +8767,9 @@ static long nv_rs_rmapi_ioctl(struct file *file, unsigned int command, unsigned 
     if (request.command == 0x2a || request.command == 0x2b)
         nv_rs_gpu_nice_apply_params_locked(false);
     gpu_access = nv_rs_rmapi_gpu_access(&access);
-    nv_rs_mig_config_for_execute = mig_config;
     result = nv_rs_rmapi_execute(nv_rs_rmapi_state, owner, file_owner, admin, control_node,
                                  gpu_access, request.command, top, request.size, params, length,
                                  nested, nested_len, writes, &write_count, &build_major);
-    nv_rs_mig_config_for_execute = false;
     /* Reserve storage before userspace can see a successful version reply. */
     if (build_major) {
         build_reservation = nv_rs_rmapi_reserve_build_version();

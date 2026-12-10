@@ -50,11 +50,23 @@ pub const NO_FREE_FIFOS: NvStatus = NvStatus(0x4f);
 /// `NV2080_CTRL_CMD_GPU_SET_PARTITIONS`.
 pub const CMD_GPU_SET_PARTITIONS: u32 = 0x2080_0174;
 
+/// Stock `_rmclientIsCapable(NV_RM_CAP_SYS_SMC_CONFIG)` at the control, not a
+/// flag stored on the device file.
+///
+/// `has_session` is an explicit `0xc639` config session for this client.
+/// `dup_open_in_caller` is that session's `O_CLOEXEC` cap fd, checked in the
+/// calling process at this call. Closing it, `exec`, or receiving only the
+/// device fd makes it false. An unrelated open cap fd is not a session.
+pub fn mig_config_fd_live_at_use(has_session: bool, dup_open_in_caller: bool) -> bool {
+    has_session && dup_open_in_caller
+}
+
 /// Stock CPU-RM sends SET_PARTITIONS on the kernel client only after the caller
-/// is admin or holds the MIG config capability (`nvidia-caps` minor 1). GSP-RM
-/// answers the userspace client with [`INSUFFICIENT_PERMISSIONS`]. A caller with
-/// neither does not get that retry. Other commands, including GI/CI subscription
-/// controls, stay on the userspace client.
+/// is admin or holds a live MIG config session (`nvidia-caps` minor 1, checked
+/// at this call). GSP-RM answers the userspace client with
+/// [`INSUFFICIENT_PERMISSIONS`]. A caller with neither does not get that retry.
+/// Other commands, including GI/CI subscription controls, stay on the userspace
+/// client.
 pub fn mig_set_partitions_kernel_retry(
     cmd: u32,
     status: u32,
@@ -106,6 +118,47 @@ mod tests {
             denied,
             true,
             true
+        ));
+    }
+
+    #[test]
+    fn mig_config_right_does_not_survive_revocation_or_transfer() {
+        // P1-1: the session was acquired, then the cap dup is not open in this
+        // caller (closed, exec'd away, or this process only received the device fd).
+        let denied = INSUFFICIENT_PERMISSIONS.0;
+        assert!(!mig_config_fd_live_at_use(true, false));
+        assert!(!mig_set_partitions_kernel_retry(
+            CMD_GPU_SET_PARTITIONS,
+            denied,
+            false,
+            mig_config_fd_live_at_use(true, false),
+        ));
+    }
+
+    #[test]
+    fn mig_config_right_is_the_fd_at_this_call() {
+        // P1-2: open before the parameter copy, closed before the control.
+        // There is no earlier sample to reuse.
+        assert!(!mig_config_fd_live_at_use(true, false));
+        assert!(mig_config_fd_live_at_use(true, true));
+        assert!(mig_set_partitions_kernel_retry(
+            CMD_GPU_SET_PARTITIONS,
+            INSUFFICIENT_PERMISSIONS.0,
+            false,
+            mig_config_fd_live_at_use(true, true),
+        ));
+    }
+
+    #[test]
+    fn ambient_cap_fd_does_not_grant_mig_config() {
+        // P1-3: some fd in the caller is the config cap, but this client has no session.
+        let denied = INSUFFICIENT_PERMISSIONS.0;
+        assert!(!mig_config_fd_live_at_use(false, true));
+        assert!(!mig_set_partitions_kernel_retry(
+            CMD_GPU_SET_PARTITIONS,
+            denied,
+            false,
+            mig_config_fd_live_at_use(false, true),
         ));
     }
 }
