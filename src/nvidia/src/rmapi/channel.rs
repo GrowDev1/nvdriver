@@ -621,14 +621,46 @@ pub trait Engine {
         self.scrub_video_memory(gpu, offset, bytes, runlists)
     }
 
-    /// Optional background-scrub optimization hook called when a VRAM extent is freed
-    /// (`pmaFreePages -> scrubSubmitPages`).
+    /// Background scrub when a VRAM extent is freed (`pmaFreePages` -> `scrubSubmitPages`).
     ///
-    /// Defaults to a no-op; `LiveEnginePool` defers live GSP CE background scrubbing to a
-    /// follow-up change (PR-16). Correctness does not rely on this hook because synchronous
-    /// allocation-time scrubbing via [`Self::scrub_video_memory_for_kind`] zeroes every newly
-    /// allocated VRAM extent before reuse.
+    /// The default is a no-op. A GSP-RM GPU with an active CE scrubber does not use this:
+    /// the free path calls [`Self::video_scrub_submit`] and marks the frames SCRUBBING.
+    /// Pre-GSP chips stay on this no-op, and their alloc path still zeroes synchronously.
     fn async_scrub_video_memory(&mut self, _gpu: u32, _offset: u64, _bytes: u64) {}
+
+    /// True when frees of `gpu` must be marked SCRUBBING instead of zeroed at the next alloc.
+    fn video_scrub_active(&mut self, _gpu: u32) -> bool {
+        false
+    }
+
+    /// Submits an async zero of `[offset, offset + bytes)` and records one chunk per push.
+    /// False: nothing was submitted.
+    fn video_scrub_submit(&mut self, _gpu: u32, _offset: u64, _bytes: u64) -> bool {
+        false
+    }
+
+    fn video_scrub_chunks(&mut self, _gpu: u32) -> usize {
+        0
+    }
+
+    fn video_scrub_chunk(&mut self, _gpu: u32, _index: usize) -> (u64, u64, u32) {
+        (0, 0, 0)
+    }
+
+    /// Completed-scrub semaphore. `0` before the first completion.
+    fn video_scrub_done(&mut self, _gpu: u32) -> u32 {
+        0
+    }
+
+    /// Waits until `seq` has completed. `INSUFFICIENT_RESOURCES` when the wait fails and
+    /// the scrubber is no longer valid (PMA spec 5.1 step 17, line 691).
+    fn video_scrub_wait(&mut self, _gpu: u32, _seq: u32) -> NvStatus {
+        status::OK
+    }
+
+    /// Retires the scrubber so a later alloc cannot see a live channel and a cleared
+    /// SCRUBBING map at the same time.
+    fn video_scrub_retire(&mut self, _gpu: u32) {}
 
     /// Programs the GV100 hardware PCIe P2P Mailbox (`NV50_P2P` `_nv049876rm` ->
     /// `kbusCreateP2PMappingForMailbox` `_nv039348rm` -> `_nv039581rm` ->
@@ -880,6 +912,78 @@ pub trait Engine {
 /// runlist preserves all RM channels and keeps `on_runlist` / `group.in_use` consistent.
 pub trait RunlistOwner {
     fn submit_runlist(&self, engine: &mut dyn Engine, gpu: u32, runlist: u32) -> NvStatus;
+}
+
+/// Submits one freed VRAM span. When the CE scrubber is active, `note` records each
+/// chunk as SCRUBBING. False: the submit or a note failed and the scrubber was retired;
+/// the caller drops the gpu's scrub state so the next alloc zeroes synchronously.
+pub fn release_video_scrub(
+    engine: &mut dyn Engine,
+    gpu: u32,
+    base: u64,
+    len: u64,
+    note: &mut dyn FnMut(u64, u64, u32) -> bool,
+) -> bool {
+    if len == 0 {
+        return true;
+    }
+    if !engine.video_scrub_active(gpu) {
+        engine.async_scrub_video_memory(gpu, base, len);
+        return true;
+    }
+    if !engine.video_scrub_submit(gpu, base, len) {
+        engine.video_scrub_retire(gpu);
+        return false;
+    }
+    let n = engine.video_scrub_chunks(gpu);
+    let mut i = 0;
+    while i < n {
+        let (chunk_base, chunk_len, seq) = engine.video_scrub_chunk(gpu, i);
+        if chunk_len != 0 && !note(chunk_base, chunk_len, seq) {
+            engine.video_scrub_retire(gpu);
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// Scrub-on-free for every physical piece of a freed video backing.
+pub fn scrub_freed_video<A: RmAlloc>(
+    memory: &mut memory::Table<A>,
+    engine: &mut dyn Engine,
+    gpu: u32,
+    offset: u64,
+    bytes: u64,
+    scatter_id: u32,
+) {
+    if bytes == 0 {
+        return;
+    }
+    let staged = memory.stage_video_extents(offset, bytes, scatter_id);
+    let Ok(n) = staged else {
+        if engine.video_scrub_active(gpu) {
+            engine.video_scrub_retire(gpu);
+            memory.disarm_scrub(gpu);
+        }
+        return;
+    };
+    let mut i = 0;
+    let mut failed = false;
+    while i < n {
+        let ext = memory.staged_video_extent(i);
+        let len = ext.last.saturating_sub(ext.base).saturating_add(1);
+        if !release_video_scrub(engine, gpu, ext.base, len, &mut |base, len, seq| {
+            memory.mark_scrubbing(gpu, base, len, seq, false)
+        }) {
+            failed = true;
+            break;
+        }
+        i += 1;
+    }
+    if failed {
+        memory.disarm_scrub(gpu);
+    }
 }
 
 /// No FIFO side: what the kernel node passes. Every channel-class constructor answers

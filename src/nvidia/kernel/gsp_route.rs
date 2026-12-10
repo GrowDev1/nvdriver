@@ -7065,6 +7065,39 @@ pub(crate) fn zero_video(gpu: u32, phys: u64, bytes: u64) -> Option<bool> {
     ga10x::get(gpu).map(|g| crate::ga10x_scrub::zero_vram(g, phys, bytes).is_ok())
 }
 
+/// CE scrubber is up and may own scrub-on-free. `false` for a non-GA10x gpu.
+pub(crate) fn scrub_active(gpu: u32) -> bool {
+    ga10x::get(gpu).is_some_and(|g| crate::ga10x_scrub::is_active(g))
+}
+
+pub(crate) fn scrub_submit(gpu: u32, base: u64, bytes: u64) -> bool {
+    ga10x::get(gpu).is_some_and(|g| crate::ga10x_scrub::submit_range(g, base, bytes).is_ok())
+}
+
+pub(crate) fn scrub_done(gpu: u32) -> u32 {
+    ga10x::get(gpu)
+        .map(|g| crate::ga10x_scrub::semaphore(g))
+        .unwrap_or(0)
+}
+
+pub(crate) fn scrub_wait(gpu: u32, seq: u32) -> bool {
+    ga10x::get(gpu).is_some_and(|g| crate::ga10x_scrub::wait(g, seq).is_ok())
+}
+
+pub(crate) fn scrub_chunks() -> usize {
+    crate::ga10x_scrub::noted_len()
+}
+
+pub(crate) fn scrub_chunk(index: usize) -> (u64, u64, u32) {
+    crate::ga10x_scrub::noted_chunk(index)
+}
+
+pub(crate) fn scrub_retire(gpu: u32) {
+    if let Some(g) = ga10x::get(gpu) {
+        crate::ga10x_scrub::fail(g);
+    }
+}
+
 /// TLB invalidate of a GA10x GPU (all PDBs). `None`: not one; `Some(false)`: the invalidate timed out.
 pub(crate) fn ga10x_flush(gpu: u32) -> Option<bool> {
     let g = ga10x::get(gpu)?;

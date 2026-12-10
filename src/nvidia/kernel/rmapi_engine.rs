@@ -6502,6 +6502,94 @@ impl Engine for LiveEnginePool {
         }
     }
 
+    fn video_scrub_active(&mut self, gpu: u32) -> bool {
+        #[cfg(not(nv_rs_edu_guest))]
+        {
+            return crate::gsp_route::scrub_active(gpu);
+        }
+        #[cfg(nv_rs_edu_guest)]
+        {
+            let _ = gpu;
+            false
+        }
+    }
+
+    fn video_scrub_submit(&mut self, gpu: u32, offset: u64, bytes: u64) -> bool {
+        #[cfg(not(nv_rs_edu_guest))]
+        {
+            return crate::gsp_route::scrub_submit(gpu, offset, bytes);
+        }
+        #[cfg(nv_rs_edu_guest)]
+        {
+            let _ = (gpu, offset, bytes);
+            false
+        }
+    }
+
+    fn video_scrub_chunks(&mut self, gpu: u32) -> usize {
+        #[cfg(not(nv_rs_edu_guest))]
+        {
+            let _ = gpu;
+            return crate::gsp_route::scrub_chunks();
+        }
+        #[cfg(nv_rs_edu_guest)]
+        {
+            let _ = gpu;
+            0
+        }
+    }
+
+    fn video_scrub_chunk(&mut self, gpu: u32, index: usize) -> (u64, u64, u32) {
+        #[cfg(not(nv_rs_edu_guest))]
+        {
+            let _ = gpu;
+            return crate::gsp_route::scrub_chunk(index);
+        }
+        #[cfg(nv_rs_edu_guest)]
+        {
+            let _ = (gpu, index);
+            (0, 0, 0)
+        }
+    }
+
+    fn video_scrub_done(&mut self, gpu: u32) -> u32 {
+        #[cfg(not(nv_rs_edu_guest))]
+        {
+            return crate::gsp_route::scrub_done(gpu);
+        }
+        #[cfg(nv_rs_edu_guest)]
+        {
+            let _ = gpu;
+            0
+        }
+    }
+
+    fn video_scrub_wait(&mut self, gpu: u32, seq: u32) -> NvStatus {
+        #[cfg(not(nv_rs_edu_guest))]
+        {
+            if crate::gsp_route::scrub_wait(gpu, seq) {
+                return status::OK;
+            }
+            return status::INSUFFICIENT_RESOURCES;
+        }
+        #[cfg(nv_rs_edu_guest)]
+        {
+            let _ = (gpu, seq);
+            status::OK
+        }
+    }
+
+    fn video_scrub_retire(&mut self, gpu: u32) {
+        #[cfg(not(nv_rs_edu_guest))]
+        {
+            crate::gsp_route::scrub_retire(gpu);
+        }
+        #[cfg(nv_rs_edu_guest)]
+        {
+            let _ = gpu;
+        }
+    }
+
     fn p2p_mailbox_setup(
         &mut self,
         gpu_a: u32,

@@ -59,6 +59,28 @@ const SCRUB_TIMEOUT_US: u64 = 2_000_000;
 static mut SCRUB_PB_WORDS: [u32; MAX_PUSH_DWORDS] = [0; MAX_PUSH_DWORDS];
 static mut SCRUB_PB_BYTES: [u8; MAX_PUSH_DWORDS * 4] = [0; MAX_PUSH_DWORDS * 4];
 
+/// Chunks of the last successful [`submit_range`]. Consumed by the caller before the next
+/// submit. 128 entries is 128 GiB at [`ce::MAX_PUSH_BYTES`]. Heaps above that fail the submit
+/// before any push. The PMA spec does not mention this channel limit.
+const NOTED_MAX: usize = 128;
+/// Leave GPFIFO entries free. 512 slots; drain before a submit would pass 480 in flight.
+/// Not a PMA rule: this ring is 512 entries and one push is one entry.
+const GPFIFO_ROOM: u32 = 480;
+
+#[derive(Clone, Copy)]
+struct NotedChunk {
+    base: u64,
+    len: u64,
+    seq: u32,
+}
+
+static mut NOTED: [NotedChunk; NOTED_MAX] = [NotedChunk {
+    base: 0,
+    len: 0,
+    seq: 0,
+}; NOTED_MAX];
+static mut NOTED_LEN: usize = 0;
+
 /// Per-GPU internal CE scrubber state. Valid all-zero (`STATE_UNINIT`).
 pub(crate) struct CeScrubber {
     state: u8,
@@ -75,6 +97,10 @@ pub(crate) struct CeScrubber {
     ring: DmaBuf,
     gp_put: u32,
     seq: u32,
+    /// Last seq submitted to the CE. `0` means nothing has been submitted. The next seq is
+    /// `last_submit.wrapping_add(1).max(1)` so seq 0 is never a fence target
+    /// (`scrub_seq_reached(0, 0)` is true).
+    last_submit: u32,
 }
 
 impl CeScrubber {
@@ -145,10 +171,10 @@ fn retire(g: &mut Ga10xGpu) -> bool {
     true
 }
 
-/// Submits `dwords` already encoded in `SCRUB_PB_WORDS`, rings `VF_DOORBELL`, and waits for the
-/// completion semaphore at `SEM_OFF` to equal `seq`.
+/// Submits `dwords` already encoded in `SCRUB_PB_WORDS` and rings `VF_DOORBELL`.
+/// Does not wait. Records `seq` as [`CeScrubber::last_submit`] after the doorbell.
 #[inline(never)]
-fn submit_and_wait(g: &mut Ga10xGpu, dwords: usize, seq: u32, timeout_us: u64) -> Result<(), i32> {
+fn submit_push(g: &mut Ga10xGpu, dwords: usize, seq: u32) -> Result<(), i32> {
     if dwords == 0 || dwords > MAX_PUSH_DWORDS || !g.scrub.ring.live {
         return Err(EINVAL);
     }
@@ -156,13 +182,15 @@ fn submit_and_wait(g: &mut Ga10xGpu, dwords: usize, seq: u32, timeout_us: u64) -
     unsafe {
         let words = &*core::ptr::addr_of!(SCRUB_PB_WORDS);
         let bytes = &mut *core::ptr::addr_of_mut!(SCRUB_PB_BYTES);
-        for (i, &w) in words.iter().take(dwords).enumerate() {
-            let le = w.to_le_bytes();
+        let mut i = 0;
+        while i < dwords {
+            let w = words[i];
             let o = i * 4;
-            bytes[o] = le[0];
-            bytes[o + 1] = le[1];
-            bytes[o + 2] = le[2];
-            bytes[o + 3] = le[3];
+            bytes[o] = w as u8;
+            bytes[o + 1] = (w >> 8) as u8;
+            bytes[o + 2] = (w >> 16) as u8;
+            bytes[o + 3] = (w >> 24) as u8;
+            i += 1;
         }
         g.scrub
             .ring
@@ -184,15 +212,53 @@ fn submit_and_wait(g: &mut Ga10xGpu, dwords: usize, seq: u32, timeout_us: u64) -
     g.mem.fb_flush()?;
     g.mem.regs.wr(VF_DOORBELL, g.scrub.work_token);
     g.scrub.gp_put = next_put;
+    g.scrub.last_submit = seq;
+    Ok(())
+}
 
+fn read_sem(g: &Ga10xGpu) -> u32 {
+    if !g.scrub.ring.live {
+        return 0;
+    }
+    g.scrub.ring.rd32(g.sys.dma(), SEM_OFF)
+}
+
+/// Waits until the semaphore has reached `seq` (wrap-safe). Does not retire on timeout.
+#[inline(never)]
+fn wait_seq(g: &mut Ga10xGpu, seq: u32, timeout_us: u64) -> Result<(), i32> {
     let ring = &g.scrub.ring;
     let dma = g.sys.dma();
-    if ga10x_gsp::poll_sleep(timeout_us, || ring.rd32(dma, SEM_OFF) == seq) {
-        g.scrub.seq = seq;
+    if ga10x_gsp::poll_sleep(timeout_us, || {
+        ce::scrub_seq_reached(ring.rd32(dma, SEM_OFF), seq)
+    }) {
+        if ce::scrub_seq_reached(seq, g.scrub.seq) {
+            g.scrub.seq = seq;
+        }
         Ok(())
     } else {
         Err(ETIMEDOUT)
     }
+}
+
+/// Submits one push and waits until `seq` has completed.
+#[inline(never)]
+fn submit_and_wait(g: &mut Ga10xGpu, dwords: usize, seq: u32, timeout_us: u64) -> Result<(), i32> {
+    submit_push(g, dwords, seq)?;
+    wait_seq(g, seq, timeout_us)
+}
+
+fn inflight(g: &Ga10xGpu) -> u32 {
+    g.scrub.last_submit.wrapping_sub(read_sem(g))
+}
+
+/// Waits until `chunks` more pushes fit under [`GPFIFO_ROOM`].
+fn drain_for(g: &mut Ga10xGpu, chunks: u32) -> Result<(), i32> {
+    let room = GPFIFO_ROOM.saturating_sub(chunks);
+    if inflight(g) <= room {
+        return Ok(());
+    }
+    let target = g.scrub.last_submit.wrapping_sub(room);
+    wait_seq(g, target, SCRUB_TIMEOUT_US)
 }
 
 #[inline(never)]
@@ -377,7 +443,7 @@ pub(crate) fn zero_vram(g: &mut Ga10xGpu, phys: u64, bytes: u64) -> Result<(), i
     let mut cur = phys;
     let mut rem = bytes;
     while rem > 0 {
-        let seq = g.scrub.seq.wrapping_add(1).max(1);
+        let seq = g.scrub.last_submit.wrapping_add(1).max(1);
         let encoded = unsafe {
             let words = &mut *core::ptr::addr_of_mut!(SCRUB_PB_WORDS);
             ce::encode_phys_memset_zero_push(cur, rem, SCRUB_SEM_VA, seq, true, true, words)
@@ -387,6 +453,13 @@ pub(crate) fn zero_vram(g: &mut Ga10xGpu, phys: u64, bytes: u64) -> Result<(), i
         };
         if dwords == 0 || covered == 0 {
             return g.mem.zero(cur, rem);
+        }
+        if let Err(e) = drain_for(g, 1) {
+            return if retire(g) {
+                g.mem.zero(cur, rem)
+            } else {
+                Err(e)
+            };
         }
         if let Err(e) = submit_and_wait(g, dwords, seq, SCRUB_TIMEOUT_US) {
             ga10x_gsp::error(
@@ -405,6 +478,128 @@ pub(crate) fn zero_vram(g: &mut Ga10xGpu, phys: u64, bytes: u64) -> Result<(), i
         }
         cur = cur.wrapping_add(covered);
         rem -= covered;
+    }
+    Ok(())
+}
+
+/// Brings the CE scrubber up. False when it cannot be used (init failed, or a previous
+/// retire left it failed). Does not submit the heap scrub.
+#[inline(never)]
+pub(crate) fn activate(g: &mut Ga10xGpu) -> bool {
+    if g.scrub.state == STATE_UNINIT {
+        ensure_init(g);
+    }
+    g.scrub.state == STATE_ACTIVE && g.scrub.ring.live
+}
+
+pub(crate) fn is_active(g: &Ga10xGpu) -> bool {
+    g.scrub.state == STATE_ACTIVE && g.scrub.ring.live
+}
+
+pub(crate) fn semaphore(g: &Ga10xGpu) -> u32 {
+    read_sem(g)
+}
+
+/// Waits for `seq`. On timeout, retires the channel (spec 5.1 step 17: scrubber no longer valid).
+#[inline(never)]
+pub(crate) fn wait(g: &mut Ga10xGpu, seq: u32) -> Result<(), i32> {
+    if g.scrub.state != STATE_ACTIVE || !g.scrub.ring.live {
+        return Err(EINVAL);
+    }
+    if wait_seq(g, seq, SCRUB_TIMEOUT_US).is_err() {
+        let _ = retire(g);
+        return Err(ETIMEDOUT);
+    }
+    Ok(())
+}
+
+/// Stops the channel. Later allocs use the CPU zero path.
+pub(crate) fn fail(g: &mut Ga10xGpu) {
+    let _ = retire(g);
+}
+
+pub(crate) fn noted_len() -> usize {
+    unsafe { *core::ptr::addr_of!(NOTED_LEN) }
+}
+
+pub(crate) fn noted_chunk(i: usize) -> (u64, u64, u32) {
+    unsafe {
+        if i >= *core::ptr::addr_of!(NOTED_LEN) {
+            return (0, 0, 0);
+        }
+        let chunk = (*core::ptr::addr_of!(NOTED))[i];
+        (chunk.base, chunk.len, chunk.seq)
+    }
+}
+
+/// Submits an async zero of `[base, base + bytes)` as one seq per [`ce::MAX_PUSH_BYTES`] chunk.
+/// The chunk list is visible through [`noted_len`] / [`noted_chunk`] only after every push
+/// succeeds. Any failure retires the channel and leaves the list empty.
+#[inline(never)]
+pub(crate) fn submit_range(g: &mut Ga10xGpu, base: u64, bytes: u64) -> Result<(), i32> {
+    unsafe {
+        *core::ptr::addr_of_mut!(NOTED_LEN) = 0;
+    }
+    if bytes == 0 {
+        return Ok(());
+    }
+    if g.scrub.state != STATE_ACTIVE || !g.scrub.ring.live {
+        return Err(EINVAL);
+    }
+    let max_bytes = (NOTED_MAX as u64).saturating_mul(ce::MAX_PUSH_BYTES);
+    if bytes > max_bytes {
+        let _ = retire(g);
+        return Err(ENOMEM);
+    }
+    let chunks = ((bytes + ce::MAX_PUSH_BYTES - 1) / ce::MAX_PUSH_BYTES) as u32;
+    if let Err(e) = drain_for(g, chunks) {
+        let _ = retire(g);
+        return Err(e);
+    }
+    let mut cur = base;
+    let mut rem = bytes;
+    let mut n = 0usize;
+    while rem > 0 {
+        let seq = g.scrub.last_submit.wrapping_add(1).max(1);
+        let encoded = unsafe {
+            let words = &mut *core::ptr::addr_of_mut!(SCRUB_PB_WORDS);
+            ce::encode_phys_memset_zero_push(cur, rem, SCRUB_SEM_VA, seq, true, true, words)
+        };
+        let Some((dwords, covered)) = encoded else {
+            unsafe { *core::ptr::addr_of_mut!(NOTED_LEN) = 0 };
+            let _ = retire(g);
+            return Err(EINVAL);
+        };
+        if dwords == 0 || covered == 0 || covered > rem || n >= NOTED_MAX {
+            unsafe { *core::ptr::addr_of_mut!(NOTED_LEN) = 0 };
+            let _ = retire(g);
+            return Err(EINVAL);
+        }
+        // A short chunk makes more pushes than `bytes / MAX_PUSH_BYTES`. Drain again so
+        // the 512-entry GPFIFO is not overrun. The PMA spec does not describe this ring.
+        if let Err(e) = drain_for(g, 1) {
+            unsafe { *core::ptr::addr_of_mut!(NOTED_LEN) = 0 };
+            let _ = retire(g);
+            return Err(e);
+        }
+        if let Err(e) = submit_push(g, dwords, seq) {
+            unsafe { *core::ptr::addr_of_mut!(NOTED_LEN) = 0 };
+            let _ = retire(g);
+            return Err(e);
+        }
+        unsafe {
+            (*core::ptr::addr_of_mut!(NOTED))[n] = NotedChunk {
+                base: cur,
+                len: covered,
+                seq,
+            };
+        }
+        n += 1;
+        cur = cur.wrapping_add(covered);
+        rem -= covered;
+    }
+    unsafe {
+        *core::ptr::addr_of_mut!(NOTED_LEN) = n;
     }
     Ok(())
 }

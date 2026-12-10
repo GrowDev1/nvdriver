@@ -5692,13 +5692,14 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 ..
             } = backing
             {
-                let _ = classes
-                    .memory
-                    .visit_video_extents(offset, bytes, scatter_id, |ext| {
-                        let len = ext.last.saturating_sub(ext.base).saturating_add(1);
-                        engine.async_scrub_video_memory(gpu, ext.base, len);
-                        Ok(())
-                    });
+                channel::scrub_freed_video(
+                    &mut classes.memory,
+                    engine,
+                    gpu,
+                    offset,
+                    bytes,
+                    scatter_id,
+                );
             }
             classes.memory.release_video_scatter(backing);
             let tmp = memory::Object {

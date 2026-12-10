@@ -2389,6 +2389,41 @@ fn boot(pci: *mut c_void, gpu_id: u32) -> Result<(), i32> {
     }
 }
 
+/// Initial heap scrub (PMA spec 5.1 step 14, line 687). Runs under the RM node lock, before
+/// any client alloc. Each push is its own seq and is marked initial. A failed submit or a
+/// failed note retires the CE and leaves the gpu unarmed, so allocs use the synchronous zero.
+#[inline(never)]
+fn start_client_heap_scrub(gpu_id: u32, g: &mut Ga10xGpu, base: u64, last: u64) {
+    if last < base || !unsafe { crate::rmapi_node::ga10x_memory_ready() } {
+        return;
+    }
+    if unsafe { crate::rmapi_node::ga10x_scrub_armed(gpu_id) } {
+        return;
+    }
+    if !crate::ga10x_scrub::activate(g) {
+        return;
+    }
+    let bytes = last - base + 1;
+    if crate::ga10x_scrub::submit_range(g, base, bytes).is_err() {
+        return;
+    }
+    if !unsafe { crate::rmapi_node::ga10x_arm_scrub(gpu_id) } {
+        crate::ga10x_scrub::fail(g);
+        return;
+    }
+    let n = crate::ga10x_scrub::noted_len();
+    let mut i = 0;
+    while i < n {
+        let (chunk_base, len, seq) = crate::ga10x_scrub::noted_chunk(i);
+        if !unsafe { crate::rmapi_node::ga10x_note_scrub(gpu_id, chunk_base, len, seq, true) } {
+            unsafe { crate::rmapi_node::ga10x_disarm_scrub(gpu_id) };
+            crate::ga10x_scrub::fail(g);
+            return;
+        }
+        i += 1;
+    }
+}
+
 /// The facts nvdriver's RM API node needs about the GPU: the user video-memory range and the UUID.
 #[inline(never)]
 fn publish_facts(gpu_id: u32) {
@@ -2398,6 +2433,7 @@ fn publish_facts(gpu_id: u32) {
         let (base, last, uuid) = (g.mem.info.heap_base, g.mem.client_last, g.mem.info.uuid);
         let mobile = g.mem.info.is_mobile;
         unsafe { crate::rmapi_node::ga10x_facts(gpu_id, base, last, uuid, mobile) };
+        start_client_heap_scrub(gpu_id, g, base, last);
         unsafe { crate::rmapi_node::ga10x_rusd_link(g) };
         g.apply_boot_clock_offsets_locked();
         g.poll_telemetry_locked(true);

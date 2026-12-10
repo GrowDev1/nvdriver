@@ -7711,58 +7711,46 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         let compr_req = (get(params, 24) >> 12) & 3;
         let mut reply = [0u8; memory::PARAMS];
         copy_block(&mut reply, &params[..memory::PARAMS]);
-        let granted = match self.classes.memory.video_alloc_for_arch(
-            device.gpu_id,
-            &mut reply,
-            &region,
-            turing_plus,
-        ) {
-            Ok(granted) => granted,
-            Err(status) => return status,
+        let gpu_id = device.gpu_id;
+        let active = self.engine.video_scrub_active(gpu_id);
+        let (granted, skip_vram_scrub) = if active {
+            let engine = &mut *self.engine;
+            match self.classes.memory.alloc_video_scrubbed(
+                gpu_id,
+                &mut reply,
+                &region,
+                turing_plus,
+                &mut |wait| match wait {
+                    None => Some(engine.video_scrub_done(gpu_id)),
+                    Some(seq) => {
+                        (engine.video_scrub_wait(gpu_id, seq) == status::OK).then_some(seq)
+                    }
+                },
+            ) {
+                Ok(memory::ScrubGrant::Clean(video)) => (video, true),
+                Ok(memory::ScrubGrant::Fallback(video)) => (video, false),
+                Err(st) => return st,
+            }
+        } else {
+            match self
+                .classes
+                .memory
+                .video_alloc_for_arch(gpu_id, &mut reply, &region, turing_plus)
+            {
+                Ok(video) => (video, false),
+                Err(st) => return st,
+            }
         };
         let mut pte_kind = granted.pte_kind;
-        let engine = &mut *self.engine;
-        let channels = &self.classes.channels;
-        let mut scrub_res = self.classes.memory.visit_video_extents(
-            granted.offset,
-            granted.size,
-            granted.scatter_id,
-            |ext| {
-                let len = ext.last.saturating_sub(ext.base).saturating_add(1);
-                let st = engine.scrub_video_memory_for_kind(
-                    device.gpu_id,
-                    ext.base,
-                    len,
-                    pte_kind,
-                    channels,
-                );
-                if st == status::OK {
-                    Ok(())
-                } else {
-                    Err(st)
-                }
-            },
-        );
-        // Optional compression (`COMPR_ANY` / `DISABLE_PLC_ANY`, i.e. `compr_req != 1`):
-        // when the engine cannot perform compression-aware scrubbing (`NOT_SUPPORTED`),
-        // fall back to the matching uncompressed Turing+ kind, clear the granted compression
-        // and ZBC flags in `reply`, and scrub with the uncompressed kind.
-        // `COMPR_REQUIRED` (`compr_req == 1`) continues to fail closed.
-        if scrub_res == Err(status::NOT_SUPPORTED)
-            && matches!(pte_kind, 0x08..=0x0e)
-            && compr_req != 1
-        {
-            let alloc_kind = get(&reply, 4);
-            let out_attr = get(&reply, 24) & !(3 << 12);
-            pte_kind = choose_turing_vram_kind(alloc_kind, out_attr);
-            reply[24..28].copy_from_slice(&out_attr.to_le_bytes());
-            reply[32..36].copy_from_slice(&u32::from(pte_kind).to_le_bytes());
-            let out_attr2 = get(&reply, 28);
-            if out_attr2 & 0x2_0000 == 0 {
-                let updated_attr2 = (out_attr2 & !3) | 1; // NVOS32_ATTR2_ZBC_PREFER_NO_ZBC
-                reply[28..32].copy_from_slice(&updated_attr2.to_le_bytes());
-            }
-            scrub_res = self.classes.memory.visit_video_extents(
+        let scrub_res = if skip_vram_scrub {
+            // Clean grant: the frames finished scrubbing before they were handed out.
+            // Spec 5.2 lines 697-698. Do not write VRAM, and do not run the compression
+            // downgrade that exists only to recover a scrub the engine cannot do.
+            Ok(())
+        } else {
+            let engine = &mut *self.engine;
+            let channels = &self.classes.channels;
+            let mut scrub_res = self.classes.memory.visit_video_extents(
                 granted.offset,
                 granted.size,
                 granted.scatter_id,
@@ -7782,7 +7770,48 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                     }
                 },
             );
-        }
+            // Optional compression (`COMPR_ANY` / `DISABLE_PLC_ANY`, i.e. `compr_req != 1`):
+            // when the engine cannot perform compression-aware scrubbing (`NOT_SUPPORTED`),
+            // fall back to the matching uncompressed Turing+ kind, clear the granted compression
+            // and ZBC flags in `reply`, and scrub with the uncompressed kind.
+            // `COMPR_REQUIRED` (`compr_req == 1`) continues to fail closed.
+            if scrub_res == Err(status::NOT_SUPPORTED)
+                && matches!(pte_kind, 0x08..=0x0e)
+                && compr_req != 1
+            {
+                let alloc_kind = get(&reply, 4);
+                let out_attr = get(&reply, 24) & !(3 << 12);
+                pte_kind = choose_turing_vram_kind(alloc_kind, out_attr);
+                reply[24..28].copy_from_slice(&out_attr.to_le_bytes());
+                reply[32..36].copy_from_slice(&u32::from(pte_kind).to_le_bytes());
+                let out_attr2 = get(&reply, 28);
+                if out_attr2 & 0x2_0000 == 0 {
+                    let updated_attr2 = (out_attr2 & !3) | 1; // NVOS32_ATTR2_ZBC_PREFER_NO_ZBC
+                    reply[28..32].copy_from_slice(&updated_attr2.to_le_bytes());
+                }
+                scrub_res = self.classes.memory.visit_video_extents(
+                    granted.offset,
+                    granted.size,
+                    granted.scatter_id,
+                    |ext| {
+                        let len = ext.last.saturating_sub(ext.base).saturating_add(1);
+                        let st = engine.scrub_video_memory_for_kind(
+                            device.gpu_id,
+                            ext.base,
+                            len,
+                            pte_kind,
+                            channels,
+                        );
+                        if st == status::OK {
+                            Ok(())
+                        } else {
+                            Err(st)
+                        }
+                    },
+                );
+            }
+            scrub_res
+        };
         if let Err(scrub_status) = scrub_res {
             self.classes.memory.free_scatter_id(granted.scatter_id);
             return scrub_status;
@@ -8758,23 +8787,23 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
 
     #[inline(never)]
     fn async_scrub_video_backing(&mut self, gpu: u32, backing: Backing) {
-        if let Backing::Video {
+        let Backing::Video {
             offset,
             bytes,
             scatter_id,
             ..
         } = backing
-        {
-            let engine = &mut *self.engine;
-            let _ = self
-                .classes
-                .memory
-                .visit_video_extents(offset, bytes, scatter_id, |ext| {
-                    let len = ext.last.saturating_sub(ext.base).saturating_add(1);
-                    engine.async_scrub_video_memory(gpu, ext.base, len);
-                    Ok(())
-                });
-        }
+        else {
+            return;
+        };
+        channel::scrub_freed_video(
+            &mut self.classes.memory,
+            &mut *self.engine,
+            gpu,
+            offset,
+            bytes,
+            scatter_id,
+        );
     }
 
     #[inline(never)]
