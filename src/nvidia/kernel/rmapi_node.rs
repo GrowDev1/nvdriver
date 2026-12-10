@@ -3720,6 +3720,7 @@ fn modeset_zero_fallback(
     granted: &nv_rs_core::rmapi::memory::Video,
     pte_kind: u8,
 ) -> bool {
+    use nv_rs_core::rmapi::channel::Engine;
     memory
         .visit_video_extents(
             granted.offset,
