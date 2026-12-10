@@ -466,6 +466,34 @@ impl Ga10xGpu {
         ga10x_gsp::free(raw);
     }
 
+    /// Records `chid` as the CE scrubber channel. A later RC event for it sets `scrub_rc`.
+    pub(crate) fn arm_scrub_watch(&mut self, chid: u32) {
+        if self.gsp.is_null() || chid == 0 {
+            return;
+        }
+        unsafe {
+            let gsp = &mut *self.gsp;
+            gsp.scrub_watch_chid = chid;
+            gsp.scrub_rc = false;
+        }
+    }
+
+    pub(crate) fn clear_scrub_watch(&mut self) {
+        if !self.gsp.is_null() {
+            unsafe { (*self.gsp).scrub_watch_chid = 0 };
+        }
+    }
+
+    pub(crate) fn scrub_rc_pending(&self) -> bool {
+        !self.gsp.is_null() && unsafe { (*self.gsp).scrub_rc }
+    }
+
+    pub(crate) fn clear_scrub_rc(&mut self) {
+        if !self.gsp.is_null() {
+            unsafe { (*self.gsp).scrub_rc = false };
+        }
+    }
+
     /// Drains unsolicited async events from GSP-RM's message queue into `posted_events`.
     pub(crate) fn drain_gsp_msgq(&mut self) -> usize {
         if self.gsp.is_null() {
@@ -2007,7 +2035,16 @@ impl Ga10xGpu {
             self.rusd_linked = false;
         }
         crate::ga10x_events::stop(self, true);
-        crate::ga10x_scrub::teardown(self);
+        let clean = crate::ga10x_scrub::teardown(self);
+        let gpu_id = self.gpu_id;
+        unsafe {
+            if !clean {
+                let _ = crate::rmapi_node::ga10x_hold_video(gpu_id);
+            }
+            if clean || !crate::ga10x_scrub::unclean(self) {
+                crate::rmapi_node::ga10x_disarm_scrub(gpu_id);
+            }
+        }
         crate::ga10x_objects::release_all(self);
         for i in [3usize, 4, 5, 6, 10, 11] {
             let (pa, sz) = (self.gr_global_pa[i], self.gr_global_size[i]);
@@ -2060,6 +2097,11 @@ impl Ga10xGpu {
     #[inline(never)]
     fn quarantine_skipped_teardown(&mut self) {
         crate::ga10x_events::stop(self, false);
+        let gpu_id = self.gpu_id;
+        unsafe {
+            let _ = crate::rmapi_node::ga10x_hold_video(gpu_id);
+            crate::rmapi_node::ga10x_disarm_scrub(gpu_id);
+        }
         self.mem.fini();
         if !self.gsp.is_null() {
             unsafe { &mut *self.gsp }.release_os();
@@ -2389,6 +2431,12 @@ fn boot(pci: *mut c_void, gpu_id: u32) -> Result<(), i32> {
     }
 }
 
+fn hold_if_unclean(gpu_id: u32, g: &Ga10xGpu) {
+    if crate::ga10x_scrub::unclean(g) {
+        let _ = unsafe { crate::rmapi_node::ga10x_hold_video(gpu_id) };
+    }
+}
+
 /// Initial heap scrub (PMA spec 5.1 step 14, line 687). Runs under the RM node lock, before
 /// any client alloc. Each push is its own seq and is marked initial. A failed submit or a
 /// failed note retires the CE and leaves the gpu unarmed, so allocs use the synchronous zero.
@@ -2397,18 +2445,32 @@ fn start_client_heap_scrub(gpu_id: u32, g: &mut Ga10xGpu, base: u64, last: u64) 
     if last < base || !unsafe { crate::rmapi_node::ga10x_memory_ready() } {
         return;
     }
-    if unsafe { crate::rmapi_node::ga10x_scrub_armed(gpu_id) } {
+    // A live scrubber that already owns this heap must not zero it again.
+    if unsafe { crate::rmapi_node::ga10x_scrub_armed(gpu_id) } && crate::ga10x_scrub::is_active(g)
+    {
         return;
     }
+    // Retire did not stop the client. Keep the hold; do not hand the heap out.
+    if crate::ga10x_scrub::unclean(g) {
+        return;
+    }
+    unsafe { crate::rmapi_node::ga10x_clear_video_hold(gpu_id) };
+    // Armed from a previous boot whose CE is gone: drop the stale spans and scrub again.
+    if unsafe { crate::rmapi_node::ga10x_scrub_armed(gpu_id) } {
+        unsafe { crate::rmapi_node::ga10x_disarm_scrub(gpu_id) };
+    }
     if !crate::ga10x_scrub::activate(g) {
+        hold_if_unclean(gpu_id, g);
         return;
     }
     let bytes = last - base + 1;
     if crate::ga10x_scrub::submit_range(g, base, bytes).is_err() {
+        hold_if_unclean(gpu_id, g);
         return;
     }
     if !unsafe { crate::rmapi_node::ga10x_arm_scrub(gpu_id) } {
         crate::ga10x_scrub::fail(g);
+        hold_if_unclean(gpu_id, g);
         return;
     }
     let n = crate::ga10x_scrub::noted_len();
@@ -2418,6 +2480,7 @@ fn start_client_heap_scrub(gpu_id: u32, g: &mut Ga10xGpu, base: u64, last: u64) 
         if !unsafe { crate::rmapi_node::ga10x_note_scrub(gpu_id, chunk_base, len, seq, true) } {
             unsafe { crate::rmapi_node::ga10x_disarm_scrub(gpu_id) };
             crate::ga10x_scrub::fail(g);
+            hold_if_unclean(gpu_id, g);
             return;
         }
         i += 1;

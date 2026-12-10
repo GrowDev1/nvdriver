@@ -6590,6 +6590,42 @@ impl Engine for LiveEnginePool {
         }
     }
 
+    fn video_scrub_sample(&mut self, gpu: u32) -> Option<u32> {
+        #[cfg(not(nv_rs_edu_guest))]
+        {
+            return crate::gsp_route::scrub_sample(gpu);
+        }
+        #[cfg(nv_rs_edu_guest)]
+        {
+            let _ = gpu;
+            Some(0)
+        }
+    }
+
+    fn video_scrub_take_fault(&mut self, gpu: u32) -> Option<bool> {
+        #[cfg(not(nv_rs_edu_guest))]
+        {
+            return crate::gsp_route::scrub_take_fault(gpu);
+        }
+        #[cfg(nv_rs_edu_guest)]
+        {
+            let _ = gpu;
+            None
+        }
+    }
+
+    fn video_scrub_retired_clean(&mut self, gpu: u32) -> bool {
+        #[cfg(not(nv_rs_edu_guest))]
+        {
+            return crate::gsp_route::scrub_retired_clean(gpu);
+        }
+        #[cfg(nv_rs_edu_guest)]
+        {
+            let _ = gpu;
+            true
+        }
+    }
+
     fn p2p_mailbox_setup(
         &mut self,
         gpu_a: u32,

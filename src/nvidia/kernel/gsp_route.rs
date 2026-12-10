@@ -7076,8 +7076,25 @@ pub(crate) fn scrub_submit(gpu: u32, base: u64, bytes: u64) -> bool {
 
 pub(crate) fn scrub_done(gpu: u32) -> u32 {
     ga10x::get(gpu)
-        .map(|g| crate::ga10x_scrub::semaphore(g))
+        .and_then(|g| crate::ga10x_scrub::semaphore(g))
         .unwrap_or(0)
+}
+
+/// Semaphore value after draining the GSP queue. `None` is a failed read or a pending RC,
+/// not seq 0.
+pub(crate) fn scrub_sample(gpu: u32) -> Option<u32> {
+    ga10x::get(gpu).and_then(|g| crate::ga10x_scrub::sample(g))
+}
+
+/// `Some(clean)` when a scrub-channel fault or an earlier retire still needs the RM node.
+pub(crate) fn scrub_take_fault(gpu: u32) -> Option<bool> {
+    ga10x::get(gpu).and_then(|g| crate::ga10x_scrub::take_fault(g))
+}
+
+pub(crate) fn scrub_retired_clean(gpu: u32) -> bool {
+    ga10x::get(gpu)
+        .map(|g| crate::ga10x_scrub::retired_clean(g))
+        .unwrap_or(true)
 }
 
 pub(crate) fn scrub_wait(gpu: u32, seq: u32) -> bool {

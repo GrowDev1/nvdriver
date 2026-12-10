@@ -3,8 +3,9 @@
 //!
 //! Allocates a private GSP-RM client, device, subdevice, small kernel-managed VA space
 //! (`0x90f1`), kernel-privileged channel on an exposed async CE runlist, and CE object.
-//! GPFIFO, pushbuffer, and 1-word completion semaphore live in 3 coherent sysmem DMA pages
-//! mapped into the scrubber's VA space; `LAUNCH_DMA` zeroes arbitrary physical VRAM offsets
+//! GPFIFO, one pushbuffer slot per GPFIFO entry, and a 1-word completion semaphore live in
+//! coherent sysmem mapped into the scrubber's VA space. A slot is not rewritten until that
+//! GPFIFO entry has completed. `LAUNCH_DMA` zeroes arbitrary physical VRAM offsets
 //! (`SET_DST_PHYS_MODE = LOCAL_FB`, `DST_TYPE_PHYSICAL | REMAP_ENABLE | DISABLE_PLC`)
 //! independent of BAR1 aperture size and with zero VRAM page-table churn.
 //!
@@ -34,17 +35,20 @@ const SCRUB_VAS: u32 = 0xbaba_0142;
 const SCRUB_CHAN: u32 = 0xbaba_0145;
 const SCRUB_CE: u32 = 0xbaba_0146;
 
-/// Private 3-page GPU VA layout above GSP-RM's server-reserved range (`0x1_0000_0000..0x1_2000_0000`)
+/// GPU VA layout above GSP-RM's server-reserved range (`0x1_0000_0000..0x1_2000_0000`)
 /// and below `2^40` so 8-bit `GP_ENTRY1_GET_HI` (bits 39:32) holds the address directly.
+/// One pushbuffer slot per GPFIFO entry. The synchronous scrubber waited out each push
+/// before writing the single page again; async submission must not do that.
 const SCRUB_GPFIFO_VA: u64 = 0x0000_0002_0000_0000;
-const SCRUB_PB_VA: u64 = 0x0000_0002_0000_1000;
-const SCRUB_SEM_VA: u64 = 0x0000_0002_0000_2000;
-
 const GPFIFO_OFF: u64 = 0x0000;
 const PB_OFF: u64 = 0x1000;
-const SEM_OFF: u64 = 0x2000;
-const RING_BYTES: u64 = 0x3000;
 const GPFIFO_ENTRIES: u32 = 512;
+const PB_SLOT_BYTES: u64 = (ce::MAX_PUSH_DWORDS * 4) as u64;
+const PB_BYTES: u64 = PB_SLOT_BYTES * (GPFIFO_ENTRIES as u64);
+const SEM_OFF: u64 = PB_OFF + PB_BYTES;
+const RING_BYTES: u64 = SEM_OFF + 0x1000;
+const SCRUB_PB_VA: u64 = SCRUB_GPFIFO_VA + PB_OFF;
+const SCRUB_SEM_VA: u64 = SCRUB_GPFIFO_VA + SEM_OFF;
 
 /// `NV_VIRTUAL_FUNCTION_FULL_PHYS_OFFSET + NV_VIRTUAL_FUNCTION_DOORBELL` (`0x00b8_0000 + 0x3_0090`),
 /// shared across Turing through Blackwell (`kfifoUpdateUsermodeDoorbell_{TU102,GA100}`).
@@ -64,8 +68,13 @@ static mut SCRUB_PB_BYTES: [u8; MAX_PUSH_DWORDS * 4] = [0; MAX_PUSH_DWORDS * 4];
 /// before any push. The PMA spec does not mention this channel limit.
 const NOTED_MAX: usize = 128;
 /// Leave GPFIFO entries free. 512 slots; drain before a submit would pass 480 in flight.
-/// Not a PMA rule: this ring is 512 entries and one push is one entry.
+/// A slot is reused only after a full 512-entry lap, which is already complete when fewer
+/// than `GPFIFO_ENTRIES` pushes are outstanding. Not a PMA rule.
 const GPFIFO_ROOM: u32 = 480;
+
+const _: () = assert!(RING_BYTES % 0x1000 == 0);
+const _: () = assert!(GPFIFO_ENTRIES > GPFIFO_ROOM);
+const _: () = assert!(PB_SLOT_BYTES == (ce::MAX_PUSH_DWORDS * 4) as u64);
 
 #[derive(Clone, Copy)]
 struct NotedChunk {
@@ -101,6 +110,10 @@ pub(crate) struct CeScrubber {
     /// `last_submit.wrapping_add(1).max(1)` so seq 0 is never a fence target
     /// (`scrub_seq_reached(0, 0)` is true).
     last_submit: u32,
+    /// `retire` stopped `SCRUB_CLIENT`. False when the client is still live.
+    retire_clean: bool,
+    /// `retire` ran and the RM node has not yet disarmed or held this gpu.
+    needs_release: bool,
 }
 
 impl CeScrubber {
@@ -144,9 +157,13 @@ fn release_resources(g: &mut Ga10xGpu) {
 
 /// Retires the CE scrubber channel: stops and frees `SCRUB_CLIENT` in GSP-RM and releases
 /// kernel-side backing only once GSP-RM confirms the free. Returns `true` when retired cleanly.
+/// Sets `needs_release` so the next alloc disarms or holds this gpu. Does not clear `scrub_rc`:
+/// an RC delivered while `rm_free` drains the queue stays for [`take_fault`].
 #[inline(never)]
 fn retire(g: &mut Ga10xGpu) -> bool {
     g.scrub.state = STATE_FAILED;
+    g.scrub.needs_release = true;
+    g.scrub.retire_clean = false;
     if g.scrub.client_live {
         if g.scrub.chan_live {
             let mut stop_p = [1u8]; // NVA06F_CTRL_CMD_STOP_CHANNEL (bImmediate = 1)
@@ -168,6 +185,8 @@ fn retire(g: &mut Ga10xGpu) -> bool {
         g.scrub.chan_live = false;
     }
     release_resources(g);
+    g.clear_scrub_watch();
+    g.scrub.retire_clean = true;
     true
 }
 
@@ -175,10 +194,17 @@ fn retire(g: &mut Ga10xGpu) -> bool {
 /// Does not wait. Records `seq` as [`CeScrubber::last_submit`] after the doorbell.
 #[inline(never)]
 fn submit_push(g: &mut Ga10xGpu, dwords: usize, seq: u32) -> Result<(), i32> {
+    let _ = g.drain_gsp_msgq();
+    if g.scrub_rc_pending() {
+        return Err(EIO);
+    }
     if dwords == 0 || dwords > MAX_PUSH_DWORDS || !g.scrub.ring.live {
         return Err(EINVAL);
     }
     let pb_bytes = dwords * 4;
+    let slot = u64::from(g.scrub.gp_put & (GPFIFO_ENTRIES - 1));
+    let pb_off = PB_OFF + slot * PB_SLOT_BYTES;
+    let pb_va = SCRUB_PB_VA + slot * PB_SLOT_BYTES;
     unsafe {
         let words = &*core::ptr::addr_of!(SCRUB_PB_WORDS);
         let bytes = &mut *core::ptr::addr_of_mut!(SCRUB_PB_BYTES);
@@ -194,13 +220,12 @@ fn submit_push(g: &mut Ga10xGpu, dwords: usize, seq: u32) -> Result<(), i32> {
         }
         g.scrub
             .ring
-            .write(g.sys.dma_mut(), PB_OFF, &bytes[..pb_bytes])?;
+            .write(g.sys.dma_mut(), pb_off, &bytes[..pb_bytes])?;
     }
-    let gp = ce::encode_gpfifo_entry_user(SCRUB_PB_VA, dwords as u32);
+    let gp = ce::encode_gpfifo_entry_user(pb_va, dwords as u32);
     let mut gp_bytes = [0u8; 8];
     let _ = fw::wr32(&mut gp_bytes, 0, gp[0]);
     let _ = fw::wr32(&mut gp_bytes, 4, gp[1]);
-    let slot = u64::from(g.scrub.gp_put & (GPFIFO_ENTRIES - 1));
     g.scrub
         .ring
         .write(g.sys.dma_mut(), GPFIFO_OFF + slot * 8, &gp_bytes)?;
@@ -216,21 +241,40 @@ fn submit_push(g: &mut Ga10xGpu, dwords: usize, seq: u32) -> Result<(), i32> {
     Ok(())
 }
 
-fn read_sem(g: &Ga10xGpu) -> u32 {
-    if !g.scrub.ring.live {
-        return 0;
+/// `None`: the ring is dead, an RC is pending, or the DMA read failed. A failed read is not 0.
+/// Seq 0 is a real semaphore value (`scrub_seq_reached(0, u32::MAX)` is true); coercing a
+/// failed read to 0 would grant unzeroed VRAM. Does not require `STATE_ACTIVE` (the init
+/// self-test waits before the state is published).
+fn read_sem(g: &Ga10xGpu) -> Option<u32> {
+    if g.scrub_rc_pending() || !g.scrub.ring.live {
+        return None;
     }
-    g.scrub.ring.rd32(g.sys.dma(), SEM_OFF)
+    match g.scrub.ring.try_rd32(g.sys.dma(), SEM_OFF) {
+        Ok(v) => {
+            fence(Ordering::Acquire);
+            Some(v)
+        }
+        Err(_) => None,
+    }
 }
 
 /// Waits until the semaphore has reached `seq` (wrap-safe). Does not retire on timeout.
+/// A pending RC or a failed read is not completion.
 #[inline(never)]
 fn wait_seq(g: &mut Ga10xGpu, seq: u32, timeout_us: u64) -> Result<(), i32> {
-    let ring = &g.scrub.ring;
-    let dma = g.sys.dma();
+    let _ = g.drain_gsp_msgq();
+    if g.scrub_rc_pending() {
+        return Err(EIO);
+    }
     if ga10x_gsp::poll_sleep(timeout_us, || {
-        ce::scrub_seq_reached(ring.rd32(dma, SEM_OFF), seq)
+        if g.scrub_rc_pending() {
+            return true;
+        }
+        read_sem(g).is_some_and(|done| ce::scrub_seq_reached(done, seq))
     }) {
+        if g.scrub_rc_pending() {
+            return Err(EIO);
+        }
         if ce::scrub_seq_reached(seq, g.scrub.seq) {
             g.scrub.seq = seq;
         }
@@ -247,14 +291,15 @@ fn submit_and_wait(g: &mut Ga10xGpu, dwords: usize, seq: u32, timeout_us: u64) -
     wait_seq(g, seq, timeout_us)
 }
 
-fn inflight(g: &Ga10xGpu) -> u32 {
-    g.scrub.last_submit.wrapping_sub(read_sem(g))
+fn inflight(g: &Ga10xGpu) -> Result<u32, i32> {
+    let done = read_sem(g).ok_or(EIO)?;
+    Ok(g.scrub.last_submit.wrapping_sub(done))
 }
 
-/// Waits until `chunks` more pushes fit under [`GPFIFO_ROOM`].
+/// Waits until `chunks` more pushes fit under [`GPFIFO_ROOM`]. A failed semaphore read fails closed.
 fn drain_for(g: &mut Ga10xGpu, chunks: u32) -> Result<(), i32> {
     let room = GPFIFO_ROOM.saturating_sub(chunks);
-    if inflight(g) <= room {
+    if inflight(g)? <= room {
         return Ok(());
     }
     let target = g.scrub.last_submit.wrapping_sub(room);
@@ -278,6 +323,7 @@ fn init_inner(g: &mut Ga10xGpu) -> Result<(), i32> {
 
     let chid = g.objs.alloc_internal_chid().ok_or(ENOSPC)?;
     g.scrub.chid = chid;
+    g.arm_scrub_watch(chid);
     g.scrub.engine = engine;
     g.scrub.copy_class = copy_class;
     g.scrub.work_token = objs::work_submit_token_for(g, runlist, chid);
@@ -325,8 +371,9 @@ fn init_inner(g: &mut Ga10xGpu) -> Result<(), i32> {
         return Err(EIO);
     }
 
-    // 2. Map 3 coherent sysmem pages (GPFIFO, pushbuffer, completion semaphore) into SCRUB_VAS.
-    for page in 0..3u64 {
+    // GPFIFO page, one pushbuffer slot per GPFIFO entry, and the semaphore page.
+    let pages = RING_BYTES / 0x1000;
+    for page in 0..pages {
         g.mem.map4k(
             root,
             SCRUB_GPFIFO_VA + page * 0x1000,
@@ -496,8 +543,42 @@ pub(crate) fn is_active(g: &Ga10xGpu) -> bool {
     g.scrub.state == STATE_ACTIVE && g.scrub.ring.live
 }
 
-pub(crate) fn semaphore(g: &Ga10xGpu) -> u32 {
+pub(crate) fn semaphore(g: &Ga10xGpu) -> Option<u32> {
     read_sem(g)
+}
+
+/// Drains the GSP queue, then reads the semaphore. An RC already in the queue is `None`.
+pub(crate) fn sample(g: &mut Ga10xGpu) -> Option<u32> {
+    let _ = g.drain_gsp_msgq();
+    read_sem(g)
+}
+
+/// Consumes a scrub-channel RC or a retire the RM node has not handled yet.
+/// `Some(true)`: the client is stopped. `Some(false)`: it may still be writing.
+/// `None`: nothing to retire. Clears `needs_release` when it returns `Some`.
+pub(crate) fn take_fault(g: &mut Ga10xGpu) -> Option<bool> {
+    let _ = g.drain_gsp_msgq();
+    if g.scrub_rc_pending() {
+        g.clear_scrub_rc();
+        let clean = retire(g);
+        g.scrub.needs_release = false;
+        return Some(clean);
+    }
+    if g.scrub.needs_release {
+        let clean = g.scrub.retire_clean;
+        g.scrub.needs_release = false;
+        return Some(clean);
+    }
+    None
+}
+
+pub(crate) fn retired_clean(g: &Ga10xGpu) -> bool {
+    g.scrub.retire_clean
+}
+
+/// Retire ran and `SCRUB_CLIENT` is still live. The CE may still write VRAM.
+pub(crate) fn unclean(g: &Ga10xGpu) -> bool {
+    g.scrub.state == STATE_FAILED && g.scrub.client_live
 }
 
 /// Waits for `seq`. On timeout, retires the channel (spec 5.1 step 17: scrubber no longer valid).
@@ -605,9 +686,12 @@ pub(crate) fn submit_range(g: &mut Ga10xGpu, base: u64, bytes: u64) -> Result<()
 }
 
 /// Tears down the CE scrubber channel and frees its GSP-RM client, VA space, VRAM, and DMA pages.
+/// `true` when the client is stopped.
 #[inline(never)]
-pub(crate) fn teardown(g: &mut Ga10xGpu) {
+pub(crate) fn teardown(g: &mut Ga10xGpu) -> bool {
     if g.scrub.state != STATE_UNINIT || g.scrub.client_live || g.scrub.ring.live {
-        let _ = retire(g);
+        retire(g)
+    } else {
+        true
     }
 }

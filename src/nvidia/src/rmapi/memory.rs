@@ -2646,6 +2646,9 @@ pub struct Table<A: RmAlloc = DefaultAlloc> {
     /// GPUs whose frees scrub on the CE. Stays set after the spans drain, so a clean grant
     /// does not fall back to an alloc-time zero.
     scrub_gpus: DynVec<u32, A>,
+    /// GPUs whose scrub channel may still be writing. Every video alloc fails closed until
+    /// the next boot clears the id. Cap 32, same as `scrub_gpus`.
+    scrub_hold: DynVec<u32, A>,
     /// Frames with SCRUBBING set. A frame is allocatable only when this and the occupied
     /// set are both clear (spec 5.2 lines 697-698).
     scrub_spans: Slab<ScrubSpan, 0, A>,
@@ -2735,6 +2738,7 @@ impl<A: RmAlloc> Table<A> {
             ],
             virt_cache_tick: 0,
             scrub_gpus: DynVec::new(),
+            scrub_hold: DynVec::new(),
             scrub_spans: Slab::new(),
             scrub_block: DynVec::new(),
             scrub_block_len: 0,
@@ -3177,6 +3181,9 @@ impl<A: RmAlloc> Table<A> {
         region: &VideoRegion,
         turing_plus: bool,
     ) -> Result<Video, NvStatus> {
+        if self.video_held(gpu) {
+            return Err(status::INSUFFICIENT_RESOURCES);
+        }
         self.ensure_video_cache(gpu)?;
         let merged = self.rebuild_scrub_occupied(gpu)?;
         let mut params = Params::read(block);
@@ -3232,20 +3239,47 @@ impl<A: RmAlloc> Table<A> {
             }
             i += 1;
         }
+        Self::without_gpu(&mut self.scrub_gpus, gpu);
+    }
+
+    /// Drops `gpu` from `ids`, keeping the other ids. The keep array stays in this frame so
+    /// `disarm_scrub` does not carry 128 bytes on its own stack.
+    #[inline(never)]
+    fn without_gpu(ids: &mut DynVec<u32, A>, gpu: u32) {
         let mut keep = [0u32; 32];
         let mut n = 0usize;
-        for id in self.scrub_gpus.iter() {
+        for id in ids.iter() {
             if *id != gpu && n < keep.len() {
                 keep[n] = *id;
                 n += 1;
             }
         }
-        self.scrub_gpus.clear();
+        ids.clear();
         let mut k = 0;
         while k < n {
-            let _ = self.scrub_gpus.try_push(keep[k]);
+            let _ = ids.try_push(keep[k]);
             k += 1;
         }
+    }
+
+    /// Fail-closed: no video alloc on `gpu` until [`Self::clear_video_hold`]. False when the
+    /// list is full (32). The caller then leaves SCRUBBING spans in place.
+    pub fn hold_video(&mut self, gpu: u32) -> bool {
+        if self.video_held(gpu) {
+            return true;
+        }
+        if self.scrub_hold.len() >= 32 {
+            return false;
+        }
+        self.scrub_hold.try_push(gpu)
+    }
+
+    pub fn video_held(&self, gpu: u32) -> bool {
+        self.scrub_hold.iter().any(|id| *id == gpu)
+    }
+
+    pub fn clear_video_hold(&mut self, gpu: u32) {
+        Self::without_gpu(&mut self.scrub_hold, gpu);
     }
 
     /// Marks `[base, base+len)` SCRUBBING at fence `seq` (spec 5.3 lines 756-766).
@@ -3316,6 +3350,9 @@ impl<A: RmAlloc> Table<A> {
         fence: &mut dyn FnMut(Option<u32>) -> Option<u32>,
     ) -> Result<ScrubGrant, NvStatus> {
         self.scrub_hide = None;
+        if self.video_held(gpu) {
+            return Err(status::INSUFFICIENT_RESOURCES);
+        }
         if !self.scrub_armed(gpu) {
             let video = self.video_alloc_for_arch(gpu, block, region, turing_plus)?;
             return Ok(ScrubGrant::Fallback(video));
@@ -6636,5 +6673,83 @@ mod tests {
             ScrubGrant::Fallback(video) => assert_eq!(video.offset, 0),
             other => panic!("expected the synchronous fallback, got {other:?}"),
         }
+    }
+
+    /// A fence that cannot be read is not completion. The span stays, so the frame is not granted.
+    #[test]
+    fn unread_fence_does_not_grant_clean() {
+        let mut table: Table = Table::new();
+        let region = VideoRegion {
+            base: 0,
+            last: PAGE_64K * 2 - 1,
+        };
+        assert!(table.arm_scrub(7));
+        assert!(table.mark_scrubbing(7, 0, PAGE_64K, 1, false));
+        let mut block = scrub_block(PAGE_64K);
+        let st = table
+            .alloc_video_scrubbed(7, &mut block, &region, false, &mut |_| None)
+            .unwrap_err();
+        assert_eq!(st, status::INSUFFICIENT_RESOURCES);
+        let video = table
+            .video_alloc_for_arch(7, &mut block, &region, false)
+            .unwrap();
+        assert_eq!(video.offset, PAGE_64K);
+    }
+
+    /// After the scrubber is retired, an 8 GiB run that was SCRUBBING is allocatable again
+    /// on the synchronous path. The scrubbed allocator must not call it Clean.
+    #[test]
+    fn disarm_releases_eight_gib_to_the_sync_path() {
+        let size = 8 << 30;
+        let mut table: Table = Table::new();
+        let region = VideoRegion {
+            base: 0,
+            last: size - 1,
+        };
+        assert!(table.arm_scrub(7));
+        assert!(table.mark_scrubbing(7, 0, size, 1, false));
+        table.disarm_scrub(7);
+        let mut block = scrub_block(size);
+        let video = table
+            .video_alloc_for_arch(7, &mut block, &region, false)
+            .unwrap();
+        assert_eq!(video.offset, 0);
+        assert_eq!(video.size, size);
+        assert!(table.arm_scrub(7));
+        assert!(table.mark_scrubbing(7, 0, size, 4, false));
+        table.disarm_scrub(7);
+        let grant = table
+            .alloc_video_scrubbed(7, &mut block, &region, false, &mut |_| Some(99))
+            .unwrap();
+        match grant {
+            ScrubGrant::Fallback(video) => assert_eq!(video.offset, 0),
+            other => panic!("expected the synchronous fallback, got {other:?}"),
+        }
+    }
+
+    /// A channel that did not stop blocks every video alloc, including one with no span.
+    #[test]
+    fn held_video_fails_closed() {
+        let mut table: Table = Table::new();
+        let region = VideoRegion {
+            base: 0,
+            last: 0x1_ffff,
+        };
+        assert!(table.hold_video(7));
+        let mut block = scrub_block(PAGE_64K);
+        let st = table
+            .video_alloc_for_arch(7, &mut block, &region, false)
+            .unwrap_err();
+        assert_eq!(st, status::INSUFFICIENT_RESOURCES);
+        assert!(table.arm_scrub(7));
+        let st = table
+            .alloc_video_scrubbed(7, &mut block, &region, false, &mut |_| Some(9))
+            .unwrap_err();
+        assert_eq!(st, status::INSUFFICIENT_RESOURCES);
+        table.clear_video_hold(7);
+        let video = table
+            .video_alloc_for_arch(7, &mut block, &region, false)
+            .unwrap();
+        assert_eq!(video.offset, 0);
     }
 }

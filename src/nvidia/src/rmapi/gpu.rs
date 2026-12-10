@@ -4853,6 +4853,63 @@ pub const VA_SPACES: usize = 256;
 pub const P2P_OBJECTS: usize = 8;
 pub const P2P_LINKS: usize = 32;
 
+/// What a clean scrub grant does with a compressible PTE kind.
+/// Physical CE memset does not clear the compression bit cache. Until a virtual `0x09`
+/// scrub exists, `COMPR_REQUIRED` fails closed and `COMPR_ANY` downgrades without a VRAM write.
+enum ComprPolicy {
+    Reject,
+    Downgrade,
+    Keep,
+}
+
+fn clean_grant_compr(pte_kind: u8, compr_req: u32) -> ComprPolicy {
+    if !matches!(pte_kind, 0x08..=0x0e) {
+        return ComprPolicy::Keep;
+    }
+    if compr_req == 1 {
+        ComprPolicy::Reject
+    } else {
+        ComprPolicy::Downgrade
+    }
+}
+
+/// Rewrites `reply` to the uncompressed kind. Does not touch VRAM.
+fn downgrade_compressible(reply: &mut [u8]) -> u8 {
+    let alloc_kind = get(reply, 4);
+    let out_attr = get(reply, 24) & !(3 << 12);
+    let pte_kind = choose_turing_vram_kind(alloc_kind, out_attr);
+    put(reply, 24, out_attr);
+    put(reply, 32, u32::from(pte_kind));
+    let out_attr2 = get(reply, 28);
+    if out_attr2 & 0x2_0000 == 0 {
+        put(reply, 28, (out_attr2 & !3) | 1);
+    }
+    pte_kind
+}
+
+#[cfg(test)]
+mod compr_policy {
+    use super::{clean_grant_compr, ComprPolicy};
+
+    #[test]
+    fn required_compressible_kind_fails_closed() {
+        assert!(matches!(clean_grant_compr(0x08, 1), ComprPolicy::Reject));
+        assert!(matches!(clean_grant_compr(0x0e, 1), ComprPolicy::Reject));
+    }
+
+    #[test]
+    fn optional_compressible_kind_downgrades() {
+        assert!(matches!(clean_grant_compr(0x09, 0), ComprPolicy::Downgrade));
+        assert!(matches!(clean_grant_compr(0x09, 2), ComprPolicy::Downgrade));
+    }
+
+    #[test]
+    fn uncompressed_kind_is_left_alone() {
+        assert!(matches!(clean_grant_compr(0x06, 1), ComprPolicy::Keep));
+        assert!(matches!(clean_grant_compr(0x00, 0), ComprPolicy::Keep));
+    }
+}
+
 /// Selects the uncompressed Turing+ MMU v2 PTE kind matching 580.196.07
 /// `memmgrChooseKind_TU102` (`0x23d030`) / `memmgrChooseKindZ_TU102` (`0x23cf50`):
 /// depth/stencil (`alloc_kind` 1 | 16) uses the Z-kind table; all non-depth VRAM uses
@@ -5226,19 +5283,29 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
     }
     /// Releases `mem`'s backing once no object or export names it any more, except a GPU's RUSD buffer
     /// (`rusd::Table::is_buffer`), which only [`crate::rmapi::node`]'s `rusd_release` frees.
-    pub fn release_unreferenced(&mut self, mem: &memory::Object, os: &mut dyn OsMemory) {
+    pub fn release_unreferenced(
+        &mut self,
+        mem: &memory::Object,
+        os: &mut dyn OsMemory,
+        engine: &mut dyn Engine,
+    ) {
         if let Backing::System { pages, .. } = mem.backing {
             if self.rusd.is_buffer(mem.gpu, pages) {
                 return;
             }
         }
         if !self.memory.has_backing_ref(mem.gpu, mem.backing) {
-            self.memory.release_video_scatter(mem.backing);
+            channel::release_video_final(&mut self.memory, engine, mem.gpu, mem.backing);
             memory::release(mem, os);
         }
     }
 
-    pub fn release_semsurf_ref(&mut self, id: u32, os: &mut dyn OsMemory) {
+    pub fn release_semsurf_ref(
+        &mut self,
+        id: u32,
+        os: &mut dyn OsMemory,
+        engine: &mut dyn Engine,
+    ) {
         if id == 0 {
             return;
         }
@@ -5263,7 +5330,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             }
             for pin_handle in [0x8000_0000 | id, 0x9000_0000 | id] {
                 if let Some(mem) = self.memory.remove(0, pin_handle) {
-                    self.release_unreferenced(&mem, os);
+                    self.release_unreferenced(&mem, os, engine);
                 }
             }
         }
@@ -7712,6 +7779,17 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         let mut reply = [0u8; memory::PARAMS];
         copy_block(&mut reply, &params[..memory::PARAMS]);
         let gpu_id = device.gpu_id;
+        if self.classes.memory.video_held(gpu_id) {
+            return status::INSUFFICIENT_RESOURCES;
+        }
+        match self.engine.video_scrub_take_fault(gpu_id) {
+            Some(true) => self.classes.memory.disarm_scrub(gpu_id),
+            Some(false) => {
+                let _ = self.classes.memory.hold_video(gpu_id);
+                return status::INSUFFICIENT_RESOURCES;
+            }
+            None => {}
+        }
         let active = self.engine.video_scrub_active(gpu_id);
         let (granted, skip_vram_scrub) = if active {
             let engine = &mut *self.engine;
@@ -7721,7 +7799,13 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                 &region,
                 turing_plus,
                 &mut |wait| match wait {
-                    None => Some(engine.video_scrub_done(gpu_id)),
+                    None => match engine.video_scrub_sample(gpu_id) {
+                        Some(seq) => Some(seq),
+                        None => {
+                            engine.video_scrub_retire(gpu_id);
+                            None
+                        }
+                    },
                     Some(seq) => {
                         (engine.video_scrub_wait(gpu_id, seq) == status::OK).then_some(seq)
                     }
@@ -7729,7 +7813,25 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             ) {
                 Ok(memory::ScrubGrant::Clean(video)) => (video, true),
                 Ok(memory::ScrubGrant::Fallback(video)) => (video, false),
-                Err(st) => return st,
+                Err(st) => match engine.video_scrub_take_fault(gpu_id) {
+                    Some(true) => {
+                        self.classes.memory.disarm_scrub(gpu_id);
+                        match self.classes.memory.video_alloc_for_arch(
+                            gpu_id,
+                            &mut reply,
+                            &region,
+                            turing_plus,
+                        ) {
+                            Ok(video) => (video, false),
+                            Err(st) => return st,
+                        }
+                    }
+                    Some(false) => {
+                        let _ = self.classes.memory.hold_video(gpu_id);
+                        return st;
+                    }
+                    None => return st,
+                },
             }
         } else {
             match self
@@ -7744,9 +7846,16 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         let mut pte_kind = granted.pte_kind;
         let scrub_res = if skip_vram_scrub {
             // Clean grant: the frames finished scrubbing before they were handed out.
-            // Spec 5.2 lines 697-698. Do not write VRAM, and do not run the compression
-            // downgrade that exists only to recover a scrub the engine cannot do.
-            Ok(())
+            // Spec 5.2 lines 697-698. Do not write VRAM. A compressible kind still cannot
+            // be handed out: physical CE memset does not clear the compression bit cache.
+            match clean_grant_compr(pte_kind, compr_req) {
+                ComprPolicy::Reject => Err(status::NOT_SUPPORTED),
+                ComprPolicy::Downgrade => {
+                    pte_kind = downgrade_compressible(&mut reply);
+                    Ok(())
+                }
+                ComprPolicy::Keep => Ok(()),
+            }
         } else {
             let engine = &mut *self.engine;
             let channels = &self.classes.channels;
@@ -7776,19 +7885,9 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             // and ZBC flags in `reply`, and scrub with the uncompressed kind.
             // `COMPR_REQUIRED` (`compr_req == 1`) continues to fail closed.
             if scrub_res == Err(status::NOT_SUPPORTED)
-                && matches!(pte_kind, 0x08..=0x0e)
-                && compr_req != 1
+                && matches!(clean_grant_compr(pte_kind, compr_req), ComprPolicy::Downgrade)
             {
-                let alloc_kind = get(&reply, 4);
-                let out_attr = get(&reply, 24) & !(3 << 12);
-                pte_kind = choose_turing_vram_kind(alloc_kind, out_attr);
-                reply[24..28].copy_from_slice(&out_attr.to_le_bytes());
-                reply[32..36].copy_from_slice(&u32::from(pte_kind).to_le_bytes());
-                let out_attr2 = get(&reply, 28);
-                if out_attr2 & 0x2_0000 == 0 {
-                    let updated_attr2 = (out_attr2 & !3) | 1; // NVOS32_ATTR2_ZBC_PREFER_NO_ZBC
-                    reply[28..32].copy_from_slice(&updated_attr2.to_le_bytes());
-                }
+                pte_kind = downgrade_compressible(&mut reply);
                 scrub_res = self.classes.memory.visit_video_extents(
                     granted.offset,
                     granted.size,
@@ -8786,27 +8885,6 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
     }
 
     #[inline(never)]
-    fn async_scrub_video_backing(&mut self, gpu: u32, backing: Backing) {
-        let Backing::Video {
-            offset,
-            bytes,
-            scatter_id,
-            ..
-        } = backing
-        else {
-            return;
-        };
-        channel::scrub_freed_video(
-            &mut self.classes.memory,
-            &mut *self.engine,
-            gpu,
-            offset,
-            bytes,
-            scatter_id,
-        );
-    }
-
-    #[inline(never)]
     fn unpin_and_release_backing(&mut self, gpu: u32, size: u64, backing: Backing) {
         self.classes.memory.unpin_export(gpu, backing);
         // a GPU's RUSD buffer is only freed by `rusd_release`
@@ -8815,8 +8893,12 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             return;
         }
         if !self.classes.memory.has_backing_ref(gpu, backing) {
-            self.async_scrub_video_backing(gpu, backing);
-            self.classes.memory.release_video_scatter(backing);
+            channel::release_video_final(
+                &mut self.classes.memory,
+                &mut *self.engine,
+                gpu,
+                backing,
+            );
             let tmp = memory::Object {
                 client: 0,
                 handle: 0,
@@ -9237,7 +9319,8 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             is_notifier: false,
         });
         if st != status::OK && semsurf_id != 0 {
-            self.classes.release_semsurf_ref(semsurf_id, self.os);
+            self.classes
+                .release_semsurf_ref(semsurf_id, self.os, self.engine);
         }
         st
     }
@@ -10181,8 +10264,12 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                     .memory
                     .has_backing_ref(memory.gpu, memory.backing)
             {
-                self.async_scrub_video_backing(memory.gpu, memory.backing);
-                self.classes.memory.release_video_scatter(memory.backing);
+                channel::release_video_final(
+                    &mut self.classes.memory,
+                    &mut *self.engine,
+                    memory.gpu,
+                    memory.backing,
+                );
                 memory::release(&memory, self.os);
             } else if matches!(memory.backing, Backing::Video { .. })
                 && !self
@@ -10190,7 +10277,12 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                     .memory
                     .has_backing_ref(memory.gpu, memory.backing)
             {
-                self.async_scrub_video_backing(memory.gpu, memory.backing);
+                channel::release_video_final(
+                    &mut self.classes.memory,
+                    &mut *self.engine,
+                    memory.gpu,
+                    memory.backing,
+                );
             }
         }
         if object.client == object.handle {
@@ -10210,7 +10302,8 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 self.os
                     .cancel_kernel_event(entry.gpu_id, object.client, object.handle);
             }
-            self.classes.release_semsurf_ref(entry.instance, self.os);
+            self.classes
+                .release_semsurf_ref(entry.instance, self.os, self.engine);
         }
         if entry.kind == Kind::VaSpace {
             self.classes

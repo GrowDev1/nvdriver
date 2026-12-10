@@ -3070,7 +3070,12 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                         if undo == status::OK {
                             self.classes.memory.unpin_export(plan.phys_gpu, backing);
                             if !self.classes.memory.has_backing_ref(plan.phys_gpu, backing) {
-                                self.classes.memory.release_video_scatter(backing);
+                                channel::release_video_final(
+                                    &mut self.classes.memory,
+                                    engine,
+                                    plan.phys_gpu,
+                                    backing,
+                                );
                                 let tmp = memory::Object {
                                     client: 0,
                                     handle: 0,
@@ -5466,7 +5471,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         }
         let _ = self.classes.remove_entry(client, object);
         if let Some(mem) = self.classes.memory.remove(client, object) {
-            self.classes.release_unreferenced(&mem, os);
+            self.classes.release_unreferenced(&mem, os, engine);
         }
     }
 
@@ -5685,23 +5690,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             return;
         }
         if !classes.memory.has_backing_ref(gpu, backing) {
-            if let Backing::Video {
-                offset,
-                bytes,
-                scatter_id,
-                ..
-            } = backing
-            {
-                channel::scrub_freed_video(
-                    &mut classes.memory,
-                    engine,
-                    gpu,
-                    offset,
-                    bytes,
-                    scatter_id,
-                );
-            }
-            classes.memory.release_video_scatter(backing);
+            channel::release_video_final(&mut classes.memory, engine, gpu, backing);
             let tmp = memory::Object {
                 client: 0,
                 handle: 0,

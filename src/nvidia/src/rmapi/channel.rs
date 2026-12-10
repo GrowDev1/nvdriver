@@ -662,6 +662,24 @@ pub trait Engine {
     /// SCRUBBING map at the same time.
     fn video_scrub_retire(&mut self, _gpu: u32) {}
 
+    /// Completed seq, or `None` when the read failed or the channel has faulted.
+    /// `None` is not seq 0: `scrub_seq_reached(0, seq)` is true for a finished fence.
+    fn video_scrub_sample(&mut self, gpu: u32) -> Option<u32> {
+        Some(self.video_scrub_done(gpu))
+    }
+
+    /// `Some(true)`: the scrub client stopped; drop SCRUBBING spans.
+    /// `Some(false)`: the client may still be writing; fail every video alloc closed.
+    /// `None`: no fault to consume.
+    fn video_scrub_take_fault(&mut self, _gpu: u32) -> Option<bool> {
+        None
+    }
+
+    /// True when the last retire stopped the scrub client.
+    fn video_scrub_retired_clean(&mut self, _gpu: u32) -> bool {
+        true
+    }
+
     /// Programs the GV100 hardware PCIe P2P Mailbox (`NV50_P2P` `_nv049876rm` ->
     /// `kbusCreateP2PMappingForMailbox` `_nv039348rm` -> `_nv039581rm` ->
     /// `_nv018646rm` / `_nv018649rm` / `_nv039666rm`) between `gpu_a` and `gpu_b`.
@@ -960,11 +978,22 @@ pub fn scrub_freed_video<A: RmAlloc>(
     if bytes == 0 {
         return;
     }
+    match engine.video_scrub_take_fault(gpu) {
+        Some(true) => {
+            memory.disarm_scrub(gpu);
+            return;
+        }
+        Some(false) => {
+            let _ = memory.hold_video(gpu);
+            return;
+        }
+        None => {}
+    }
     let staged = memory.stage_video_extents(offset, bytes, scatter_id);
     let Ok(n) = staged else {
         if engine.video_scrub_active(gpu) {
             engine.video_scrub_retire(gpu);
-            memory.disarm_scrub(gpu);
+            release_scrub_after_retire(memory, engine, gpu);
         }
         return;
     };
@@ -982,8 +1011,41 @@ pub fn scrub_freed_video<A: RmAlloc>(
         i += 1;
     }
     if failed {
-        memory.disarm_scrub(gpu);
+        release_scrub_after_retire(memory, engine, gpu);
     }
+}
+
+fn release_scrub_after_retire<A: RmAlloc>(
+    memory: &mut memory::Table<A>,
+    engine: &mut dyn Engine,
+    gpu: u32,
+) {
+    if engine.video_scrub_retired_clean(gpu) {
+        memory.disarm_scrub(gpu);
+    } else {
+        let _ = memory.hold_video(gpu);
+    }
+}
+
+/// Final release of a video backing: scrub, then drop its scatter chain.
+/// Other backings are left to the caller.
+pub fn release_video_final<A: RmAlloc>(
+    memory: &mut memory::Table<A>,
+    engine: &mut dyn Engine,
+    gpu: u32,
+    backing: Backing,
+) {
+    let Backing::Video {
+        offset,
+        bytes,
+        scatter_id,
+        ..
+    } = backing
+    else {
+        return;
+    };
+    scrub_freed_video(memory, engine, gpu, offset, bytes, scatter_id);
+    memory.release_video_scatter(backing);
 }
 
 /// No FIFO side: what the kernel node passes. Every channel-class constructor answers
