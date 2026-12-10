@@ -7074,10 +7074,14 @@ pub(crate) fn scrub_submit(gpu: u32, base: u64, bytes: u64) -> bool {
     ga10x::get(gpu).is_some_and(|g| crate::ga10x_scrub::submit_range(g, base, bytes).is_ok())
 }
 
-pub(crate) fn scrub_done(gpu: u32) -> u32 {
-    ga10x::get(gpu)
-        .and_then(|g| crate::ga10x_scrub::semaphore(g))
-        .unwrap_or(0)
+/// CPU-zero of a range the CE did not finish. `None`: not a GSP-RM gpu.
+pub(crate) fn scrub_sync_zero(gpu: u32, phys: u64, bytes: u64) -> Option<bool> {
+    ga10x::get(gpu).map(|g| crate::ga10x_scrub::sync_zero_vram(g, phys, bytes).is_ok())
+}
+
+/// New scrub channel after a clean stop. False when the old client is still live.
+pub(crate) fn scrub_rearm(gpu: u32) -> bool {
+    ga10x::get(gpu).is_some_and(|g| crate::ga10x_scrub::rearm(g))
 }
 
 /// Semaphore value after draining the GSP queue. `None` is a failed read or a pending RC,

@@ -267,6 +267,11 @@ fn wait_seq(g: &mut Ga10xGpu, seq: u32, timeout_us: u64) -> Result<(), i32> {
         return Err(EIO);
     }
     if ga10x_gsp::poll_sleep(timeout_us, || {
+        // An RC posted during the wait is invisible until the msgq is drained, and
+        // this caller holds the RM node lock so nobody else can drain it.
+        if g.has_pending_gsp_msgq() {
+            let _ = g.drain_gsp_msgq();
+        }
         if g.scrub_rc_pending() {
             return true;
         }
@@ -543,8 +548,10 @@ pub(crate) fn is_active(g: &Ga10xGpu) -> bool {
     g.scrub.state == STATE_ACTIVE && g.scrub.ring.live
 }
 
-pub(crate) fn semaphore(g: &Ga10xGpu) -> Option<u32> {
-    read_sem(g)
+/// This `Ga10xGpu` has not started a scrub channel. A fresh boot is zeroed, so a
+/// still-armed memory table belongs to the previous channel.
+pub(crate) fn is_fresh(g: &Ga10xGpu) -> bool {
+    g.scrub.state == STATE_UNINIT && !g.scrub.client_live
 }
 
 /// Drains the GSP queue, then reads the semaphore. An RC already in the queue is `None`.
@@ -566,6 +573,13 @@ pub(crate) fn take_fault(g: &mut Ga10xGpu) -> Option<bool> {
     }
     if g.scrub.needs_release {
         let clean = g.scrub.retire_clean;
+        g.scrub.needs_release = false;
+        return Some(clean);
+    }
+    // A failed rm_free left the client live. Try again. One timeout must not hold
+    // every alloc until reboot once the client can be stopped.
+    if unclean(g) {
+        let clean = retire(g);
         g.scrub.needs_release = false;
         return Some(clean);
     }
@@ -615,7 +629,8 @@ pub(crate) fn noted_chunk(i: usize) -> (u64, u64, u32) {
 
 /// Submits an async zero of `[base, base + bytes)` as one seq per [`ce::MAX_PUSH_BYTES`] chunk.
 /// The chunk list is visible through [`noted_len`] / [`noted_chunk`] only after every push
-/// succeeds. Any failure retires the channel and leaves the list empty.
+/// succeeds. A range the chunk log cannot name returns `ENOMEM` and leaves the channel up.
+/// Any other failure retires the channel and leaves the list empty.
 #[inline(never)]
 pub(crate) fn submit_range(g: &mut Ga10xGpu, base: u64, bytes: u64) -> Result<(), i32> {
     unsafe {
@@ -628,8 +643,9 @@ pub(crate) fn submit_range(g: &mut Ga10xGpu, base: u64, bytes: u64) -> Result<()
         return Err(EINVAL);
     }
     let max_bytes = (NOTED_MAX as u64).saturating_mul(ce::MAX_PUSH_BYTES);
+    // The chunk log cannot name this range. Leave the channel up. The caller
+    // sync-zeros this one range; later frees still go through the CE.
     if bytes > max_bytes {
-        let _ = retire(g);
         return Err(ENOMEM);
     }
     let chunks = ((bytes + ce::MAX_PUSH_BYTES - 1) / ce::MAX_PUSH_BYTES) as u32;
@@ -685,10 +701,45 @@ pub(crate) fn submit_range(g: &mut Ga10xGpu, base: u64, bytes: u64) -> Result<()
     Ok(())
 }
 
+/// CPU-zero `[phys, phys + bytes)`. Does not start or use the copy engine: a timed-out
+/// CE is the reason this path exists, and waiting on it again is how one timeout used
+/// to stick for the rest of the boot.
+#[inline(never)]
+pub(crate) fn sync_zero_vram(g: &mut Ga10xGpu, phys: u64, bytes: u64) -> Result<(), i32> {
+    if bytes == 0 {
+        return Ok(());
+    }
+    g.mem.zero(phys, bytes)
+}
+
+/// After a clean stop, build a new scrub channel. False when the old client is still
+/// live or the new channel does not come up. `gp_put` is reset: the new GPFIFO starts
+/// at 0, and a stale put would skip the first entries.
+#[inline(never)]
+pub(crate) fn rearm(g: &mut Ga10xGpu) -> bool {
+    if g.scrub.client_live {
+        return false;
+    }
+    if g.scrub.state == STATE_FAILED {
+        g.scrub.state = STATE_UNINIT;
+        g.scrub.needs_release = false;
+        g.scrub.retire_clean = false;
+        g.scrub.gp_put = 0;
+        g.scrub.seq = 0;
+        g.scrub.last_submit = 0;
+    }
+    activate(g)
+}
+
 /// Tears down the CE scrubber channel and frees its GSP-RM client, VA space, VRAM, and DMA pages.
 /// `true` when the client is stopped.
 #[inline(never)]
 pub(crate) fn teardown(g: &mut Ga10xGpu) -> bool {
+    // Stock `scrubberDestruct` waits out pending work before it stops the channel.
+    // A wait that fails still retires. The caller leaves an armed gpu closed.
+    if g.scrub.state == STATE_ACTIVE && g.scrub.ring.live && g.scrub.last_submit != 0 {
+        let _ = wait_seq(g, g.scrub.last_submit, SCRUB_TIMEOUT_US);
+    }
     if g.scrub.state != STATE_UNINIT || g.scrub.client_live || g.scrub.ring.live {
         retire(g)
     } else {

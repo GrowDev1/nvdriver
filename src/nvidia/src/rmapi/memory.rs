@@ -526,9 +526,6 @@ fn sort_extents_by_base(extents: &mut [Extent]) {
     }
 }
 
-/// In-place O(N) merge of adjacent, overlapping, or duplicate sorted `Extent`s.
-/// Guarantees the returned prefix is strictly disjoint and monotonically ordered by both
-/// `base` and `last`, which is required by descending (`FLAG_REVERSE`) walks in `free_blocks_sorted`.
 fn span_hidden(hide: Option<u32>, seq: u32) -> bool {
     match hide {
         Some(done) => scrub_seq_reached(done, seq),
@@ -536,6 +533,9 @@ fn span_hidden(hide: Option<u32>, seq: u32) -> bool {
     }
 }
 
+/// In-place O(N) merge of adjacent, overlapping, or duplicate sorted `Extent`s.
+/// Guarantees the returned prefix is strictly disjoint and monotonically ordered by both
+/// `base` and `last`, which is required by descending (`FLAG_REVERSE`) walks in `free_blocks_sorted`.
 fn merge_sorted_extents(extents: &mut [Extent]) -> usize {
     if extents.is_empty() {
         return 0;
@@ -2646,6 +2646,11 @@ pub struct Table<A: RmAlloc = DefaultAlloc> {
     /// GPUs whose frees scrub on the CE. Stays set after the spans drain, so a clean grant
     /// does not fall back to an alloc-time zero.
     scrub_gpus: DynVec<u32, A>,
+    /// GPUs that were armed and then disarmed. A later boot must not arm them again:
+    /// frames freed while the CE was down are not in the span list.
+    scrub_closed: DynVec<u32, A>,
+    /// `scrub_closed` could not record another gpu. Every later arm fails closed.
+    scrub_close_overflow: bool,
     /// GPUs whose scrub channel may still be writing. Every video alloc fails closed until
     /// the next boot clears the id. Cap 32, same as `scrub_gpus`.
     scrub_hold: DynVec<u32, A>,
@@ -2738,6 +2743,8 @@ impl<A: RmAlloc> Table<A> {
             ],
             virt_cache_tick: 0,
             scrub_gpus: DynVec::new(),
+            scrub_closed: DynVec::new(),
+            scrub_close_overflow: false,
             scrub_hold: DynVec::new(),
             scrub_spans: Slab::new(),
             scrub_block: DynVec::new(),
@@ -3213,8 +3220,12 @@ impl<A: RmAlloc> Table<A> {
     }
 
     /// Arms scrub-on-free for `gpu`. A later free of its video memory is SCRUBBING until the
-    /// fence completes. False only when the id list cannot grow.
+    /// fence completes. False when the id list cannot grow, or when `gpu` was already
+    /// disarmed once: a second arm would grant dirty free frames as Clean.
     pub fn arm_scrub(&mut self, gpu: u32) -> bool {
+        if self.scrub_close_overflow || self.scrub_closed(gpu) {
+            return false;
+        }
         if self.scrub_armed(gpu) {
             return true;
         }
@@ -3224,13 +3235,19 @@ impl<A: RmAlloc> Table<A> {
         self.scrub_gpus.try_push(gpu)
     }
 
+    pub fn scrub_closed(&self, gpu: u32) -> bool {
+        self.scrub_close_overflow || self.scrub_closed.iter().any(|id| *id == gpu)
+    }
+
     pub fn scrub_armed(&self, gpu: u32) -> bool {
         self.scrub_gpus.iter().any(|id| *id == gpu)
     }
 
-    /// Drops `gpu` from the armed set and clears its SCRUBBING spans. Used when the CE
-    /// scrubber is retired: the next alloc takes the synchronous zero path.
+    /// Drops `gpu` from the armed set and clears its SCRUBBING spans. The next alloc
+    /// takes the synchronous zero path. An armed gpu stays closed: a later boot must
+    /// not arm it again.
     pub fn disarm_scrub(&mut self, gpu: u32) {
+        let was = self.scrub_armed(gpu);
         let mut i = 0;
         while i < self.scrub_spans.len() {
             let drop = self.scrub_spans[i].is_some_and(|span| span.gpu == gpu);
@@ -3240,6 +3257,18 @@ impl<A: RmAlloc> Table<A> {
             i += 1;
         }
         Self::without_gpu(&mut self.scrub_gpus, gpu);
+        if was {
+            self.note_scrub_closed(gpu);
+        }
+    }
+
+    fn note_scrub_closed(&mut self, gpu: u32) {
+        if self.scrub_close_overflow || self.scrub_closed(gpu) {
+            return;
+        }
+        if self.scrub_closed.len() >= 32 || !self.scrub_closed.try_push(gpu) {
+            self.scrub_close_overflow = true;
+        }
     }
 
     /// Drops `gpu` from `ids`, keeping the other ids. The keep array stays in this frame so
@@ -3280,6 +3309,24 @@ impl<A: RmAlloc> Table<A> {
 
     pub fn clear_video_hold(&mut self, gpu: u32) {
         Self::without_gpu(&mut self.scrub_hold, gpu);
+    }
+
+    /// Sync-zero every pending span of `gpu`, then drop the ones `zero` accepted.
+    /// False: a span is still there. The caller must not treat those frames as clean.
+    pub fn sync_zero_pending(&mut self, gpu: u32, zero: &mut dyn FnMut(u64, u64) -> bool) -> bool {
+        let mut i = 0;
+        while i < self.scrub_spans.len() {
+            let copied = self.scrub_spans[i].filter(|span| span.gpu == gpu);
+            if let Some(span) = copied {
+                let len = span.last.saturating_sub(span.base).saturating_add(1);
+                if len == 0 || !zero(span.base, len) {
+                    return false;
+                }
+                self.scrub_spans.clear_slot(i);
+            }
+            i += 1;
+        }
+        true
     }
 
     /// Marks `[base, base+len)` SCRUBBING at fence `seq` (spec 5.3 lines 756-766).
@@ -6715,9 +6762,8 @@ mod tests {
             .unwrap();
         assert_eq!(video.offset, 0);
         assert_eq!(video.size, size);
-        assert!(table.arm_scrub(7));
-        assert!(table.mark_scrubbing(7, 0, size, 4, false));
-        table.disarm_scrub(7);
+        assert!(!table.arm_scrub(7));
+        assert!(table.scrub_closed(7));
         let grant = table
             .alloc_video_scrubbed(7, &mut block, &region, false, &mut |_| Some(99))
             .unwrap();

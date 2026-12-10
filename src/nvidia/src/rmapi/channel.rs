@@ -647,11 +647,6 @@ pub trait Engine {
         (0, 0, 0)
     }
 
-    /// Completed-scrub semaphore. `0` before the first completion.
-    fn video_scrub_done(&mut self, _gpu: u32) -> u32 {
-        0
-    }
-
     /// Waits until `seq` has completed. `INSUFFICIENT_RESOURCES` when the wait fails and
     /// the scrubber is no longer valid (PMA spec 5.1 step 17, line 691).
     fn video_scrub_wait(&mut self, _gpu: u32, _seq: u32) -> NvStatus {
@@ -662,10 +657,11 @@ pub trait Engine {
     /// SCRUBBING map at the same time.
     fn video_scrub_retire(&mut self, _gpu: u32) {}
 
-    /// Completed seq, or `None` when the read failed or the channel has faulted.
-    /// `None` is not seq 0: `scrub_seq_reached(0, seq)` is true for a finished fence.
-    fn video_scrub_sample(&mut self, gpu: u32) -> Option<u32> {
-        Some(self.video_scrub_done(gpu))
+    /// Completed seq, or `None` when the read failed, the channel has faulted, or this
+    /// engine has no semaphore. `None` is not seq 0: `scrub_seq_reached(0, seq)` is true
+    /// for a finished fence, so a missing read must not look like completion.
+    fn video_scrub_sample(&mut self, _gpu: u32) -> Option<u32> {
+        None
     }
 
     /// `Some(true)`: the scrub client stopped; drop SCRUBBING spans.
@@ -678,6 +674,18 @@ pub trait Engine {
     /// True when the last retire stopped the scrub client.
     fn video_scrub_retired_clean(&mut self, _gpu: u32) -> bool {
         true
+    }
+
+    /// CPU-zero `[offset, offset + bytes)` without waiting on the copy engine.
+    /// `NOT_SUPPORTED` when this engine cannot zero VRAM.
+    fn video_scrub_sync_zero(&mut self, _gpu: u32, _offset: u64, _bytes: u64) -> NvStatus {
+        status::NOT_SUPPORTED
+    }
+
+    /// Build a new scrub channel after a clean stop. False: the caller leaves the gpu
+    /// on the synchronous alloc path. An engine whose client is still live returns false.
+    fn video_scrub_rearm(&mut self, _gpu: u32) -> bool {
+        false
     }
 
     /// Programs the GV100 hardware PCIe P2P Mailbox (`NV50_P2P` `_nv049876rm` ->
@@ -932,9 +940,64 @@ pub trait RunlistOwner {
     fn submit_runlist(&self, engine: &mut dyn Engine, gpu: u32, runlist: u32) -> NvStatus;
 }
 
+/// What [`settle_scrub_fault`] did with a stopped scrubber.
+pub(crate) enum ScrubSettle {
+    /// No fault. The caller keeps the current scrub state.
+    Clear,
+    /// The client may still be writing, or a pending span could not be zeroed.
+    Held,
+    /// Pending spans were zeroed. The gpu is re-armed, or on the synchronous path.
+    Ready,
+}
+
+/// Consumes one scrub fault. A clean stop is CPU-zeroed and re-armed. An unclean
+/// client is held and not zeroed: the CE may still be writing those frames.
+#[inline(never)]
+pub(crate) fn settle_scrub_fault<A: RmAlloc>(
+    memory: &mut memory::Table<A>,
+    engine: &mut dyn Engine,
+    gpu: u32,
+) -> ScrubSettle {
+    match engine.video_scrub_take_fault(gpu) {
+        Some(false) => {
+            let _ = memory.hold_video(gpu);
+            ScrubSettle::Held
+        }
+        Some(true) => finish_stopped_scrubber(memory, engine, gpu),
+        None => ScrubSettle::Clear,
+    }
+}
+
+/// CPU-zero every pending span, then bring the copy channel back. A failed zero
+/// leaves the span and holds the gpu. A failed re-arm drops the gpu onto the
+/// synchronous path and does not hold a stopped client.
+#[inline(never)]
+fn finish_stopped_scrubber<A: RmAlloc>(
+    memory: &mut memory::Table<A>,
+    engine: &mut dyn Engine,
+    gpu: u32,
+) -> ScrubSettle {
+    let zeroed = memory.sync_zero_pending(gpu, &mut |base, len| {
+        engine.video_scrub_sync_zero(gpu, base, len) == status::OK
+    });
+    if !zeroed {
+        let _ = memory.hold_video(gpu);
+        return ScrubSettle::Held;
+    }
+    if engine.video_scrub_rearm(gpu) {
+        let _ = memory.arm_scrub(gpu);
+        memory.clear_video_hold(gpu);
+    } else {
+        memory.disarm_scrub(gpu);
+        memory.clear_video_hold(gpu);
+    }
+    ScrubSettle::Ready
+}
+
 /// Submits one freed VRAM span. When the CE scrubber is active, `note` records each
-/// chunk as SCRUBBING. False: the submit or a note failed and the scrubber was retired;
-/// the caller drops the gpu's scrub state so the next alloc zeroes synchronously.
+/// chunk as SCRUBBING. False: the channel is down, or a note failed after one retire.
+/// A submit the channel refused while staying up is sync-zeroed here.
+#[inline(never)]
 pub fn release_video_scrub(
     engine: &mut dyn Engine,
     gpu: u32,
@@ -950,7 +1013,9 @@ pub fn release_video_scrub(
         return true;
     }
     if !engine.video_scrub_submit(gpu, base, len) {
-        engine.video_scrub_retire(gpu);
+        if engine.video_scrub_active(gpu) {
+            return engine.video_scrub_sync_zero(gpu, base, len) == status::OK;
+        }
         return false;
     }
     let n = engine.video_scrub_chunks(gpu);
@@ -958,7 +1023,9 @@ pub fn release_video_scrub(
     while i < n {
         let (chunk_base, chunk_len, seq) = engine.video_scrub_chunk(gpu, i);
         if chunk_len != 0 && !note(chunk_base, chunk_len, seq) {
-            engine.video_scrub_retire(gpu);
+            if engine.video_scrub_active(gpu) {
+                engine.video_scrub_retire(gpu);
+            }
             return false;
         }
         i += 1;
@@ -967,6 +1034,7 @@ pub fn release_video_scrub(
 }
 
 /// Scrub-on-free for every physical piece of a freed video backing.
+#[inline(never)]
 pub fn scrub_freed_video<A: RmAlloc>(
     memory: &mut memory::Table<A>,
     engine: &mut dyn Engine,
@@ -978,52 +1046,57 @@ pub fn scrub_freed_video<A: RmAlloc>(
     if bytes == 0 {
         return;
     }
-    match engine.video_scrub_take_fault(gpu) {
-        Some(true) => {
-            memory.disarm_scrub(gpu);
-            return;
-        }
-        Some(false) => {
-            let _ = memory.hold_video(gpu);
-            return;
-        }
-        None => {}
+    if matches!(settle_scrub_fault(memory, engine, gpu), ScrubSettle::Held) {
+        return;
     }
     let staged = memory.stage_video_extents(offset, bytes, scatter_id);
     let Ok(n) = staged else {
+        // The pieces have no names. Do not re-arm: a Clean grant would skip the zero.
         if engine.video_scrub_active(gpu) {
             engine.video_scrub_retire(gpu);
-            release_scrub_after_retire(memory, engine, gpu);
+        }
+        match engine.video_scrub_take_fault(gpu) {
+            Some(false) => {
+                let _ = memory.hold_video(gpu);
+            }
+            _ => {
+                memory.disarm_scrub(gpu);
+                memory.clear_video_hold(gpu);
+            }
         }
         return;
     };
     let mut i = 0;
-    let mut failed = false;
+    let mut channel_down = false;
     while i < n {
         let ext = memory.staged_video_extent(i);
         let len = ext.last.saturating_sub(ext.base).saturating_add(1);
-        if !release_video_scrub(engine, gpu, ext.base, len, &mut |base, len, seq| {
-            memory.mark_scrubbing(gpu, base, len, seq, false)
-        }) {
-            failed = true;
-            break;
+        if engine.video_scrub_active(gpu) {
+            if !release_video_scrub(engine, gpu, ext.base, len, &mut |base, len, seq| {
+                memory.mark_scrubbing(gpu, base, len, seq, false)
+            }) {
+                if engine.video_scrub_sync_zero(gpu, ext.base, len) != status::OK {
+                    let _ = settle_scrub_fault(memory, engine, gpu);
+                    let _ = memory.hold_video(gpu);
+                    return;
+                }
+                channel_down = true;
+            }
+        } else if memory.scrub_armed(gpu) {
+            // The channel died on an earlier piece of this free. The inactive
+            // submit path is a no-op, so this piece still has to be CPU-zeroed.
+            if engine.video_scrub_sync_zero(gpu, ext.base, len) != status::OK {
+                let _ = memory.hold_video(gpu);
+                return;
+            }
+            channel_down = true;
+        } else {
+            engine.async_scrub_video_memory(gpu, ext.base, len);
         }
         i += 1;
     }
-    if failed {
-        release_scrub_after_retire(memory, engine, gpu);
-    }
-}
-
-fn release_scrub_after_retire<A: RmAlloc>(
-    memory: &mut memory::Table<A>,
-    engine: &mut dyn Engine,
-    gpu: u32,
-) {
-    if engine.video_scrub_retired_clean(gpu) {
-        memory.disarm_scrub(gpu);
-    } else {
-        let _ = memory.hold_video(gpu);
+    if channel_down {
+        let _ = settle_scrub_fault(memory, engine, gpu);
     }
 }
 

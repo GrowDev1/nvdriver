@@ -4628,7 +4628,51 @@ mod tests {
             .unwrap()
             .0;
         assert!(body.contains("ga10x_arm_scrub"));
+        assert!(body.contains("ga10x_scrub_closed"));
         assert!(!body.contains("submit_range"));
-        assert!(!body.contains("stage_free_runs"));
+    }
+
+    /// A range the chunk log cannot name must not retire the channel.
+    #[test]
+    fn oversized_scrub_submit_does_not_retire() {
+        let src = include_str!("../../kernel/ga10x_scrub.rs");
+        let body = src.split_once("fn submit_range(").unwrap().1;
+        let before_chunks = body.split_once("let chunks").unwrap().0;
+        assert!(before_chunks.contains("bytes > max_bytes"));
+        assert!(!before_chunks.contains("retire"));
+    }
+
+    /// The poll itself drains. A drain only above `poll_sleep` does not count.
+    #[test]
+    fn wait_seq_drains_msgq_inside_the_poll() {
+        let src = include_str!("../../kernel/ga10x_scrub.rs");
+        let body = src.split_once("fn wait_seq(").unwrap().1;
+        let after_poll = body.split_once("poll_sleep").unwrap().1;
+        let poll_body = after_poll.split_once("\nfn ").unwrap().0;
+        assert!(poll_body.contains("drain_gsp_msgq"));
+    }
+
+    /// A missing semaphore read is `None`, not seq 0. The next method's doc is not part of this one.
+    #[test]
+    fn video_scrub_sample_default_is_not_zero() {
+        let src = include_str!("../rmapi/channel.rs");
+        let body = src.split_once("fn video_scrub_sample").unwrap().1;
+        let method = body.split_once("\n    ///").unwrap().0;
+        assert!(method.contains("None"));
+        assert!(!method.contains("video_scrub_done"));
+        assert!(!method.contains("Some(0)"));
+    }
+
+    /// Modeset `Fallback` frames are zeroed before they can be mapped.
+    #[test]
+    fn modeset_fallback_frames_are_zeroed() {
+        let src = include_str!("../../kernel/rmapi_node.rs");
+        let alloc = src.split_once("fn modeset_vram_alloc(").unwrap().1;
+        let alloc = alloc.split_once("fn modeset_vram_free(").unwrap().0;
+        assert!(alloc.contains("ScrubGrant::Fallback"));
+        assert!(alloc.contains("modeset_zero_fallback"));
+        let zero = src.split_once("fn modeset_zero_fallback(").unwrap().1;
+        let zero = zero.split_once("fn modeset_vram_alloc(").unwrap().0;
+        assert!(zero.contains("scrub_video_memory_for_kind"));
     }
 }

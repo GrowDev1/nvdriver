@@ -2457,6 +2457,20 @@ fn start_client_heap_scrub(gpu_id: u32, g: &mut Ga10xGpu, base: u64, last: u64) 
     if last < base || !unsafe { crate::rmapi_node::ga10x_memory_ready() } {
         return;
     }
+    // A new `Ga10xGpu` has no record of frames freed under the previous channel.
+    // Arming again would grant those frames Clean. Stay on the synchronous path.
+    if crate::ga10x_scrub::is_fresh(g)
+        && unsafe {
+            crate::rmapi_node::ga10x_scrub_closed(gpu_id)
+                || crate::rmapi_node::ga10x_scrub_armed(gpu_id)
+        }
+    {
+        if unsafe { crate::rmapi_node::ga10x_scrub_armed(gpu_id) } {
+            unsafe { crate::rmapi_node::ga10x_disarm_scrub(gpu_id) };
+        }
+        unsafe { crate::rmapi_node::ga10x_clear_video_hold(gpu_id) };
+        return;
+    }
     // A live scrubber that already owns this heap must not be rebuilt under it.
     if unsafe { crate::rmapi_node::ga10x_scrub_armed(gpu_id) } && crate::ga10x_scrub::is_active(g)
     {

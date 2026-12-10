@@ -6552,18 +6552,6 @@ impl Engine for LiveEnginePool {
         }
     }
 
-    fn video_scrub_done(&mut self, gpu: u32) -> u32 {
-        #[cfg(not(nv_rs_edu_guest))]
-        {
-            return crate::gsp_route::scrub_done(gpu);
-        }
-        #[cfg(nv_rs_edu_guest)]
-        {
-            let _ = gpu;
-            0
-        }
-    }
-
     fn video_scrub_wait(&mut self, gpu: u32, seq: u32) -> NvStatus {
         #[cfg(not(nv_rs_edu_guest))]
         {
@@ -6623,6 +6611,34 @@ impl Engine for LiveEnginePool {
         {
             let _ = gpu;
             true
+        }
+    }
+
+    fn video_scrub_sync_zero(&mut self, gpu: u32, offset: u64, bytes: u64) -> NvStatus {
+        #[cfg(not(nv_rs_edu_guest))]
+        {
+            return match crate::gsp_route::scrub_sync_zero(gpu, offset, bytes) {
+                Some(true) => status::OK,
+                Some(false) => NvStatus(0x65),
+                None => status::NOT_SUPPORTED,
+            };
+        }
+        #[cfg(nv_rs_edu_guest)]
+        {
+            let _ = (gpu, offset, bytes);
+            status::NOT_SUPPORTED
+        }
+    }
+
+    fn video_scrub_rearm(&mut self, gpu: u32) -> bool {
+        #[cfg(not(nv_rs_edu_guest))]
+        {
+            return crate::gsp_route::scrub_rearm(gpu);
+        }
+        #[cfg(nv_rs_edu_guest)]
+        {
+            let _ = gpu;
+            false
         }
     }
 

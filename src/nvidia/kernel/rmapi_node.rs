@@ -190,8 +190,7 @@ pub(crate) unsafe fn ga10x_facts(
     }
 }
 
-/// True when the RM API node exists and `gpu_id` is armed for scrub-on-free.
-/// The caller holds the RM API node's lock.
+/// True when the RM API node exists. The caller holds the RM API node's lock.
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn ga10x_memory_ready() -> bool {
     unsafe { !RMAPI_NODE_PTR.is_null() }
@@ -218,6 +217,18 @@ pub(crate) unsafe fn ga10x_arm_scrub(gpu_id: u32) -> bool {
             return false;
         }
         (*node_ptr).classes.memory.arm_scrub(gpu_id)
+    }
+}
+
+/// The caller holds the RM API node's lock.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn ga10x_scrub_closed(gpu_id: u32) -> bool {
+    unsafe {
+        let node_ptr = RMAPI_NODE_PTR;
+        if node_ptr.is_null() {
+            return false;
+        }
+        (*node_ptr).classes.memory.scrub_closed(gpu_id)
     }
 }
 
@@ -3697,6 +3708,38 @@ unsafe fn modeset_vram_window(node: &mut Node, gpu_id: u32) -> Option<(u64, u64,
     ))
 }
 
+/// `Fallback` frames were not proven zero. Scanout can be mapped by userspace, so
+/// zero them the way a client `0x40` alloc does. `Clean` frames are left alone.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn modeset_zero_fallback(
+    engine: &mut LiveEnginePool,
+    memory: &nv_rs_core::rmapi::memory::Table<kernel_alloc::KernelAlloc>,
+    channels: &nv_rs_core::rmapi::channel::Table<kernel_alloc::KernelAlloc>,
+    gpu_id: u32,
+    granted: &nv_rs_core::rmapi::memory::Video,
+    pte_kind: u8,
+) -> bool {
+    memory
+        .visit_video_extents(
+            granted.offset,
+            granted.size,
+            granted.scatter_id,
+            |ext| {
+                let len = ext.last.saturating_sub(ext.base).saturating_add(1);
+                let st = engine.scrub_video_memory_for_kind(
+                    gpu_id, ext.base, len, pte_kind, channels,
+                );
+                if st == nv_rs_core::rmapi::status::OK {
+                    Ok(())
+                } else {
+                    Err(st)
+                }
+            },
+        )
+        .is_ok()
+}
+
 /// Allocates a contiguous VRAM scanout buffer for `nvidia_rs_modeset.ko` out of the
 /// authoritative `ControlNode.classes.memory` allocator so `FB_GET_INFO_V2` and CUDA/UVM
 /// share the exact same VRAM heap accounting.
@@ -3777,6 +3820,16 @@ pub(crate) unsafe fn modeset_vram_alloc(
 
         // Same fault latch and scrub wait as a client 0x40 alloc. `video_alloc` alone
         // neither skips a live SCRUBBING span nor sees an unclean CE retire.
+        // `Fallback` is not a finished scrub: zero it before scanout can map it.
+        let pte_kind = if (flags & 2) != 0 {
+            if is_turing_plus {
+                0x06
+            } else {
+                0xfe
+            }
+        } else {
+            0x00
+        };
         let granted = {
             let engine = &mut *ptr::addr_of_mut!(LIVE_ENGINES);
             match gpu::grant_client_video(
@@ -3787,8 +3840,21 @@ pub(crate) unsafe fn modeset_vram_alloc(
                 &region,
                 is_turing_plus,
             ) {
-                Ok(nv_rs_core::rmapi::memory::ScrubGrant::Clean(video))
-                | Ok(nv_rs_core::rmapi::memory::ScrubGrant::Fallback(video)) => video,
+                Ok(nv_rs_core::rmapi::memory::ScrubGrant::Clean(video)) => video,
+                Ok(nv_rs_core::rmapi::memory::ScrubGrant::Fallback(video)) => {
+                    if !modeset_zero_fallback(
+                        engine,
+                        &node.classes.memory,
+                        &node.classes.channels,
+                        gpu_id,
+                        &video,
+                        pte_kind,
+                    ) {
+                        node.classes.memory.free_scatter_id(video.scatter_id);
+                        return -12; // -ENOMEM
+                    }
+                    video
+                }
                 Err(st) if st == nv_rs_core::rmapi::status::INVALID_ARGUMENT => return EINVAL,
                 Err(_) => return -12, // -ENOMEM
             }
@@ -3812,15 +3878,6 @@ pub(crate) unsafe fn modeset_vram_alloc(
             node.classes.memory.free_scatter_id(granted.scatter_id);
             return -12; // -ENOMEM
         }
-        let pte_kind = if (flags & 2) != 0 {
-            if is_turing_plus {
-                0x06
-            } else {
-                0xfe
-            }
-        } else {
-            0x00
-        };
         if node
             .classes
             .memory

@@ -7375,8 +7375,11 @@ pub struct Bound<'a, const N: usize, A: RmAlloc = DefaultAlloc> {
 }
 
 /// Fault latch, then a scrubbed alloc. `Clean` is already zeroed. `Fallback` is the
-/// synchronous path (scrubber down, or a clean retire on this call). `Some(false)` from
-/// `video_scrub_take_fault` holds the gpu and returns `INSUFFICIENT_RESOURCES`.
+/// synchronous path (scrubber down). A clean stop CPU-zeros the pending spans and
+/// re-arms, but this call still returns the alloc error: stock step 17 is
+/// `INSUFFICIENT_RESOURCES`, and the next call uses the recovered channel.
+/// An unclean client holds the gpu and returns `INSUFFICIENT_RESOURCES`.
+#[inline(never)]
 pub fn grant_client_video<A: RmAlloc>(
     memory: &mut memory::Table<A>,
     engine: &mut dyn Engine,
@@ -7385,16 +7388,14 @@ pub fn grant_client_video<A: RmAlloc>(
     region: &memory::VideoRegion,
     turing_plus: bool,
 ) -> Result<memory::ScrubGrant, NvStatus> {
-    if memory.video_held(gpu_id) {
+    if matches!(
+        channel::settle_scrub_fault(memory, engine, gpu_id),
+        channel::ScrubSettle::Held
+    ) {
         return Err(status::INSUFFICIENT_RESOURCES);
     }
-    match engine.video_scrub_take_fault(gpu_id) {
-        Some(true) => memory.disarm_scrub(gpu_id),
-        Some(false) => {
-            let _ = memory.hold_video(gpu_id);
-            return Err(status::INSUFFICIENT_RESOURCES);
-        }
-        None => {}
+    if memory.video_held(gpu_id) {
+        return Err(status::INSUFFICIENT_RESOURCES);
     }
     if !engine.video_scrub_active(gpu_id) {
         let video = memory.video_alloc_for_arch(gpu_id, block, region, turing_plus)?;
@@ -7411,19 +7412,10 @@ pub fn grant_client_video<A: RmAlloc>(
         Some(seq) => (engine.video_scrub_wait(gpu_id, seq) == status::OK).then_some(seq),
     }) {
         Ok(grant) => Ok(grant),
-        Err(st) => match engine.video_scrub_take_fault(gpu_id) {
-            Some(true) => {
-                memory.disarm_scrub(gpu_id);
-                memory
-                    .video_alloc_for_arch(gpu_id, block, region, turing_plus)
-                    .map(memory::ScrubGrant::Fallback)
-            }
-            Some(false) => {
-                let _ = memory.hold_video(gpu_id);
-                Err(st)
-            }
-            None => Err(st),
-        },
+        Err(st) => {
+            let _ = channel::settle_scrub_fault(memory, engine, gpu_id);
+            Err(st)
+        }
     }
 }
 

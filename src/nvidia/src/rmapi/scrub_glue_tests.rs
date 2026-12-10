@@ -1,0 +1,370 @@
+//! Host tests of the free/alloc glue that decides Clean, Fallback, and hold.
+//! The engine is scripted. Nothing here touches a GPU.
+extern crate std;
+use std::vec::Vec;
+
+use super::channel::{
+    self, ContextBuffer, Engine, GrObject, Instance, KernelIds, Phase, RamfcPolicy,
+    CONTEXT_BUFFERS, RUNQUEUES,
+};
+use super::gpu;
+use super::memory::{self, VideoRegion, PAGE_64K, PARAMS};
+use super::status;
+use nv_rs_abi::NvStatus;
+
+#[allow(clippy::struct_excessive_bools)]
+struct Scripted {
+    active: bool,
+    sem: u32,
+    next_seq: u32,
+    chunks: Vec<(u64, u64, u32)>,
+    fault: Option<bool>,
+    rearm_ok: bool,
+    waits: Vec<u32>,
+    zeros: Vec<(u64, u64)>,
+    rearms: u32,
+    timeout_on_wait: bool,
+    unclean: bool,
+    refuse_keep_active: bool,
+}
+
+impl Scripted {
+    fn live() -> Self {
+        Self {
+            active: true,
+            sem: 0,
+            next_seq: 1,
+            chunks: Vec::new(),
+            fault: None,
+            rearm_ok: true,
+            waits: Vec::new(),
+            zeros: Vec::new(),
+            rearms: 0,
+            timeout_on_wait: false,
+            unclean: false,
+            refuse_keep_active: false,
+        }
+    }
+}
+
+impl Engine for Scripted {
+    fn has_engine(&self) -> bool {
+        false
+    }
+    fn present(&self, _: u32) -> bool {
+        false
+    }
+    fn kernel_ids(&mut self, _: u32) -> KernelIds {
+        KernelIds {
+            channel_blocks: 0,
+            groups: 0,
+            channels: 0,
+        }
+    }
+    fn engine_runlist(&mut self, _: u32, _: u32) -> Option<u32> {
+        None
+    }
+    fn ramfc_policy(&mut self, _: u32) -> RamfcPolicy {
+        RamfcPolicy {
+            flag_3f9: false,
+            engine_mode_84c: None,
+            subdevice: 0,
+        }
+    }
+    fn timestamp(&mut self, _: u32) -> [u32; 2] {
+        [0, 0]
+    }
+    fn dummy_page(&mut self, _: u32) -> Option<u64> {
+        None
+    }
+    fn method_buffers_alloc(&mut self, _: u32, _: u32) -> Result<[u64; RUNQUEUES], NvStatus> {
+        Err(status::NOT_SUPPORTED)
+    }
+    fn method_buffers_free(&mut self, _: u32, _: u32) {}
+    fn instance_alloc(&mut self, _: u32, _: u32) -> Result<Instance, NvStatus> {
+        Err(status::NOT_SUPPORTED)
+    }
+    fn instance_free(&mut self, _: u32, _: u32, _: Instance) {}
+    fn instance_begin(&mut self, _: u32, _: Instance, _: Phase) -> NvStatus {
+        status::NOT_SUPPORTED
+    }
+    fn instance_end(&mut self, _: u32, _: Instance, _: Phase) {}
+    fn instance_flush(&mut self, _: u32, _: Instance) {}
+    fn instance_write64(&mut self, _: u32, _: Instance, _: u32, _: u64) -> NvStatus {
+        status::NOT_SUPPORTED
+    }
+    fn instance_zero(&mut self, _: u32, _: Instance, _: u32, _: u32) -> NvStatus {
+        status::NOT_SUPPORTED
+    }
+    fn instance_write(&mut self, _: u32, _: Instance, _: &[(u32, u32)]) -> NvStatus {
+        status::NOT_SUPPORTED
+    }
+    fn instance_modify(&mut self, _: u32, _: Instance, _: u32, _: u32, _: u32) -> NvStatus {
+        status::NOT_SUPPORTED
+    }
+    fn userd_clear(&mut self, _: u32, _: u64, _: u32) -> NvStatus {
+        status::NOT_SUPPORTED
+    }
+    fn bind(&mut self, _: u32, _: u32, _: u32) -> NvStatus {
+        status::NOT_SUPPORTED
+    }
+    fn enable(&mut self, _: u32, _: u32) -> NvStatus {
+        status::NOT_SUPPORTED
+    }
+    fn disable(&mut self, _: u32, _: u32) -> NvStatus {
+        status::NOT_SUPPORTED
+    }
+    fn channel_idle(&mut self, _: u32, _: u32) {}
+    fn unbind(&mut self, _: u32, _: u32) -> NvStatus {
+        status::NOT_SUPPORTED
+    }
+    fn channel_status(&mut self, _: u32, _: u32) -> u32 {
+        0
+    }
+    fn bus_flush(&mut self, _: u32) {}
+    fn runlist_flush(&mut self, _: u32) {}
+    fn runlist_begin(&mut self, _: u32, _: u32) -> NvStatus {
+        status::NOT_SUPPORTED
+    }
+    fn runlist_group(&mut self, _: u32, _: [u32; 4]) -> NvStatus {
+        status::NOT_SUPPORTED
+    }
+    fn runlist_channel(&mut self, _: u32, _: [u32; 4]) -> NvStatus {
+        status::NOT_SUPPORTED
+    }
+    fn runlist_submit(&mut self, _: u32, _: u32) -> NvStatus {
+        status::NOT_SUPPORTED
+    }
+    fn timeslice_fields(&mut self, _: u32, _: u64) -> Result<(u8, u8), NvStatus> {
+        Err(status::NOT_SUPPORTED)
+    }
+    fn set_timeslice(&mut self, _: u32, _: Option<u32>, _: u32, _: u64) -> NvStatus {
+        status::NOT_SUPPORTED
+    }
+    fn preempt_group(&mut self, _: u32, _: u32, _: bool, _: Option<u32>) -> NvStatus {
+        status::NOT_SUPPORTED
+    }
+    fn gr_object_alloc(&mut self, _: u32, _: &GrObject) -> NvStatus {
+        status::NOT_SUPPORTED
+    }
+    fn gr_object_free(&mut self, _: u32, _: &GrObject) {}
+    fn gr_context_buffers(
+        &mut self,
+        _: u32,
+        _: u32,
+        _: &mut [ContextBuffer; CONTEXT_BUFFERS],
+    ) -> Result<usize, NvStatus> {
+        Err(status::NOT_SUPPORTED)
+    }
+
+    fn video_scrub_active(&mut self, _: u32) -> bool {
+        self.active
+    }
+    fn video_scrub_submit(&mut self, _: u32, offset: u64, bytes: u64) -> bool {
+        if self.refuse_keep_active {
+            self.refuse_keep_active = false;
+            return false;
+        }
+        if !self.active {
+            return false;
+        }
+        let seq = self.next_seq.max(1);
+        self.next_seq = seq.wrapping_add(1);
+        self.chunks.clear();
+        self.chunks.push((offset, bytes, seq));
+        true
+    }
+    fn video_scrub_chunks(&mut self, _: u32) -> usize {
+        self.chunks.len()
+    }
+    fn video_scrub_chunk(&mut self, _: u32, index: usize) -> (u64, u64, u32) {
+        self.chunks.get(index).copied().unwrap_or((0, 0, 0))
+    }
+    fn video_scrub_wait(&mut self, _: u32, seq: u32) -> NvStatus {
+        self.waits.push(seq);
+        if self.timeout_on_wait {
+            self.timeout_on_wait = false;
+            self.active = false;
+            self.fault = Some(true);
+            return status::INSUFFICIENT_RESOURCES;
+        }
+        self.sem = seq;
+        status::OK
+    }
+    fn video_scrub_retire(&mut self, _: u32) {
+        self.active = false;
+        if self.fault.is_none() {
+            self.fault = Some(true);
+        }
+    }
+    fn video_scrub_sample(&mut self, _: u32) -> Option<u32> {
+        if self.active {
+            Some(self.sem)
+        } else {
+            None
+        }
+    }
+    fn video_scrub_take_fault(&mut self, _: u32) -> Option<bool> {
+        if self.unclean {
+            Some(false)
+        } else {
+            self.fault.take()
+        }
+    }
+    fn video_scrub_rearm(&mut self, _: u32) -> bool {
+        self.rearms += 1;
+        if !self.rearm_ok || self.unclean {
+            return false;
+        }
+        self.active = true;
+        self.sem = 0;
+        self.chunks.clear();
+        true
+    }
+    fn video_scrub_sync_zero(&mut self, _: u32, offset: u64, bytes: u64) -> NvStatus {
+        self.zeros.push((offset, bytes));
+        status::OK
+    }
+}
+
+fn video_block() -> [u8; PARAMS] {
+    let mut block = [0u8; PARAMS];
+    block[0..4].copy_from_slice(&0xc1d0_0001u32.to_le_bytes());
+    block[24..28].copy_from_slice(&(2u32 << 27).to_le_bytes());
+    block[64..72].copy_from_slice(&PAGE_64K.to_le_bytes());
+    block[72..80].copy_from_slice(&PAGE_64K.to_le_bytes());
+    block
+}
+
+fn region() -> VideoRegion {
+    VideoRegion {
+        base: 0,
+        last: PAGE_64K - 1,
+    }
+}
+
+fn armed() -> (memory::Table, Scripted) {
+    let mut table = memory::Table::new();
+    assert!(table.arm_scrub(7));
+    (table, Scripted::live())
+}
+
+fn free_frame(table: &mut memory::Table, engine: &mut Scripted) {
+    channel::scrub_freed_video(table, engine, 7, 0, PAGE_64K, 0);
+}
+
+fn grant(table: &mut memory::Table, engine: &mut Scripted) -> Result<memory::ScrubGrant, NvStatus> {
+    let mut block = video_block();
+    gpu::grant_client_video(table, engine, 7, &mut block, &region(), false)
+}
+
+/// A freed frame is Clean only after its seq completes. No CPU zero, no re-arm.
+#[test]
+fn free_then_alloc_is_clean_only_after_seq() {
+    let (mut table, mut engine) = armed();
+    free_frame(&mut table, &mut engine);
+    let grant = grant(&mut table, &mut engine).unwrap();
+    match grant {
+        memory::ScrubGrant::Clean(video) => assert_eq!(video.offset, 0),
+        other => panic!("expected Clean at 0, got {other:?}"),
+    }
+    assert_eq!(engine.waits, [1]);
+    assert!(engine.sem >= 1);
+    assert!(engine.zeros.is_empty());
+    assert_eq!(engine.rearms, 0);
+    assert!(engine.active);
+    assert!(table.scrub_armed(7));
+}
+
+/// One timeout CPU-zeros the pending span and re-arms. This ioctl is still
+/// `INSUFFICIENT_RESOURCES`. The next free is Clean only after the new seq.
+#[test]
+fn timeout_sync_zeros_pending_span_and_rearms() {
+    let (mut table, mut engine) = armed();
+    free_frame(&mut table, &mut engine);
+    engine.timeout_on_wait = true;
+    let st = grant(&mut table, &mut engine).unwrap_err();
+    assert_eq!(st, status::INSUFFICIENT_RESOURCES);
+    assert!(engine.zeros.contains(&(0, PAGE_64K)));
+    assert!(engine.active);
+    assert!(table.scrub_armed(7));
+    assert!(!table.video_held(7));
+    assert!(engine.rearms >= 1);
+    let zeros_after_timeout = engine.zeros.len();
+    let waits_after_timeout = engine.waits.len();
+
+    engine.timeout_on_wait = false;
+    free_frame(&mut table, &mut engine);
+    let grant = grant(&mut table, &mut engine).unwrap();
+    match grant {
+        memory::ScrubGrant::Clean(video) => assert_eq!(video.offset, 0),
+        other => panic!("expected Clean after re-arm, got {other:?}"),
+    }
+    assert!(engine.waits.len() > waits_after_timeout);
+    assert_eq!(engine.zeros.len(), zeros_after_timeout);
+}
+
+/// An unclean client fails the alloc and does not CPU-zero. Once the client
+/// stops, recovery re-arms and the alloc succeeds.
+#[test]
+fn unclean_fault_fails_alloc_until_channel_stops() {
+    let (mut table, mut engine) = armed();
+    free_frame(&mut table, &mut engine);
+    engine.unclean = true;
+    let st = grant(&mut table, &mut engine).unwrap_err();
+    assert_eq!(st, status::INSUFFICIENT_RESOURCES);
+    assert!(table.video_held(7));
+    assert!(engine.zeros.is_empty());
+    assert_eq!(engine.rearms, 0);
+
+    engine.unclean = false;
+    engine.fault = Some(true);
+    let grant = grant(&mut table, &mut engine).unwrap();
+    match grant {
+        memory::ScrubGrant::Clean(video) => assert_eq!(video.offset, 0),
+        other => panic!("expected Clean after the client stopped, got {other:?}"),
+    }
+    assert!(!table.video_held(7));
+    assert!(engine.rearms >= 1);
+    assert!(engine.zeros.contains(&(0, PAGE_64K)));
+    assert!(engine.active);
+}
+
+/// A submit the channel refuses without retiring sync-zeros that range and
+/// leaves the channel up. The alloc is Clean and does not wait.
+#[test]
+fn oversized_submit_keeps_the_channel_and_sync_zeros() {
+    let (mut table, mut engine) = armed();
+    engine.refuse_keep_active = true;
+    free_frame(&mut table, &mut engine);
+    assert!(engine.zeros.contains(&(0, PAGE_64K)));
+    assert!(engine.active);
+    assert!(table.scrub_armed(7));
+    assert!(!table.video_held(7));
+    assert_eq!(engine.rearms, 0);
+    let grant = grant(&mut table, &mut engine).unwrap();
+    match grant {
+        memory::ScrubGrant::Clean(video) => assert_eq!(video.offset, 0),
+        other => panic!("expected Clean with the channel still up, got {other:?}"),
+    }
+    assert!(engine.waits.is_empty());
+}
+
+/// Disarm drops the span. A later arm is refused, so the alloc is Fallback
+/// rather than Clean for a frame that was never zeroed.
+#[test]
+fn disarm_then_rearm_alloc_is_fallback() {
+    let (mut table, mut engine) = armed();
+    free_frame(&mut table, &mut engine);
+    assert!(engine.zeros.is_empty());
+    table.disarm_scrub(7);
+    free_frame(&mut table, &mut engine);
+    assert!(!table.arm_scrub(7));
+    assert!(table.scrub_closed(7));
+    assert!(!table.scrub_armed(7));
+    let grant = grant(&mut table, &mut engine).unwrap();
+    match grant {
+        memory::ScrubGrant::Fallback(video) => assert_eq!(video.offset, 0),
+        other => panic!("expected Fallback after disarm, got {other:?}"),
+    }
+}
