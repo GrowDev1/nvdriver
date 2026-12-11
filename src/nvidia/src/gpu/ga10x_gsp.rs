@@ -1883,6 +1883,54 @@ pub const fn media_eng_desc(nv2080_engine: u32) -> Option<u32> {
     }
 }
 
+/// `NV2080_CTRL_GPU_GET_CONSTRUCTED_FALCON_INFO_PARAMS`: `numConstructedFalcons` at 0,
+/// then up to 64 records of 20 bytes (`engDesc`, `ctxAttr`, `ctxBufferSize`, `addrSpaceList`,
+/// `registerBase`). The whole reply is 1284 bytes.
+pub const FALCON_INFO_MAX: usize = 0x40;
+pub const FALCON_INFO_STRIDE: usize = 20;
+pub const FALCON_INFO_BYTES: usize = 4 + FALCON_INFO_MAX * FALCON_INFO_STRIDE;
+
+/// `ctxBufferSize` for `eng_desc`, or `None` when that engine is not in the first
+/// [`FALCON_INFO_MAX`] records.
+pub fn falcon_ctx_size(table: &[u8], eng_desc: u32) -> Option<u32> {
+    let count = rd32(table, 0).ok()? as usize;
+    let n = count.min(FALCON_INFO_MAX);
+    let mut i = 0usize;
+    while i < n {
+        let off = 4 + i * FALCON_INFO_STRIDE;
+        if rd32(table, off).ok()? == eng_desc {
+            return rd32(table, off + 8).ok();
+        }
+        i += 1;
+    }
+    None
+}
+
+/// `NV0080_CTRL_BSP_GET_CAPS_PARAMS` (24 bytes: size at 0, pointer at 8, instance at 16)
+/// into `NV0080_CTRL_BSP_GET_CAPS_PARAMS_V2` (caps[8] at 0, instance at 8). Caps bytes stay
+/// zero so GSP-RM fills them. `0x1f` when the v1 size is not 8 or the pointer is null.
+pub fn nvdec_caps_v2_from_v1(v1: &[u8]) -> core::result::Result<[u8; 12], u32> {
+    if v1.len() < 20 {
+        return Err(0x1f);
+    }
+    let size = rd32(v1, 0).map_err(|_| 0x1fu32)?;
+    let ptr = rd64(v1, 8).map_err(|_| 0x1fu32)?;
+    if size != 8 || ptr == 0 {
+        return Err(0x1f);
+    }
+    let inst = rd32(v1, 16).map_err(|_| 0x1fu32)?;
+    let mut v2 = [0u8; 12];
+    wr32(&mut v2, 8, inst).map_err(|_| 0x1fu32)?;
+    Ok(v2)
+}
+
+/// `AMPERE_SMC_PARTITION_REF` / `AMPERE_SMC_EXEC_PARTITION_REF`. Stock sets
+/// `RS_FLAGS_ALLOC_RPC_TO_PHYS_RM` on both, so the userspace object is allocated in
+/// GSP-RM. `0xc639` (the config session) is not one of these.
+pub const fn gsp_smc_subscription_class(class: u32) -> bool {
+    matches!(class, 0xc637 | 0xc638)
+}
+
 /// Multi-generation GSP-RM media/video engine classes (Turing through Blackwell):
 /// NVDEC (`*b0`), NVENC (`*b7`), NVJPG (`*d1`), and OFA (`*fa`).
 pub const fn is_gsp_media_class(class: u32) -> bool {
@@ -4612,5 +4660,49 @@ mod tests {
         for i in 18..32 {
             assert_eq!(rd32(&out, 4 * i).unwrap(), 0xf);
         }
+    }
+
+    #[test]
+    fn falcon_ctx_size_reads_the_last_of_64_records() {
+        let desc = 0x8f99_e100u32;
+        // Sized from the record count, not from FALCON_INFO_MAX, so a smaller cap
+        // still has the 64th record in the buffer and must miss it.
+        let mut table = [0u8; 4 + 65 * FALCON_INFO_STRIDE];
+        wr32(&mut table, 0, 65).unwrap();
+        let last = 4 + 63 * FALCON_INFO_STRIDE;
+        wr32(&mut table, last, desc).unwrap();
+        wr32(&mut table, last + 8, 0x1_2000).unwrap();
+        let past = 4 + 64 * FALCON_INFO_STRIDE;
+        wr32(&mut table, past, 0x1111_1111).unwrap();
+        wr32(&mut table, past + 8, 0x99).unwrap();
+        assert_eq!(falcon_ctx_size(&table, desc), Some(0x1_2000));
+        assert_eq!(falcon_ctx_size(&table, 0x1111_1111), None);
+        wr32(&mut table, 0, 0).unwrap();
+        assert_eq!(falcon_ctx_size(&table, desc), None);
+    }
+
+    #[test]
+    fn nvdec_caps_v1_puts_instance_at_v2_offset_8() {
+        let mut v1 = [0u8; 24];
+        wr32(&mut v1, 0, 8).unwrap();
+        wr32(&mut v1, 8, 0x1000).unwrap();
+        wr32(&mut v1, 16, 3).unwrap();
+        let v2 = nvdec_caps_v2_from_v1(&v1).unwrap();
+        assert_eq!(rd32(&v2, 0).unwrap(), 0);
+        assert_eq!(rd32(&v2, 8).unwrap(), 3);
+        wr32(&mut v1, 0, 7).unwrap();
+        assert_eq!(nvdec_caps_v2_from_v1(&v1), Err(0x1f));
+        wr32(&mut v1, 0, 8).unwrap();
+        wr32(&mut v1, 8, 0).unwrap();
+        wr32(&mut v1, 12, 0).unwrap();
+        assert_eq!(nvdec_caps_v2_from_v1(&v1), Err(0x1f));
+    }
+
+    #[test]
+    fn smc_subscription_classes_are_the_gi_and_ci_refs() {
+        assert!(gsp_smc_subscription_class(0xc637));
+        assert!(gsp_smc_subscription_class(0xc638));
+        assert!(!gsp_smc_subscription_class(0xc639));
+        assert!(!gsp_smc_subscription_class(0x2080));
     }
 }

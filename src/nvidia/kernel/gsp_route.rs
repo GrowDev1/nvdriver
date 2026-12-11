@@ -227,15 +227,23 @@ fn is_gsp_media_class(class: u32) -> bool {
 pub(crate) fn trace(what: &'static [u8], a: u32, b: u32, c: u32, d: u32) {
     unsafe {
         if nv_rs_ga10x_route_trace() {
-            nv_rs_ga10x_note(
-                core::ptr::null_mut(),
-                what.as_ptr(),
-                u64::from(a),
-                u64::from(b),
-                u64::from(c),
-                u64::from(d),
-            );
+            hw_note(what, a, b, c, d);
         }
+    }
+}
+
+/// Same printer as [`trace`], without the route-trace switch, so a hardware run
+/// that already has `runtime_engines` shows the MIG and media lines.
+pub(crate) fn hw_note(what: &'static [u8], a: u32, b: u32, c: u32, d: u32) {
+    unsafe {
+        nv_rs_ga10x_note(
+            core::ptr::null_mut(),
+            what.as_ptr(),
+            u64::from(a),
+            u64::from(b),
+            u64::from(c),
+            u64::from(d),
+        );
     }
 }
 
@@ -2120,6 +2128,30 @@ pub(crate) fn pre(
         }
         _ => {}
     }
+    // NV0080_CTRL_CMD_BSP_GET_CAPS (0x00801c01): v1 carries a user pointer, so the
+    // nested-pointer return below would leave the CPU dummy table in place. Stock
+    // fills NV0080_CTRL_BSP_GET_CAPS_PARAMS_V2 (0x00801c02, 12 bytes) from GSP-RM.
+    if cmd == 0x0080_1c01 && m.class == 0x80 {
+        let mut v2 = match fw::nvdec_caps_v2_from_v1(params) {
+            Ok(v) => v,
+            Err(st) => {
+                wr(top, 28, st);
+                return Some(0);
+            }
+        };
+        let inst = fw::rd32(&v2, 8).unwrap_or(0);
+        hw_note(b"nvdec caps begin (instance)\0", inst, 0, 0, 0);
+        let r = g.rm_control(client, object, 0x0080_1c02, &mut v2);
+        let st = status(r);
+        let b0 = u32::from(fw::rd8(&v2, 0).unwrap_or(0));
+        let b4 = u32::from(fw::rd8(&v2, 4).unwrap_or(0));
+        hw_note(b"nvdec caps (instance, st, b0, b4)\0", inst, st, b0, b4);
+        if r == Ok(0) && nested.len() >= 8 {
+            fw::copy(&mut nested[..8], &v2[..8]);
+        }
+        wr(top, 28, st);
+        return Some(0);
+    }
     if !nested.is_empty()
         || matches!(
             cmd,
@@ -2148,23 +2180,83 @@ pub(crate) fn pre(
             return forward_r620_resized_gsp(g, client, object, cmd, target_len, top, params);
         }
     }
+    if nv_rs_core::rmapi::status::mig_subscription_privileged(cmd) {
+        let admin = unsafe { nv_rs_os_capable_admin() };
+        let config = mig_config_live(client);
+        if nv_rs_core::rmapi::status::mig_subscription_refused(cmd, admin, config) {
+            hw_note(
+                b"mig subscription refused (cmd, admin, config)\0",
+                cmd,
+                u32::from(admin),
+                u32::from(config),
+                0,
+            );
+            wr(top, 28, ST_INSUFFICIENT_PERMISSIONS);
+            return Some(0);
+        }
+    }
     let mut r = g.rm_control_with_copyback_staged(client, object, cmd, params);
     // SET_PARTITIONS is NON_PRIVILEGED in the table, but GSP-RM still returns 0x1b for the
-    // userspace client. Stock CPU-RM checks the MIG config capability on this client and
-    // reissues it on the kernel client. The cap fd is checked here, at this call. A caller
-    // who is neither admin nor holding that live session keeps 0x1b.
+    // userspace client. Stock CPU-RM checks admin (`capable(CAP_SYS_ADMIN)`, init user ns)
+    // or a live MIG config session, then sends INTERNAL_MIGMGR_SET_GPU_INSTANCES
+    // (`0x20800aa5`) on the kernel client. Resending the public command on that client
+    // is still 0x1b. The cap fd is checked here, at this call. A caller who is neither
+    // admin nor holding that live session keeps 0x1b.
     if let Ok((st, _)) = r {
-        if nv_rs_core::rmapi::status::mig_set_partitions_kernel_retry(
-            cmd,
-            st,
-            unsafe { nv_rs_os_capable_admin() },
-            mig_config_live(client),
-        ) {
-            let (ic, isub) = (g.mem.info.client, g.mem.info.subdevice);
-            if ic != 0 && isub != 0 {
-                r = g.rm_control_with_copyback_staged(ic, isub, cmd, params);
+        if cmd == nv_rs_core::rmapi::status::CMD_GPU_SET_PARTITIONS && st == ST_INSUFFICIENT_PERMISSIONS
+        {
+            let admin = unsafe { nv_rs_os_capable_admin() };
+            let config = mig_config_live(client);
+            if let Some(kcmd) = nv_rs_core::rmapi::status::mig_set_partitions_kernel_cmd(
+                cmd, st, admin, config,
+            ) {
+                let (ic, isub) = (g.mem.info.client, g.mem.info.subdevice);
+                hw_note(
+                    b"mig set-partitions (admin, config, user st, kcmd)\0",
+                    u32::from(admin),
+                    u32::from(config),
+                    st,
+                    kcmd,
+                );
+                if ic != 0 && isub != 0 {
+                    r = g.rm_control_with_copyback_staged(ic, isub, kcmd, params);
+                    let kst = match r {
+                        Ok((s, _)) => s,
+                        Err((e, _)) => 0x8000_0000 | e as u32,
+                    };
+                    hw_note(
+                        b"mig set-partitions kernel (ic, isub, kst, bytes)\0",
+                        ic,
+                        isub,
+                        kst,
+                        params.len() as u32,
+                    );
+                } else {
+                    hw_note(
+                        b"mig set-partitions kernel missing (ic, isub)\0",
+                        ic,
+                        isub,
+                        0,
+                        0,
+                    );
+                }
+            } else {
+                hw_note(
+                    b"mig set-partitions refused (admin, config, user st)\0",
+                    u32::from(admin),
+                    u32::from(config),
+                    st,
+                    0,
+                );
             }
         }
+    }
+    if nv_rs_core::rmapi::status::mig_subscription_privileged(cmd) {
+        let st = match r {
+            Ok((s, _)) => s,
+            Err((e, _)) => 0x8000_0000 | e as u32,
+        };
+        hw_note(b"mig subscription (cmd, status)\0", cmd, st, 0, 0);
     }
     // Remove artificial GeForce 8-session concurrent NVENC limit (`0x2080_8163`, kind 0) when
     // GSP-RM rejects session 9+ with `0x69`, preserving staged fallback for all other outcomes.
@@ -5196,6 +5288,38 @@ fn post_alloc(
         // NV01_CONTEXT_DMA (`0x0002`): 100% host-side in 580.196.07 (`ctxdmaConstruct_IMPL`);
         // managed directly in `Node` + `disp_instmem_pa` with zero GSP-RM round-trips.
         0x0002 => None,
+        // AMPERE_SMC_PARTITION_REF / AMPERE_SMC_EXEC_PARTITION_REF. Stock allocates both
+        // in physical RM (RS_FLAGS_ALLOC_RPC_TO_PHYS_RM). The config session `0xc639` stays here.
+        c if fw::gsp_smc_subscription_class(c) => {
+            let Some(par) = find(client, parent) else {
+                hw_note(
+                    b"smc alloc no parent (client, parent, class)\0",
+                    client,
+                    parent,
+                    class,
+                    0,
+                );
+                return Some(nv_rs_core::rmapi::status::INVALID_OBJECT_PARENT.0);
+            };
+            let g = ga10x::get(par.gpu)?;
+            let len = params.len().min(16);
+            let p = scratch(len);
+            fw::copy(p, &params[..len]);
+            let r = g.rm_alloc(client, parent, object, class, p);
+            let st = status(r);
+            hw_note(
+                b"smc alloc (client, object, class, status)\0",
+                client,
+                object,
+                class,
+                st,
+            );
+            if r != Ok(0) {
+                return Some(st);
+            }
+            fw::copy(&mut params[..len], p);
+            Some(record(g, mirror(par.gpu)).err().unwrap_or(0))
+        }
         // pure GSP-side objects below a mirrored device / subdevice / display:
         // NV2081_BINAPI, Display RM classes (0x0073 DispCommon, NvDisplay *70, DispSfUser *71,
         // DispCapabilities *73, Core/Window/WindowImm/CursorImm channels, DispSw, AnyChannel),

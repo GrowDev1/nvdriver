@@ -202,11 +202,9 @@ pub(crate) struct Objects {
     /// forces global TLB invalidation on retry.
     unretired_vas_oom: bool,
     chids: [u64; CHIDS / 64],
-    /// Cached `NV2080_CTRL_CMD_GPU_GET_CONSTRUCTED_FALCON_INFO` (`engDesc`, `ctxBufferSize`).
+    /// Cached `NV2080_CTRL_CMD_GPU_GET_CONSTRUCTED_FALCON_INFO` reply (1284 bytes).
     flcn_loaded: bool,
-    flcn_count: usize,
-    flcn_desc: [u32; 32],
-    flcn_ctx_size: [u32; 32],
+    flcn_info: [u8; fw::FALCON_INFO_BYTES],
 }
 
 impl Objects {
@@ -1235,6 +1233,15 @@ pub(crate) fn channel_alloc(
     )
     .map_err(e)?;
     fw::wr32(p, l.process_id, unsafe { nv_rs_os_tgid() }).map_err(e)?;
+    if fw::media_eng_desc(chan_engine).is_some() {
+        crate::gsp_route::hw_note(
+            b"media channel begin (class, eng, parent, chid)\0",
+            class,
+            chan_engine,
+            parent,
+            chid,
+        );
+    }
     let st = match g.rm_alloc(client, parent, object, class, p) {
         Ok(st) => st,
         Err(err) => {
@@ -1245,6 +1252,15 @@ pub(crate) fn channel_alloc(
             return Err(err);
         }
     };
+    if fw::media_eng_desc(chan_engine).is_some() {
+        crate::gsp_route::hw_note(
+            b"media channel (class, eng, st)\0",
+            class,
+            chan_engine,
+            st,
+            0,
+        );
+    }
     if st != 0 {
         g.mem.free(inst, 0x1000);
         if own_mthd != 0 {
@@ -1962,29 +1978,28 @@ fn media_eng_desc(nv2080_engine: u32) -> Option<u32> {
 #[inline(never)]
 fn falcon_ctx_buffer_size(g: &mut Ga10xGpu, eng_desc: u32) -> Result<u32, i32> {
     if !g.objs.flcn_loaded {
-        let mut pb = crate::ga10x_mem::params(0x504)?;
-        let p = &mut pb.get()[..0x504];
+        let mut pb = crate::ga10x_mem::params(fw::FALCON_INFO_BYTES)?;
+        let p = &mut pb.get()[..fw::FALCON_INFO_BYTES];
         let (ic, is) = (g.mem.info.client, g.mem.info.subdevice);
-        let st = g.rm_control(ic, is, 0x2080_01b0, p)?;
-        if st == 0 {
-            let count = (fw::rd32(p, 0).unwrap_or(0) as usize).min(32);
-            for i in 0..count {
-                let off = 4 + i * 20;
-                g.objs.flcn_desc[i] = fw::rd32(p, off).unwrap_or(0);
-                g.objs.flcn_ctx_size[i] = fw::rd32(p, off + 8).unwrap_or(0);
-            }
-            g.objs.flcn_count = count;
+        crate::gsp_route::hw_note(b"media falcon info begin (ic, is)\0", ic, is, 0, 0);
+        let (st, copied) = g.rm_control_with_copyback(ic, is, 0x2080_01b0, p)?;
+        let count = fw::rd32(p, 0).unwrap_or(0);
+        let desc0 = fw::rd32(p, 4).unwrap_or(0);
+        crate::gsp_route::hw_note(
+            b"media falcon info (st, copied, count, desc0)\0",
+            st,
+            u32::from(copied),
+            count,
+            desc0,
+        );
+        if st == 0 && copied {
+            fw::copy(&mut g.objs.flcn_info, p);
             g.objs.flcn_loaded = true;
         } else {
             return Ok(0);
         }
     }
-    for i in 0..g.objs.flcn_count {
-        if g.objs.flcn_desc[i] == eng_desc {
-            return Ok(g.objs.flcn_ctx_size[i]);
-        }
-    }
-    Ok(0)
+    Ok(fw::falcon_ctx_size(&g.objs.flcn_info, eng_desc).unwrap_or(0))
 }
 
 /// Per-ChID stride (1 MiB) in the kernel-reserved Falcon context VA window.
@@ -2017,6 +2032,13 @@ pub(crate) fn media_object_alloc(
         Some(d) => falcon_ctx_buffer_size(g, d)?,
         None => 0,
     };
+    crate::gsp_route::hw_note(
+        b"media alloc (class, eng, desc, ctx)\0",
+        class,
+        eng_type,
+        eng_desc.unwrap_or(0),
+        ctx_size,
+    );
     if ctx_size != 0 && !has_ctx {
         let sz = fw::align_up(u64::from(ctx_size), 0x1000);
         if sz > FLCN_CTX_VA_STRIDE {
@@ -2075,7 +2097,21 @@ pub(crate) fn media_object_alloc(
             fw::wr8(p, 0x4e, 1).map_err(e)?;
             fw::wr8(p, 0x4f, 1).map_err(e)?;
         }
+        crate::gsp_route::hw_note(
+            b"media promote begin (eng, parent, chid, ctx)\0",
+            eng_type,
+            parent,
+            chid,
+            ctx_size,
+        );
         let st = g.rm_control(client, subdevice, 0x2080_012b, p);
+        crate::gsp_route::hw_note(
+            b"media promote (eng, st)\0",
+            eng_type,
+            st.unwrap_or(0xffff_ffff),
+            0,
+            0,
+        );
         if st != Ok(0) {
             if vas_root != 0 {
                 let mut off = 0u64;
@@ -2095,7 +2131,22 @@ pub(crate) fn media_object_alloc(
         ch.flcn_ctx_va = va;
         ch.flcn_ctx_size = sz;
     }
-    g.rm_alloc(client, parent, object, class, params)
+    crate::gsp_route::hw_note(
+        b"media rm_alloc begin (class, parent)\0",
+        class,
+        parent,
+        0,
+        0,
+    );
+    let r = g.rm_alloc(client, parent, object, class, params);
+    crate::gsp_route::hw_note(
+        b"media rm_alloc (class, st)\0",
+        class,
+        r.unwrap_or(0xffff_ffff),
+        0,
+        0,
+    );
+    r
 }
 
 // ---- channel queries and controls the kernel side answers ----

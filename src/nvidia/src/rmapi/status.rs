@@ -50,6 +50,12 @@ pub const NO_FREE_FIFOS: NvStatus = NvStatus(0x4f);
 /// `NV2080_CTRL_CMD_GPU_SET_PARTITIONS`.
 pub const CMD_GPU_SET_PARTITIONS: u32 = 0x2080_0174;
 
+/// `NV2080_CTRL_CMD_INTERNAL_MIGMGR_SET_GPU_INSTANCES`. Same parameter bytes as
+/// [`CMD_GPU_SET_PARTITIONS`]. Stock CPU-RM sends this on the kernel client after
+/// the admin / MIG-config check. The public command stays on the userspace client,
+/// and GSP-RM answers that client with [`INSUFFICIENT_PERMISSIONS`].
+pub const CMD_INTERNAL_MIGMGR_SET_GPU_INSTANCES: u32 = 0x2080_0aa5;
+
 /// Stock `_rmclientIsCapable(NV_RM_CAP_SYS_SMC_CONFIG)` at the control, not a
 /// flag stored on the device file.
 ///
@@ -74,6 +80,33 @@ pub fn mig_set_partitions_kernel_retry(
     mig_config: bool,
 ) -> bool {
     cmd == CMD_GPU_SET_PARTITIONS && status == INSUFFICIENT_PERMISSIONS.0 && (admin || mig_config)
+}
+
+/// Command the kernel client must send when [`mig_set_partitions_kernel_retry`] is
+/// true. This is the internal MIG command, not [`CMD_GPU_SET_PARTITIONS`].
+pub fn mig_set_partitions_kernel_cmd(
+    cmd: u32,
+    status: u32,
+    admin: bool,
+    mig_config: bool,
+) -> Option<u32> {
+    if mig_set_partitions_kernel_retry(cmd, status, admin, mig_config) {
+        Some(CMD_INTERNAL_MIGMGR_SET_GPU_INSTANCES)
+    } else {
+        None
+    }
+}
+
+/// GI subscription controls stock refuses unless the caller is admin or holds
+/// the MIG config capability: create, delete, export, import.
+pub fn mig_subscription_privileged(cmd: u32) -> bool {
+    matches!(cmd, 0xc637_0101 | 0xc637_0102 | 0xc637_0105 | 0xc637_0106)
+}
+
+/// `true` when that control must keep [`INSUFFICIENT_PERMISSIONS`] and must not
+/// be sent to GSP-RM.
+pub fn mig_subscription_refused(cmd: u32, admin: bool, mig_config: bool) -> bool {
+    mig_subscription_privileged(cmd) && !admin && !mig_config
 }
 
 #[cfg(test)]
@@ -160,5 +193,60 @@ mod tests {
             false,
             mig_config_fd_live_at_use(false, true),
         ));
+    }
+
+    #[test]
+    fn mig_kernel_reissue_is_wired_to_the_internal_command() {
+        let src = include_str!("../../kernel/gsp_route.rs");
+        assert!(src.contains("mig_set_partitions_kernel_cmd"));
+        assert!(src.contains("rm_control_with_copyback_staged(ic, isub, kcmd, params)"));
+        assert!(src.contains("gsp_smc_subscription_class"));
+        assert!(src.contains("nvdec_caps_v2_from_v1"));
+        assert!(src.contains("mig_subscription_refused"));
+        let objs = include_str!("../../kernel/ga10x_objects.rs");
+        assert!(objs.contains("fw::falcon_ctx_size"));
+        assert!(objs.contains("media falcon info begin"));
+        assert!(objs.contains("media promote begin"));
+        assert!(objs.contains("media rm_alloc begin"));
+    }
+
+    #[test]
+    fn mig_kernel_reissue_is_the_internal_command() {
+        let denied = INSUFFICIENT_PERMISSIONS.0;
+        assert_eq!(
+            mig_set_partitions_kernel_cmd(CMD_GPU_SET_PARTITIONS, denied, true, false),
+            Some(CMD_INTERNAL_MIGMGR_SET_GPU_INSTANCES)
+        );
+        assert_eq!(
+            mig_set_partitions_kernel_cmd(CMD_GPU_SET_PARTITIONS, denied, false, true),
+            Some(0x2080_0aa5)
+        );
+        assert_ne!(
+            mig_set_partitions_kernel_cmd(CMD_GPU_SET_PARTITIONS, denied, true, true),
+            Some(CMD_GPU_SET_PARTITIONS)
+        );
+        assert_eq!(
+            mig_set_partitions_kernel_cmd(CMD_GPU_SET_PARTITIONS, denied, false, false),
+            None
+        );
+        assert_eq!(
+            mig_set_partitions_kernel_cmd(CMD_GPU_SET_PARTITIONS, OK.0, true, true),
+            None
+        );
+    }
+
+    #[test]
+    fn mig_subscription_create_stays_admin_or_config() {
+        assert!(mig_subscription_privileged(0xc637_0101));
+        assert!(mig_subscription_privileged(0xc637_0102));
+        assert!(mig_subscription_privileged(0xc637_0105));
+        assert!(mig_subscription_privileged(0xc637_0106));
+        assert!(!mig_subscription_privileged(0xc637_0103));
+        assert!(!mig_subscription_privileged(0xc638_0101));
+        assert!(mig_subscription_refused(0xc637_0101, false, false));
+        assert!(!mig_subscription_refused(0xc637_0101, true, false));
+        assert!(!mig_subscription_refused(0xc637_0101, false, true));
+        assert!(mig_subscription_refused(0xc637_0102, false, false));
+        assert!(!mig_subscription_refused(0xc637_0103, false, false));
     }
 }
