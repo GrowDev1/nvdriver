@@ -1,8 +1,8 @@
 #!/bin/sh
 # GB202 VRAM persistence across a driver reload (REVIEW-SCRUB-8 condition 1). Runs inside the VFIO
 # guest as /repo/target/gb202_reload.sh, with nvidia_rs loaded by tools/vm/run_vfio_guest.py.
-# Fill N buffers, free, then rescan fresh buffers (a) in the same load, (b) after rmmod + insmod
-# with the same params, (c) after a PCI unbind + bind of the GPU. In (c), while no driver is bound,
+# Fill N buffers, free, then rescan fresh buffers (a) in the same load, (b) after unbind + rmmod +
+# insmod with the same params, (c) after a PCI unbind + bind of the GPU. In (c), while no driver is bound,
 # a foreign word is written over the client heap through BAR0's PRAMIN window (d); the rebound GPU
 # must queue its heap zero again. (e) times one allocation of most of VRAM right after a reload.
 # POSIX sh, busybox-safe.
@@ -83,6 +83,7 @@ if [ -z "$SYS" ]; then
     fi
 fi
 PCIDEV=${RELOAD_PCIDEV:-$SYS/bus/pci/devices/$BDF}
+DRV=$SYS/bus/pci/drivers/nvidia_rs
 
 STEPS=""
 STOP=0
@@ -170,15 +171,36 @@ wait_nodes() {
     return 1
 }
 
+pin_state() {
+    r=$(cat "$SYS/module/nvidia_rs/refcnt" 2>/dev/null)
+    h=$(ls "$SYS/module/nvidia_rs/holders" 2>/dev/null | tr '\n' ',')
+    h=${h%,}
+    echo "refcnt=${r:-unknown} holders=${h:-none}"
+}
+
+# An opened GPU pins nvidia_rs (DMA ownership) until it is unbound, so the caller unbinds first.
 unload() {
     for m in $(awk '$1 ~ /^nvidia_rs_/ { print $1 }' /proc/modules 2>/dev/null); do
         "$RMMOD" "$m" || return
     done
-    "$RMMOD" nvidia_rs
+    "$RMMOD" nvidia_rs && return
+    rc=$?
+    echo "nvidia_rs still pinned after the unbind: $(pin_state)"
+    return $rc
 }
 
 sysfs_write() {
     echo "$1" >"$2"
+}
+
+# The insmod probe binds the GPU named by pci_target; bind it only when that did not happen.
+bind_unbound() {
+    if [ -e "$DRV/$BDF" ]; then
+        echo "$BDF already bound"
+    else
+        echo "$BDF not bound: binding"
+        sysfs_write "$BDF" "$DRV/bind"
+    fi
 }
 
 # loaded WHEN: the build-id of the module in the kernel, which the verdict compares with the .ko's.
@@ -258,13 +280,20 @@ if step fill_inload "$T_CUDA" cuda fill "$N" "$MIB" && step scan_inload "$T_CUDA
     INLOAD_HITS=$(scan_hits scan_inload)
 fi
 
-# (b) rmmod + insmod with the params the live module has.
+# (b) Unbind, rmmod, insmod with the params the live module has, then bind if the probe did not.
 if step params 10 check_params; then
-    if step fill_rmmod "$T_CUDA" cuda fill "$N" "$MIB"; then
+    if ! step fill_rmmod "$T_CUDA" cuda fill "$N" "$MIB"; then
+        skip unbind_rmmod rmmod insmod bind_rmmod nodes_rmmod params_after scan_rmmod
+    elif ! step unbind_rmmod "$T_RMMOD" sysfs_write "$BDF" "$DRV/unbind"; then
+        skip rmmod insmod bind_rmmod nodes_rmmod params_after scan_rmmod
+    else
+        log "$(pin_state) step=rmmod"
         if step rmmod "$T_RMMOD" unload; then
             LOADED=0
             # shellcheck disable=SC2086
             if ! step insmod "$T_INSMOD" "$INSMOD" "$KO" $MODPARAMS; then
+                skip bind_rmmod nodes_rmmod params_after scan_rmmod
+            elif ! step bind_rmmod "$T_BIND" bind_unbound; then
                 skip nodes_rmmod params_after scan_rmmod
             elif ! step nodes_rmmod "$((T_NODES + 5))" wait_nodes; then
                 skip params_after scan_rmmod
@@ -279,13 +308,19 @@ if step params 10 check_params; then
                 heap_zero_log after_insmod
             fi
         else
-            skip insmod nodes_rmmod params_after scan_rmmod
+            # Still loaded with the GPU unbound: bind it back so (c) can run.
+            skip insmod
+            if ! step bind_rmmod "$T_BIND" bind_unbound; then
+                LOADED=0
+                skip nodes_rmmod
+            elif ! step nodes_rmmod "$((T_NODES + 5))" wait_nodes; then
+                LOADED=0
+            fi
+            skip params_after scan_rmmod
         fi
-    else
-        skip rmmod insmod nodes_rmmod params_after scan_rmmod
     fi
 else
-    skip fill_rmmod rmmod insmod nodes_rmmod params_after scan_rmmod
+    skip fill_rmmod unbind_rmmod rmmod insmod bind_rmmod nodes_rmmod params_after scan_rmmod
 fi
 
 # (c) PCI unbind + bind of the GPU's function, module kept loaded. The rebound GPU has the same id.
@@ -320,26 +355,33 @@ fi
 # (e) Reload, then one allocation of BIG_PCT% of free VRAM while the heap zero may still run. The
 # result line has init_s (load to cuInit done) and alloc_ms; timeout=true means the alloc hit the
 # 2 s scrub wait. A measurement: only a failed step fails the check. Runs only when (b) reloaded
-# with the live params.
-if [ "$RELOADED" -eq 1 ] && [ "$LOADED" -eq 1 ] && step rmmod_big "$T_RMMOD" unload; then
-    LOADED=0
-    # shellcheck disable=SC2086
-    if ! step insmod_big "$T_INSMOD" "$INSMOD" "$KO" $MODPARAMS; then
-        skip nodes_big big
+# with the live params. The reload is (b)'s: unbind, rmmod, insmod, bind if needed.
+if [ "$RELOADED" -eq 1 ] && [ "$LOADED" -eq 1 ] && step unbind_big "$T_RMMOD" sysfs_write "$BDF" "$DRV/unbind"; then
+    log "$(pin_state) step=rmmod_big"
+    if ! step rmmod_big "$T_RMMOD" unload; then
+        skip insmod_big bind_big nodes_big big
     else
-        LOAD_UP=$(cut -d' ' -f1 "$UPTIME" 2>/dev/null)
-        if ! step nodes_big "$((T_NODES + 5))" wait_nodes; then
-            skip big
+        LOADED=0
+        # shellcheck disable=SC2086
+        if ! step insmod_big "$T_INSMOD" "$INSMOD" "$KO" $MODPARAMS; then
+            skip bind_big nodes_big big
         else
-            LOADED=1
-            step big "$T_CUDA" cuda big "$BIG_PCT" "${LOAD_UP:-0}"
-            heap_zero_log after_big
+            LOAD_UP=$(cut -d' ' -f1 "$UPTIME" 2>/dev/null)
+            if ! step bind_big "$T_BIND" bind_unbound; then
+                skip nodes_big big
+            elif ! step nodes_big "$((T_NODES + 5))" wait_nodes; then
+                skip big
+            else
+                LOADED=1
+                step big "$T_CUDA" cuda big "$BIG_PCT" "${LOAD_UP:-0}"
+                heap_zero_log after_big
+            fi
         fi
     fi
 elif [ "$RELOADED" -ne 1 ] || [ "$LOADED" -ne 1 ]; then
-    skip rmmod_big insmod_big nodes_big big
+    skip unbind_big rmmod_big insmod_big bind_big nodes_big big
 else
-    skip insmod_big nodes_big big
+    skip rmmod_big insmod_big bind_big nodes_big big
 fi
 
 "$DMESG" 2>/dev/null | grep -E 'nvidia_rs|Xid|Oops|BUG:' | tail -n 40 | sed 's/^/RELOAD_DMESG /'
