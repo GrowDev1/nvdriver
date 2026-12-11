@@ -1,8 +1,11 @@
 #!/bin/sh
 # GB202 VRAM persistence across a driver reload (REVIEW-SCRUB-8 condition 1). Runs inside the VFIO
 # guest as /repo/target/gb202_reload.sh, with nvidia_rs loaded by tools/vm/run_vfio_guest.py.
-# Three phases: fill N buffers, free, then rescan fresh buffers (a) in the same load, (b) after
-# rmmod + insmod with the same params, (c) after a PCI unbind + bind of the GPU. POSIX sh.
+# Fill N buffers, free, then rescan fresh buffers (a) in the same load, (b) after rmmod + insmod
+# with the same params, (c) after a PCI unbind + bind of the GPU. In (c), while no driver is bound,
+# a foreign word is written over the client heap through BAR0's PRAMIN window (d); the rebound GPU
+# must queue its heap zero again. (e) times one allocation of most of VRAM right after a reload.
+# POSIX sh, busybox-safe.
 # Prints exactly one JSON line ({"check":"vram_reload",...}) and exits 0; progress is RELOAD_LOG.
 REPO=${RELOAD_REPO:-/repo}
 U580=$REPO/target/u580
@@ -18,6 +21,9 @@ DEV=${RELOAD_DEV:-/dev}
 INSMOD=${RELOAD_INSMOD:-insmod}
 RMMOD=${RELOAD_RMMOD:-rmmod}
 MODINFO=${RELOAD_MODINFO:-modinfo}
+DMESG=${RELOAD_DMESG:-dmesg}
+UPTIME=${RELOAD_UPTIME:-/proc/uptime}
+BIG_PCT=${RELOAD_BIG_PCT:-90}
 PY=${RELOAD_PY:-python3}
 TMP=${RELOAD_TMP:-/tmp/reload$$}
 T_CUDA=${RELOAD_T_CUDA:-180}
@@ -52,6 +58,7 @@ if [ -z "$SYS" ]; then
         SYS=/sys
     fi
 fi
+PCIDEV=${RELOAD_PCIDEV:-$SYS/bus/pci/devices/$BDF}
 
 log() {
     printf 'RELOAD_LOG %s\n' "$*"
@@ -154,13 +161,48 @@ sysfs_write() {
     echo "$1" >"$2"
 }
 
-# loaded WHEN: the srcversion of the module in the kernel, to compare with the .ko's.
+# loaded WHEN: the srcversion of the module in the kernel. The verdict compares the after_insmod
+# one with the .ko's.
 loaded() {
     src=$(cat "$SYS/module/nvidia_rs/srcversion" 2>/dev/null)
     log "loaded $1 srcversion=${src:-unknown}"
+    [ "$1" != after_insmod ] || LOADED_SRC=$src
 }
 
-dmesg -n 1 2>/dev/null || true
+# The line a first arm logs when it queues the zero of the free client heap (ga10x.rs
+# boot_zero_heap): "... (bytes, chunks, last seq, base) <hex> <hex> <hex> <hex>".
+HZ="client heap zero queued"
+
+heap_zero_count() {
+    "$DMESG" 2>/dev/null | grep -c "$HZ"
+}
+
+# heap_zero_log WHEN: the latest line, with its kernel timestamp and chunk count.
+heap_zero_log() {
+    line=$("$DMESG" 2>/dev/null | grep "$HZ" | tail -n 1)
+    log "heap_zero $1 count=$(heap_zero_count) line=${line:-none}"
+}
+
+heap_zero_again() {
+    [ "$(heap_zero_count)" -gt "$HZ_BEFORE" ]
+}
+
+# (d) Another writer while no driver is bound: the foreign word every 64 KiB from the heap base
+# over the scanned range plus 64 MiB, read back as the positive control.
+foreign_write() {
+    base=$("$DMESG" 2>/dev/null | grep "$HZ" | tail -n 1 | awk '{ print $NF }')
+    if [ -z "$base" ]; then
+        echo "no '$HZ' line: heap base unknown"
+        return 2
+    fi
+    sysfs_write 1 "$PCIDEV/enable" || return
+    "$PY" "$HELPER" pramin "$PCIDEV/resource0" "0x$base" "$((N * MIB + 64))" "$N"
+    rc=$?
+    sysfs_write 0 "$PCIDEV/enable"
+    return $rc
+}
+
+"$DMESG" -n 1 2>/dev/null || true
 log "bdf=$BDF n=$N mib=$MIB ko=$KO helper=$HELPER sys=$SYS modparams=$MODPARAMS"
 KO_SHA=$(sha256sum "$KO" 2>/dev/null | cut -d' ' -f1)
 KO_SRC=$("$MODINFO" -F srcversion "$KO" 2>/dev/null)
@@ -169,7 +211,10 @@ loaded start
 INLOAD_HITS=""
 RMMOD_HITS=""
 UNBIND_HITS=""
+LOADED_SRC=""
+HZ_BEFORE=0
 LOADED=1
+RELOADED=0
 
 if [ -z "$HELPER" ]; then
     log "missing vram_pattern.py"
@@ -194,11 +239,13 @@ if step params 10 check_params; then
                 skip params_after scan_rmmod
             else
                 LOADED=1
+                RELOADED=1
                 loaded after_insmod
                 step params_after 10 check_params
                 if step scan_rmmod "$T_CUDA" cuda scan "$N" "$MIB"; then
                     RMMOD_HITS=$(scan_hits scan_rmmod)
                 fi
+                heap_zero_log after_insmod
             fi
         else
             skip insmod nodes_rmmod params_after scan_rmmod
@@ -210,31 +257,63 @@ else
     skip fill_rmmod rmmod insmod nodes_rmmod params_after scan_rmmod
 fi
 
-# (c) PCI unbind + bind of the GPU's function, module kept loaded.
+# (c) PCI unbind + bind of the GPU's function, module kept loaded. The rebound GPU has the same id.
 if [ "$LOADED" -eq 1 ] && step fill_unbind "$T_CUDA" cuda fill "$N" "$MIB"; then
+    HZ_BEFORE=$(heap_zero_count)
     if step unbind "$T_RMMOD" sysfs_write "$BDF" "$SYS/bus/pci/drivers/nvidia_rs/unbind"; then
+        # A failed write is a failed check, but the bind still runs.
+        step foreign_write 60 foreign_write
         if ! step bind "$T_BIND" sysfs_write "$BDF" "$SYS/bus/pci/drivers/nvidia_rs/bind"; then
-            skip nodes_unbind scan_unbind
+            skip nodes_unbind scan_unbind heap_zero_again
         elif ! step nodes_unbind "$((T_NODES + 5))" wait_nodes; then
-            skip scan_unbind
+            skip scan_unbind heap_zero_again
         elif step scan_unbind "$T_CUDA" cuda scan "$N" "$MIB"; then
             UNBIND_HITS=$(scan_hits scan_unbind)
+            heap_zero_log after_bind
+            step heap_zero_again 5 heap_zero_again
+        else
+            skip heap_zero_again
         fi
     else
-        skip bind nodes_unbind scan_unbind
+        skip foreign_write bind nodes_unbind scan_unbind heap_zero_again
     fi
 elif [ "$LOADED" -ne 1 ]; then
-    skip fill_unbind unbind bind nodes_unbind scan_unbind
+    skip fill_unbind unbind foreign_write bind nodes_unbind scan_unbind heap_zero_again
 else
-    skip unbind bind nodes_unbind scan_unbind
+    skip unbind foreign_write bind nodes_unbind scan_unbind heap_zero_again
 fi
 
-dmesg 2>/dev/null | grep -E 'nvidia_rs|Xid|Oops|BUG:' | tail -n 40 | sed 's/^/RELOAD_DMESG /'
+# (e) Reload, then one allocation of BIG_PCT% of free VRAM while the heap zero may still run. The
+# result line has init_s (load to cuInit done) and alloc_ms; timeout=true means the alloc hit the
+# 2 s scrub wait. A measurement: only a failed step fails the check. Runs only when (b) reloaded
+# with the live params.
+if [ "$RELOADED" -eq 1 ] && [ "$LOADED" -eq 1 ] && step rmmod_big "$T_RMMOD" unload; then
+    LOADED=0
+    # shellcheck disable=SC2086
+    if ! step insmod_big "$T_INSMOD" "$INSMOD" "$KO" $MODPARAMS; then
+        skip nodes_big big
+    else
+        LOAD_UP=$(cut -d' ' -f1 "$UPTIME" 2>/dev/null)
+        if ! step nodes_big "$((T_NODES + 5))" wait_nodes; then
+            skip big
+        else
+            LOADED=1
+            step big "$T_CUDA" cuda big "$BIG_PCT" "${LOAD_UP:-0}"
+            heap_zero_log after_big
+        fi
+    fi
+elif [ "$RELOADED" -ne 1 ] || [ "$LOADED" -ne 1 ]; then
+    skip rmmod_big insmod_big nodes_big big
+else
+    skip insmod_big nodes_big big
+fi
+
+"$DMESG" 2>/dev/null | grep -E 'nvidia_rs|Xid|Oops|BUG:' | tail -n 40 | sed 's/^/RELOAD_DMESG /'
 if [ -n "$MOUNTED" ] && ! umount "$MOUNTED" 2>/dev/null; then
     log "umount $MOUNTED failed"
 fi
 # shellcheck disable=SC2086
-LINE=$("$PY" "$HELPER" verdict $STEPS "inload_hits=$INLOAD_HITS" "rmmod_hits=$RMMOD_HITS" "unbind_hits=$UNBIND_HITS" 2>/dev/null | tail -n 1)
+LINE=$("$PY" "$HELPER" verdict $STEPS "inload_hits=$INLOAD_HITS" "rmmod_hits=$RMMOD_HITS" "unbind_hits=$UNBIND_HITS"     "ko_srcversion=$KO_SRC" "loaded_srcversion=$LOADED_SRC" 2>/dev/null | tail -n 1)
 case "$LINE" in
     '{"check":"vram_reload"'*) printf '%s\n' "$LINE" ;;
     *) printf '{"check":"vram_reload","rmmod_hits":null,"unbind_hits":null,"inload_hits":null,"passed":false,"failed_step":"verdict","steps":"%s"}\n' "$STEPS" ;;

@@ -4,17 +4,34 @@
     vram_pattern.py fill N MIB     N buffers of MIB MiB, each filled with its own 8-byte word,
                                    read back in full (the positive control), freed
     vram_pattern.py scan N MIB     N fresh buffers of MIB MiB, never written; counts words of any
-                                   fill pattern: {"hits":..,"words":..}
+                                   fill pattern or the foreign word: {"hits":..,"words":..}
+    vram_pattern.py pramin RES BASE MIB N
+                                   with no driver bound, writes the foreign word (patterns(N + 1)[N])
+                                   every 64 KiB of VRAM [BASE, BASE + MIB MiB) through BAR0's PRAMIN
+                                   window (RES: the function's sysfs resource0; BASE: 0x hex) and reads it back
+    vram_pattern.py big PCT SINCE  one cuMemAlloc of PCT% of free VRAM right after a load; SINCE is
+                                   /proc/uptime at the load. Records the time, not a pass/fail
     vram_pattern.py verdict STEP=RC ... inload_hits=H rmmod_hits=H unbind_hits=H
+                                   ko_srcversion=S loaded_srcversion=S
                                    the check's one JSON line
 """
 import ctypes
 import json
+import mmap
+import os
 import sys
+import time
 
 MIB = 1 << 20
 M64 = (1 << 64) - 1
 HIT_KEYS = ("inload", "rmmod", "unbind")
+SRC_KEYS = ("ko_srcversion", "loaded_srcversion")
+# NV_XAL_EP_BAR0_WINDOW (Hopper and later, gb202/pri_nv_xal_ep.h): BASE = VRAM offset >> 16,
+# TARGET 0 = video memory. NV_PRAMIN is the 1 MiB window at BAR0 0x700000 (gb202/dev_ram.h).
+BAR0_WINDOW = 0x10FD40
+PRAMIN = 0x700000
+FOREIGN_STRIDE = 64 << 10
+TIMEOUT_MS = 2000  # SCRUB_TIMEOUT_US in kernel/ga10x_scrub.rs
 
 
 def _splitmix64(x):
@@ -48,18 +65,30 @@ def count_hits(data, pats):
 def verdict(args):
     steps = {}
     hits = {k: None for k in HIT_KEYS}
+    src = {k: "" for k in SRC_KEYS}
     for arg in args:
         key, _, val = arg.partition("=")
         if key.endswith("_hits") and key[:-5] in hits:
             hits[key[:-5]] = int(val) if val.isdigit() else None
+        elif key in src:
+            src[key] = val
         else:
             steps[key] = int(val) if val.lstrip("-").isdigit() else val
+    # The module the rmmod phase loaded must be the .ko under test.
+    same = src["ko_srcversion"] not in ("", "unknown") and src["ko_srcversion"] == src["loaded_srcversion"]
     failed = next((k for k, rc in steps.items() if rc != 0), None)
+    if failed is None and not same:
+        failed = "srcversion"
     passed = bool(steps) and failed is None and all(h == 0 for h in hits.values())
     out = {"check": "vram_reload"}
     out.update({k + "_hits": hits[k] for k in ("rmmod", "unbind", "inload")})
-    out.update({"passed": passed, "failed_step": failed, "steps": steps})
+    out.update({"srcversion_match": same, "passed": passed, "failed_step": failed, "steps": steps})
     return out
+
+
+def uptime():
+    with open("/proc/uptime") as f:
+        return float(f.read().split()[0])
 
 
 class Cuda:
@@ -70,6 +99,7 @@ class Cuda:
         lib.cuMemFree_v2.argtypes = [u64]
         lib.cuMemcpyHtoD_v2.argtypes = [u64, host, size]
         lib.cuMemcpyDtoH_v2.argtypes = [host, u64, size]
+        lib.cuMemGetInfo_v2.argtypes = [ctypes.POINTER(size), ctypes.POINTER(size)]
         self.lib = lib
         self.call("cuInit", 0)
         dev = ctypes.c_int()
@@ -117,7 +147,7 @@ def fill(n, mib):
 def scan(n, mib):
     cu = Cuda()
     nbytes = mib * MIB
-    pats = patterns(n)
+    pats = patterns(n + 1)
     ptrs = [cu.alloc(nbytes) for _ in range(n)]
     buf = ctypes.create_string_buffer(nbytes)
     hits = sum(count_hits(cu.read(ptr, buf), pats) for ptr in ptrs)
@@ -127,10 +157,80 @@ def scan(n, mib):
     return 0
 
 
+def rd32(mm, off):
+    return ctypes.c_uint32.from_buffer(mm, off).value
+
+
+def wr32(mm, off, val):
+    ctypes.c_uint32.from_buffer(mm, off).value = val
+
+
+def pramin(res, base, nbytes, n):
+    word = patterns(n + 1)[n]
+    lo, hi = int.from_bytes(word[:4], "little"), int.from_bytes(word[4:], "little")
+    fd = os.open(res, os.O_RDWR)
+    try:
+        mm = mmap.mmap(fd, PRAMIN + MIB, mmap.MAP_SHARED, mmap.PROT_READ | mmap.PROT_WRITE)
+    finally:
+        os.close(fd)
+
+    def rd(off):
+        return rd32(mm, off)
+
+    def wr(off, val):
+        wr32(mm, off, val)
+
+    saved = rd(BAR0_WINDOW)
+    written = back = 0
+    try:
+        fb = base & ~7
+        while fb < base + nbytes:
+            wr(BAR0_WINDOW, fb >> 16)
+            rd(BAR0_WINDOW)
+            off = PRAMIN + (fb & 0xFFFF)
+            wr(off, lo)
+            wr(off + 4, hi)
+            written += 1
+            back += rd(off) == lo and rd(off + 4) == hi
+            fb += FOREIGN_STRIDE
+    finally:
+        wr(BAR0_WINDOW, saved)
+        rd(BAR0_WINDOW)
+        mm.close()
+    print(json.dumps({"written": written, "readback": back, "base": base, "bytes": nbytes}, separators=(",", ":")))
+    return 0 if written and back == written else 3
+
+
+def big(pct, since):
+    cu = Cuda()
+    t_init = uptime()
+    free, total = ctypes.c_size_t(), ctypes.c_size_t()
+    cu.call("cuMemGetInfo_v2", ctypes.byref(free), ctypes.byref(total))
+    nbytes = free.value * pct // 100 & ~(2 * MIB - 1)
+    p = ctypes.c_uint64()
+    t = time.monotonic()
+    rc = cu.lib.cuMemAlloc_v2(ctypes.byref(p), nbytes)
+    ms = (time.monotonic() - t) * 1000
+    if rc == 0:
+        cu.call("cuMemFree_v2", p.value)
+    print(json.dumps({"pct": pct, "free": free.value, "bytes": nbytes, "init_s": round(t_init - since, 2),
+                      "alloc_ms": round(ms, 1), "alloc_rc": rc, "timeout": rc != 0 or ms >= TIMEOUT_MS},
+                     separators=(",", ":")))
+    return 0
+
+
 def main(argv):
     if argv[:1] == ["verdict"]:
         print(json.dumps(verdict(argv[1:]), separators=(",", ":")))
         return 0
+    try:
+        if len(argv) == 5 and argv[0] == "pramin":
+            return pramin(argv[1], int(argv[2], 0), int(argv[3]) * MIB, int(argv[4]))
+        if len(argv) == 3 and argv[0] == "big" and argv[1].isdigit():
+            return big(int(argv[1]), float(argv[2]))
+    except (OSError, RuntimeError, ValueError) as e:
+        print(json.dumps({"error": str(e)}))
+        return 2
     if len(argv) == 3 and argv[0] in ("fill", "scan") and argv[1].isdigit() and argv[2].isdigit():
         try:
             return (fill if argv[0] == "fill" else scan)(int(argv[1]), int(argv[2]))

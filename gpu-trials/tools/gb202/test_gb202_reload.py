@@ -15,6 +15,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
@@ -65,10 +66,52 @@ class CountTests(unittest.TestCase):
         self.assertEqual(vp.count_hits(pats[4] * 10, pats[:4]), 0)
 
 
+@unittest.skipUnless(hasattr(vp.mmap, "MAP_SHARED"), "needs POSIX mmap")
+class PraminTests(unittest.TestCase):
+    """A plain file stands in for resource0: the window register and PRAMIN are just offsets."""
+
+    def setUp(self):
+        fd, self.res = tempfile.mkstemp(prefix="bar0-")
+        os.close(fd)
+        with open(self.res, "wb") as f:
+            f.truncate(vp.PRAMIN + vp.MIB)
+            f.seek(vp.BAR0_WINDOW)
+            f.write((0x1234).to_bytes(4, "little"))
+
+    def tearDown(self):
+        os.unlink(self.res)
+
+    def test_writes_the_foreign_word_through_the_window_and_restores_it(self):
+        self.assertEqual(vp.pramin(self.res, 0x20_0010, vp.MIB, 8), 0)
+        data = Path(self.res).read_bytes()
+        word = vp.patterns(9)[8]
+        self.assertNotIn(word, vp.patterns(8))
+        self.assertEqual(int.from_bytes(data[vp.BAR0_WINDOW:vp.BAR0_WINDOW + 4], "little"), 0x1234)
+        # 16 writes at 64 KiB steps, each at the base's offset inside its 64 KiB window: the
+        # file has one 1 MiB PRAMIN, so every write lands on PRAMIN + 0x10.
+        self.assertEqual(data[vp.PRAMIN + 0x10:vp.PRAMIN + 0x18], word)
+        self.assertEqual(vp.count_hits(data, [word]), 1)
+
+    def test_a_device_that_drops_the_writes_fails(self):
+        real = vp.wr32
+
+        def dropped(mm, off, val):
+            if off < vp.PRAMIN:
+                real(mm, off, val)
+
+        with mock.patch.object(vp, "wr32", dropped):
+            self.assertEqual(vp.pramin(self.res, 0x20_0000, vp.MIB, 8), 3)
+
+    def test_missing_resource_fails(self):
+        self.assertEqual(vp.main(["pramin", self.res + ".none", "0x200000", "1", "8"]), 2)
+
+
 ALL_OK = ["params=0", "fill_inload=0", "scan_inload=0", "fill_rmmod=0", "rmmod=0", "insmod=0",
           "nodes_rmmod=0", "params_after=0", "scan_rmmod=0", "fill_unbind=0", "unbind=0",
-          "bind=0", "nodes_unbind=0", "scan_unbind=0"]
-ZERO_HITS = ["inload_hits=0", "rmmod_hits=0", "unbind_hits=0"]
+          "foreign_write=0", "bind=0", "nodes_unbind=0", "scan_unbind=0", "heap_zero_again=0",
+          "rmmod_big=0", "insmod_big=0", "nodes_big=0", "big=0"]
+SAME_SRC = ["ko_srcversion=5C0FFEE", "loaded_srcversion=5C0FFEE"]
+CLEAN = ["inload_hits=0", "rmmod_hits=0", "unbind_hits=0"] + SAME_SRC
 
 
 class VerdictTests(unittest.TestCase):
@@ -76,7 +119,7 @@ class VerdictTests(unittest.TestCase):
         return vp.verdict(args)
 
     def test_all_clean_passes(self):
-        out = self.v(ALL_OK + ZERO_HITS)
+        out = self.v(ALL_OK + CLEAN)
         self.assertEqual(out["check"], "vram_reload")
         self.assertIs(out["passed"], True)
         self.assertIsNone(out["failed_step"])
@@ -84,7 +127,7 @@ class VerdictTests(unittest.TestCase):
 
     def test_any_hit_fails(self):
         for key in ("inload", "rmmod", "unbind"):
-            hits = [h if not h.startswith(key) else key + "_hits=1" for h in ZERO_HITS]
+            hits = [h if not h.startswith(key) else key + "_hits=1" for h in CLEAN]
             out = self.v(ALL_OK + hits)
             self.assertIs(out["passed"], False, key)
             self.assertEqual(out[key + "_hits"], 1)
@@ -95,7 +138,7 @@ class VerdictTests(unittest.TestCase):
             steps[i] = step.split("=")[0] + "=124"
             for later in range(i + 1, len(steps)):
                 steps[later] = steps[later].split("=")[0] + "=255"
-            out = self.v(steps + ZERO_HITS)
+            out = self.v(steps + CLEAN)
             self.assertIs(out["passed"], False, step)
             self.assertEqual(out["failed_step"], step.split("=")[0])
             self.assertEqual(out["steps"][step.split("=")[0]], 124)
@@ -110,14 +153,28 @@ class VerdictTests(unittest.TestCase):
     def test_garbage_rc_or_hits_fail(self):
         steps = list(ALL_OK)
         steps[3] = "fill_rmmod=x"
-        self.assertIs(self.v(steps + ZERO_HITS)["passed"], False)
+        self.assertIs(self.v(steps + CLEAN)["passed"], False)
         self.assertIs(self.v(ALL_OK + ["inload_hits=-1", "rmmod_hits=0", "unbind_hits=0"])["passed"], False)
 
     def test_no_steps_fails(self):
-        self.assertIs(self.v(ZERO_HITS)["passed"], False)
+        self.assertIs(self.v(CLEAN)["passed"], False)
+
+    def test_srcversion_mismatch_or_unknown_fails(self):
+        hits = CLEAN[:3]
+        for ko, loaded in (("5C0FFEE", "BADBEEF"), ("unknown", "unknown"), ("", ""), ("5C0FFEE", "")):
+            out = self.v(ALL_OK + hits + ["ko_srcversion=" + ko, "loaded_srcversion=" + loaded])
+            self.assertIs(out["passed"], False, (ko, loaded))
+            self.assertIs(out["srcversion_match"], False)
+            self.assertEqual(out["failed_step"], "srcversion")
+        self.assertIs(self.v(ALL_OK + hits)["passed"], False)
+        self.assertIs(self.v(ALL_OK + CLEAN)["srcversion_match"], True)
+
+    def test_a_failed_step_is_named_before_srcversion(self):
+        steps = ["bind=1" if s == "bind=0" else s for s in ALL_OK]
+        self.assertEqual(self.v(steps + CLEAN[:3])["failed_step"], "bind")
 
     def test_cli_prints_one_json_line(self):
-        r = subprocess.run([sys.executable, str(HERE / "vram_pattern.py"), "verdict", *ALL_OK, *ZERO_HITS],
+        r = subprocess.run([sys.executable, str(HERE / "vram_pattern.py"), "verdict", *ALL_OK, *CLEAN],
                            capture_output=True, text=True, timeout=60)
         self.assertEqual(r.returncode, 0, r.stderr)
         lines = r.stdout.strip().splitlines()
@@ -134,11 +191,21 @@ if cmd == "verdict":
     sys.exit(vram_pattern.main(sys.argv[1:]))
 log = os.environ["STUB_LOG"]
 with open(log, "a") as f:
-    f.write(cmd + "\n")
+    f.write(" ".join(sys.argv[1:]) + "\n")
 with open(log) as f:
-    n = sum(1 for line in f if line.strip() == cmd)
-answers = os.environ.get("STUB_" + cmd.upper(), "").split(",")
-a = answers[n - 1] if n <= len(answers) and answers[n - 1] else "0"
+    n = sum(1 for line in f if line.split()[:1] == [cmd])
+
+
+def nth(key):
+    answers = os.environ.get(key, "").split(",")
+    return answers[n - 1] if n <= len(answers) and answers[n - 1] else None
+
+
+# The first open after a load arms the scrubber, which logs the heap zero.
+if cmd in ("scan", "big") and nth("STUB_QUEUE_" + cmd.upper()) != "0":
+    with open(os.environ["STUB_DMESG"], "a") as f:
+        f.write(os.environ["STUB_HZ_LINE"] + "\n")
+a = nth("STUB_" + cmd.upper()) or "0"
 if a == "fail":
     print(json.dumps({"error": "stub"}))
     sys.exit(3)
@@ -147,6 +214,9 @@ if cmd == "scan":
 else:
     print(json.dumps({"filled": 1}))
 '''
+
+HZ_LINE = ("[   12.345678] nvidia_rs 0000:01:00.0: ga10x: CE scrubber: client heap zero queued, allocs wait "
+           "for its chunks (bytes, chunks, last seq, base) 17fe00000 60 60 200000")
 
 STUB_TOOL = '''#!/bin/sh
 echo "$(basename "$0") $*" >> "$STUB_LOG"
@@ -183,6 +253,20 @@ class ShellTests(unittest.TestCase):
         (self.tmp / "helper.py").write_text(STUB_HELPER)
         self.log = self.tmp / "calls.log"
         self.log.write_text("")
+        (params.parent / "srcversion").write_text("5C0FFEE\n")
+        self.tool("modinfo", '[ "$1 $2" = "-F srcversion" ] && echo 5C0FFEE\n')
+        self.dmesg = self.tmp / "dmesg.txt"
+        self.dmesg.write_text(HZ_LINE + "\n")
+        self.tool("dmesg", '[ "$1" = -n ] && exit 0\ncat "$STUB_DMESG"\n')
+        self.pcidev = self.tmp / "pcidev"
+        self.pcidev.mkdir()
+        (self.pcidev / "enable").write_text("")
+        (self.tmp / "uptime").write_text("123.45 99.0\n")
+
+    def tool(self, name, body):
+        path = self.tmp / "bin" / name
+        path.write_text("#!/bin/sh\n" + body, newline="\n")
+        path.chmod(0o755)
 
     def tearDown(self):
         shutil.rmtree(self.tmp, ignore_errors=True)
@@ -195,7 +279,10 @@ class ShellTests(unittest.TestCase):
             "RELOAD_INSMOD": p(self.tmp / "bin/insmod"), "RELOAD_RMMOD": p(self.tmp / "bin/rmmod"),
             "RELOAD_HELPER": p(self.tmp / "helper.py"), "RELOAD_PY": p(sys.executable),
             "RELOAD_LAUNCH": "0", "RELOAD_TMP": p(self.tmp / "work"), "RELOAD_KO": "/fake/nvidia_rs.ko",
-            "REAL_HELPER_DIR": str(HERE), "STUB_LOG": str(self.log),
+            "RELOAD_MODINFO": p(self.tmp / "bin/modinfo"), "RELOAD_DMESG": p(self.tmp / "bin/dmesg"),
+            "RELOAD_UPTIME": p(self.tmp / "uptime"), "RELOAD_PCIDEV": p(self.pcidev),
+            "REAL_HELPER_DIR": str(HERE), "STUB_LOG": str(self.log), "STUB_DMESG": str(self.dmesg),
+            "STUB_HZ_LINE": HZ_LINE,
         })
         env.update(env_extra)
         t0 = time.monotonic()
@@ -211,15 +298,67 @@ class ShellTests(unittest.TestCase):
     def test_clean_run_passes_and_runs_every_phase(self):
         out, text, _ = self.run_script()
         self.assertIs(out["passed"], True, text)
+        self.assertIs(out["srcversion_match"], True)
         self.assertEqual(self.calls().count("fill"), 3)
         self.assertEqual(self.calls().count("scan"), 3)
         log = self.log.read_text()
-        self.assertIn("insmod /fake/nvidia_rs.ko pci_target=0000:01:00.0 runtime_engines=1 gsp_abi=580 "
-                      "driver_version=580.178.04", log)
+        self.assertEqual(log.count("insmod /fake/nvidia_rs.ko pci_target=0000:01:00.0 runtime_engines=1 "
+                                   "gsp_abi=580 driver_version=580.178.04"), 2, log)
         self.assertIn("rmmod nvidia_rs", log)
         drv = self.tmp / "sys/bus/pci/drivers/nvidia_rs"
         self.assertEqual((drv / "unbind").read_text().strip(), "0000:01:00.0")
         self.assertEqual((drv / "bind").read_text().strip(), "0000:01:00.0")
+
+    def test_foreign_write_targets_the_heap_base_between_unbind_and_rescan(self):
+        out, text, _ = self.run_script()
+        self.assertIs(out["passed"], True, text)
+        lines = self.log.read_text().splitlines()
+        want = f"pramin {self.pcidev.as_posix()}/resource0 0x200000 {8 * 256 + 64} 8"
+        self.assertIn(want, lines)
+        at = lines.index(want)
+        self.assertEqual(lines[at - 1].split()[0], "fill")
+        self.assertEqual(lines[at + 1].split()[0], "scan")
+        self.assertEqual((self.pcidev / "enable").read_text().strip(), "0")
+
+    def test_failed_foreign_write_fails_but_the_bind_still_runs(self):
+        out, _, _ = self.run_script(STUB_PRAMIN="fail")
+        self.assertIs(out["passed"], False)
+        self.assertEqual(out["failed_step"], "foreign_write")
+        self.assertEqual(out["steps"]["scan_unbind"], 0)
+        self.assertEqual(out["unbind_hits"], 0)
+
+    def test_foreign_write_needs_the_heap_base(self):
+        self.dmesg.write_text("")
+        out, text, _ = self.run_script(STUB_QUEUE_SCAN="0,0,0")
+        self.assertIs(out["passed"], False)
+        self.assertEqual(out["failed_step"], "foreign_write")
+        self.assertNotIn("pramin", self.calls())
+        self.assertIn("heap base unknown", text)
+
+    def test_rebind_without_a_new_heap_zero_fails(self):
+        out, text, _ = self.run_script(STUB_QUEUE_SCAN="1,1,0")
+        self.assertIs(out["passed"], False, text)
+        self.assertEqual(out["failed_step"], "heap_zero_again")
+        self.assertEqual(out["unbind_hits"], 0)
+
+    def test_heap_zero_lines_are_logged(self):
+        _, text, _ = self.run_script()
+        for when, count in (("after_insmod", 3), ("after_bind", 4), ("after_big", 5)):
+            self.assertIn(f"RELOAD_LOG heap_zero {when} count={count} line={HZ_LINE}", text)
+
+    def test_big_alloc_runs_right_after_its_own_reload(self):
+        out, _, _ = self.run_script(RELOAD_BIG_PCT="85")
+        self.assertEqual(out["steps"]["big"], 0)
+        lines = self.log.read_text().splitlines()
+        self.assertEqual([ln.split()[0] for ln in lines[-3:]], ["rmmod", "insmod", "big"])
+        self.assertEqual(lines[-1], "big 85 123.45")
+
+    def test_srcversion_mismatch_fails(self):
+        self.tool("modinfo", "echo BADBEEF\n")
+        out, text, _ = self.run_script()
+        self.assertIs(out["passed"], False)
+        self.assertEqual(out["failed_step"], "srcversion")
+        self.assertIn("RELOAD_LOG loaded after_insmod srcversion=5C0FFEE", text)
 
     def test_stale_words_after_each_reload_kind_fail(self):
         for i, key in enumerate(("inload", "rmmod", "unbind")):
@@ -250,6 +389,7 @@ class ShellTests(unittest.TestCase):
         self.assertIs(out["passed"], False)
         self.assertEqual(out["failed_step"], "params")
         self.assertNotIn("rmmod", self.calls())
+        self.assertEqual(out["steps"]["rmmod_big"], 255)
 
     def test_failed_bind_fails(self):
         bind = self.tmp / "sys/bus/pci/drivers/nvidia_rs/bind"

@@ -3450,6 +3450,7 @@ pub unsafe extern "C" fn nv_rs_rmapi_gpu_remove(
             if ga10x_scrub_armed(gpu_id) {
                 ga10x_disarm_scrub(gpu_id);
             }
+            (*node).classes.memory.forget_heap_zeroed(gpu_id);
             // A later GPU at this BDF must not inherit a hold. While DMA is
             // quarantined the CE may still write, so the hold stays.
             if !crate::ga10x::dma_quarantined(gpu_id) {

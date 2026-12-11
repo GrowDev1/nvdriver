@@ -1110,6 +1110,49 @@ fn rev10_heap_zero_runs_once_per_load() {
     assert_eq!(engine.submitted.len(), 1);
 }
 
+/// HIGH-1: unbind (waited teardown, then `nv_rs_rmapi_gpu_remove`), another driver writes
+/// VRAM, bind again at the same BDF in the same load. The new card has the same id. Its
+/// first arm must queue the heap zero again; before that, a grant is Fallback.
+#[test]
+fn rev11_rebind_zeroes_the_heap_again() {
+    let mut table = memory::Table::new();
+    let mut engine = Scripted::live();
+    assert!(rev10_boot(&mut table, &mut engine));
+    engine.sem = 1;
+    rev6_rearm_teardown(&mut table, &mut engine, Some(1));
+    table.forget_heap_zeroed(7);
+    assert!(!table.heap_zeroed(7));
+    assert!(!table.scrub_closed(7));
+    // The new Ga10xGpu: a new channel, seqs restart.
+    let mut engine = Scripted::live();
+    assert!(channel::prepare_dropped_boot(&mut table, 7, &mut |b, l| {
+        engine.video_scrub_sync_zero(7, b, l) == status::OK
+    }));
+    assert!(table.arm_scrub(7));
+    let g = grant(&mut table, &mut engine).unwrap();
+    assert!(
+        matches!(g, memory::ScrubGrant::Fallback(_)),
+        "rebound card granted {g:?} before its heap zero"
+    );
+    assert!(heap_zero(&mut table, &mut engine));
+    assert_eq!(engine.submitted, [(0, 4 * PAGE_64K, 1)]);
+    let g = grant(&mut table, &mut engine).unwrap();
+    assert_clean_at(g, 0);
+    assert_eq!(engine.waits, [1]);
+    rev7_assert_no_dirty_clean(&mut table, &mut engine, &[PAGE_64K, 3 * PAGE_64K]);
+}
+
+/// Forgetting one gpu keeps another gpu's heap zero.
+#[test]
+fn rev11_forget_heap_zeroed_keeps_other_gpus() {
+    let mut table: memory::Table = memory::Table::new();
+    assert!(table.note_heap_zeroed(7));
+    assert!(table.note_heap_zeroed(9));
+    table.forget_heap_zeroed(7);
+    assert!(!table.heap_zeroed(7));
+    assert!(table.heap_zeroed(9));
+}
+
 /// A submit that fails closes the gpu. Grants stay Fallback for the load.
 #[test]
 fn rev10_failed_heap_zero_closes_and_falls_back() {

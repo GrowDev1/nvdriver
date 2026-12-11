@@ -2501,14 +2501,17 @@ fn boot_zero_heap(gpu_id: u32, g: &mut Ga10xGpu, base: u64, last: u64) -> bool {
     queued
 }
 
-/// Arms scrub-on-free, then queues the zero of the free client heap once per load.
+/// Arms scrub-on-free, then queues the zero of the free client heap once per load and
+/// once per PCI bind.
 /// Runs under the RM node lock.
 ///
 /// Open 580.178.04 registers that region with `memmgrEccScrubInProgress`, and the wired
 /// stub returns false (`g_mem_mgr_nvoc.h`). The CE scrubber is constructed afterwards
 /// and used when pages are freed (`mem_mgr_scrub_gp100.c`). Stock does not zero at load.
-/// This driver does, once per load, because a new RM node table cannot tell which free
-/// frames an earlier load or driver left dirty. The zero runs on the first async CE
+/// This driver does, once per load and again after a PCI remove (`nv_rs_rmapi_gpu_remove`
+/// forgets the zero), because a new RM node table cannot tell which free frames an
+/// earlier load or driver left dirty, and an unbound card may be written by another
+/// driver. A suspend keeps the card bound and does not zero again. The zero runs on the first async CE
 /// (COPY4, engine 0xd), which is also the H2D engine, so the first userspace copies
 /// share it until it finishes. `base` and `last` are the client heap.
 #[inline(never)]

@@ -2682,7 +2682,8 @@ pub struct Table<A: RmAlloc = DefaultAlloc> {
     scrub_dropped: DynVec<u32, A>,
     /// This load queued a zero of every free frame of the gpu's client heap. Until then
     /// an armed gpu grants Fallback: a new table has no record of what an earlier load,
-    /// another driver, or a never-armed gpu left in VRAM.
+    /// another driver, or a never-armed gpu left in VRAM. Removing the gpu clears its
+    /// entry ([`Self::forget_heap_zeroed`]).
     scrub_heap_zeroed: DynVec<u32, A>,
     /// `scrub_closed` could not record another gpu. Every later arm fails closed.
     scrub_close_overflow: bool,
@@ -3297,7 +3298,8 @@ impl<A: RmAlloc> Table<A> {
         Self::without_gpu(&mut self.scrub_dropped, gpu);
     }
 
-    /// This load queued the zero of `gpu`'s free client heap ([`super::channel::zero_client_heap`]).
+    /// This load queued the zero of `gpu`'s free client heap ([`super::channel::zero_client_heap`])
+    /// and `gpu` has not been removed since.
     pub fn heap_zeroed(&self, gpu: u32) -> bool {
         self.scrub_heap_zeroed.iter().any(|id| *id == gpu)
     }
@@ -3308,6 +3310,13 @@ impl<A: RmAlloc> Table<A> {
             return true;
         }
         self.scrub_heap_zeroed.len() < 32 && self.scrub_heap_zeroed.try_push(gpu)
+    }
+
+    /// `gpu` left the node. A card bound again at its BDF has the same id, and another
+    /// driver or a passthrough guest may have written its VRAM meanwhile, so its first
+    /// arm must queue the heap zero again.
+    pub fn forget_heap_zeroed(&mut self, gpu: u32) {
+        Self::without_gpu(&mut self.scrub_heap_zeroed, gpu);
     }
 
     /// The first run of `heap` at or above `from` that no `gpu` video object occupies.

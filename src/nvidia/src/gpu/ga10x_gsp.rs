@@ -4624,6 +4624,65 @@ mod tests {
         assert!(!before_chunks.contains("retire"));
     }
 
+    /// Byte offset of each needle in `body`, in order. Panics on a missing one.
+    fn glue_offsets<const N: usize>(body: &str, needles: [&str; N]) -> [usize; N] {
+        needles.map(|n| body.find(n).unwrap_or_else(|| panic!("missing {n}")))
+    }
+
+    /// The first arm of a load: a fresh `Ga10xGpu` over a table that is still armed
+    /// stops first; then parked frees are zeroed, the CE comes up, the gpu is armed, and
+    /// only then is the heap zero queued. A failed arm or zero disarms.
+    #[test]
+    fn client_heap_scrub_order() {
+        let src = include_str!("../../kernel/ga10x.rs");
+        let body = src
+            .split_once("fn start_client_heap_scrub(")
+            .unwrap()
+            .1
+            .split_once("\n}\n")
+            .unwrap()
+            .0;
+        let at = glue_offsets(
+            body,
+            [
+                "ga10x_scrub::is_fresh(g)",
+                "boot_dropped_spans(gpu_id, g)",
+                "ga10x_scrub::activate(g)",
+                "ga10x_arm_scrub(gpu_id)",
+                "boot_zero_heap(gpu_id, g, base, last)",
+            ],
+        );
+        assert!(at.windows(2).all(|w| w[0] < w[1]), "{at:?}");
+        let tail = &body[at[4]..];
+        assert!(tail.contains("ga10x_disarm_scrub(gpu_id)"));
+    }
+
+    /// PCI remove ends the `Ga10xGpu`, then forgets this load's heap zero before the
+    /// gpu leaves the node, so a card bound again at the BDF zeros its heap again.
+    #[test]
+    fn gpu_remove_forgets_heap_zero() {
+        let src = include_str!("../../kernel/rmapi_node.rs");
+        let body = src
+            .split_once("fn nv_rs_rmapi_gpu_remove(")
+            .unwrap()
+            .1
+            .split_once("\n}\n")
+            .unwrap()
+            .0;
+        let at = glue_offsets(
+            body,
+            [
+                "ga10x::end(gpu_id, true)",
+                "memory.forget_heap_zeroed(gpu_id)",
+                "gpus.remove(gpu_id)",
+            ],
+        );
+        assert!(at.windows(2).all(|w| w[0] < w[1]), "{at:?}");
+        let forget = &body[..at[1]];
+        let line = forget.rsplit_once('\n').unwrap().1;
+        assert!(!line.contains("//"), "the forget is commented out");
+    }
+
     /// The poll itself drains. A drain only above `poll_sleep` does not count.
     #[test]
     fn wait_seq_drains_msgq_inside_the_poll() {
