@@ -46,6 +46,15 @@ unsafe extern "C" {
     fn nv_rs_mig_cap_release_client(client: u32);
     #[cfg(not(test))]
     fn nv_rs_mig_cap_release_object(client: u32, object: u32);
+    #[cfg(not(test))]
+    fn nv_rs_mig_gi_cap_set(gpu: u32, gi: u32, present: u32);
+    #[cfg(not(test))]
+    fn nv_rs_mig_ci_cap_set(gpu: u32, gi: u32, ci: u32, present: u32);
+    /// nvidia-caps minor, `0xffffffff` if the chrdev is absent, `0xfffffffe` if the fd is not one.
+    #[cfg(not(test))]
+    fn nv_rs_mig_cap_fd_minor(cap_descriptor: u64) -> u32;
+    #[cfg(not(test))]
+    fn nv_rs_unpriv_profiling() -> bool;
     fn nv_rs_rmapi_os_page_dma(gpu_id: u32, token: u64, page_index: u64, dma: *mut u64) -> u32;
     fn nv_rs_rmapi_os_kernel_address(token: u64) -> u64;
     fn nv_rs_rusd_schedule(ms: u32);
@@ -1074,12 +1083,272 @@ fn mig_gi_slots() -> &'static mut [nv_rs_core::rmapi::status::MigGi; 8] {
     unsafe { &mut *core::ptr::addr_of_mut!(MIG_GI) }
 }
 
+/// One `0xc637` so a later CI create knows which GI access file to extend.
+/// ponytail: 32 subscriptions. The GI table above is still one GPU.
+#[derive(Clone, Copy)]
+struct MigSub {
+    used: bool,
+    client: u32,
+    object: u32,
+    gpu: u32,
+    swizz: u32,
+}
+
+static mut MIG_SUB: [MigSub; 32] = [MigSub {
+    used: false,
+    client: 0,
+    object: 0,
+    gpu: 0,
+    swizz: 0,
+}; 32];
+
+/// Bit `ci` set once `0xc6370101` created that exec partition. Indexed by swizzId.
+static mut MIG_CI_LIVE: [u8; 15] = [0; 15];
+
+fn mig_sub_slots() -> &'static mut [MigSub; 32] {
+    unsafe { &mut *core::ptr::addr_of_mut!(MIG_SUB) }
+}
+
+fn mig_ci_live() -> &'static mut [u8; 15] {
+    unsafe { &mut *core::ptr::addr_of_mut!(MIG_CI_LIVE) }
+}
+
+fn mig_gi_cap_publish(gpu: u32, gi: u32, present: u32) {
+    #[cfg(not(test))]
+    unsafe {
+        nv_rs_mig_gi_cap_set(gpu, gi, present);
+    }
+    #[cfg(test)]
+    {
+        let _ = (gpu, gi, present);
+    }
+}
+
+fn mig_ci_cap_publish(gpu: u32, gi: u32, ci: u32, present: u32) {
+    #[cfg(not(test))]
+    unsafe {
+        nv_rs_mig_ci_cap_set(gpu, gi, ci, present);
+    }
+    #[cfg(test)]
+    {
+        let _ = (gpu, gi, ci, present);
+    }
+}
+
+fn mig_cap_fd_minor(cap: u64) -> u32 {
+    #[cfg(not(test))]
+    unsafe {
+        nv_rs_mig_cap_fd_minor(cap)
+    }
+    #[cfg(test)]
+    {
+        let _ = cap;
+        nv_rs_core::rmapi::status::MIG_CAP_FD_ABSENT
+    }
+}
+
+fn mig_unpriv_profiling() -> bool {
+    #[cfg(not(test))]
+    unsafe {
+        nv_rs_unpriv_profiling()
+    }
+    #[cfg(test)]
+    {
+        false
+    }
+}
+
+fn mig_sub_remember(client: u32, object: u32, gpu: u32, swizz: u32) {
+    let slots = mig_sub_slots();
+    let mut free = None;
+    let mut i = 0;
+    while i < slots.len() {
+        if slots[i].used && slots[i].client == client && slots[i].object == object {
+            slots[i].gpu = gpu;
+            slots[i].swizz = swizz;
+            return;
+        }
+        if !slots[i].used && free.is_none() {
+            free = Some(i);
+        }
+        i += 1;
+    }
+    if let Some(i) = free {
+        slots[i] = MigSub {
+            used: true,
+            client,
+            object,
+            gpu,
+            swizz,
+        };
+    }
+}
+
+fn mig_sub_find(client: u32, object: u32) -> Option<(u32, u32)> {
+    let slots = mig_sub_slots();
+    let mut i = 0;
+    while i < slots.len() {
+        if slots[i].used && slots[i].client == client && slots[i].object == object {
+            return Some((slots[i].gpu, slots[i].swizz));
+        }
+        i += 1;
+    }
+    None
+}
+
+fn mig_sub_drop_object(client: u32, object: u32) {
+    let slots = mig_sub_slots();
+    let mut i = 0;
+    while i < slots.len() {
+        if slots[i].used && slots[i].client == client && slots[i].object == object {
+            slots[i].used = false;
+        }
+        i += 1;
+    }
+}
+
+fn mig_sub_drop_client(client: u32) {
+    let slots = mig_sub_slots();
+    let mut i = 0;
+    while i < slots.len() {
+        if slots[i].used && slots[i].client == client {
+            slots[i].used = false;
+        }
+        i += 1;
+    }
+}
+
+fn mig_ci_set_live(swizz: u32, ci: u32, live: bool) {
+    if swizz >= 15 || ci >= 8 {
+        return;
+    }
+    let row = &mut mig_ci_live()[swizz as usize];
+    if live {
+        *row |= 1u8 << ci;
+    } else {
+        *row &= !(1u8 << ci);
+    }
+}
+
+fn mig_ci_is_live(swizz: u32, ci: u32) -> bool {
+    if swizz >= 15 || ci >= 8 {
+        return false;
+    }
+    mig_ci_live()[swizz as usize] & (1u8 << ci) != 0
+}
+
+fn mig_drop_gi_caps(gpu: u32, swizz: u32) {
+    mig_gi_cap_publish(gpu, swizz, 0);
+    if swizz < 15 {
+        mig_ci_live()[swizz as usize] = 0;
+    }
+}
+
+/// `0xc6370101` / `0xc6370102` succeeded. Create or remove the CI access file.
+fn mig_publish_exec_caps(client: u32, object: u32, cmd: u32, params: &[u8]) {
+    let Some((gpu, swizz)) = mig_sub_find(client, object) else {
+        return;
+    };
+    if cmd == 0xc637_0101 {
+        let (query, count, ids) = nv_rs_core::rmapi::status::mig_ci_create_ids(params);
+        if query {
+            return;
+        }
+        let mut i = 0usize;
+        while i < count as usize {
+            let ci = ids[i];
+            mig_ci_set_live(swizz, ci, true);
+            mig_ci_cap_publish(gpu, swizz, ci, 1);
+            let minor =
+                nv_rs_core::rmapi::status::mig_ci_access_minor(gpu, swizz, ci).unwrap_or(0xffff);
+            hw_note(
+                b"mig ci cap (swizz, ci, minor, present)\0",
+                swizz,
+                ci,
+                minor,
+                1,
+            );
+            i += 1;
+        }
+    } else if cmd == 0xc637_0102 {
+        let (count, ids) = nv_rs_core::rmapi::status::mig_ci_delete_ids(params);
+        let mut i = 0usize;
+        while i < count as usize {
+            let ci = ids[i];
+            mig_ci_set_live(swizz, ci, false);
+            mig_ci_cap_publish(gpu, swizz, ci, 0);
+            let minor =
+                nv_rs_core::rmapi::status::mig_ci_access_minor(gpu, swizz, ci).unwrap_or(0xffff);
+            hw_note(
+                b"mig ci cap (swizz, ci, minor, present)\0",
+                swizz,
+                ci,
+                minor,
+                0,
+            );
+            i += 1;
+        }
+    }
+}
+
+/// Stock `gisubscriptionConstruct` / `cisubscriptionConstruct`: a user client
+/// must pass the GI or CI access fd. The kernel client skips that fd check.
+/// A missing caps chrdev is not-supported and is allowed. A wrong fd is
+/// [`INSUFFICIENT_PERMISSIONS`] and is not sent to GSP.
+fn mig_subscription_gate(
+    class: u32,
+    client: u32,
+    parent: u32,
+    gpu: u32,
+    kernel_client: u32,
+    params: &[u8],
+) -> u32 {
+    use nv_rs_core::rmapi::status::{
+        mig_ci_subscription_status, mig_gi_subscription_status, mig_sub_cap, mig_sub_swizz,
+        INVALID_OBJECT_PARENT, INVALID_PARAM_STRUCT, MIG_CAP_FD_ABSENT,
+    };
+    let Some(cap) = mig_sub_cap(params) else {
+        return INVALID_PARAM_STRUCT.0;
+    };
+    let Some(id) = mig_sub_swizz(params) else {
+        return INVALID_PARAM_STRUCT.0;
+    };
+    let kernel = kernel_client != 0 && client == kernel_client;
+    let probed = if kernel {
+        MIG_CAP_FD_ABSENT
+    } else {
+        mig_cap_fd_minor(cap)
+    };
+    let admin = kernel || unsafe { nv_rs_os_capable_admin() };
+    if class == 0xc637 {
+        let in_use = id <= 14
+            && nv_rs_core::rmapi::status::mig_gi_access_minor(gpu, id).is_some()
+            && mig_gi_slots().iter().any(|s| s.used && s.swizz == id);
+        return mig_gi_subscription_status(
+            gpu,
+            id,
+            in_use,
+            probed,
+            admin,
+            mig_unpriv_profiling(),
+        );
+    }
+    if class == 0xc638 {
+        let Some((pgpu, swizz)) = mig_sub_find(client, parent) else {
+            return INVALID_OBJECT_PARENT.0;
+        };
+        return mig_ci_subscription_status(pgpu, swizz, id, mig_ci_is_live(swizz, id), probed);
+    }
+    nv_rs_core::rmapi::status::OK.0
+}
+
 /// Reissue SET / GET / CONFIGURE as the internal MIGMGR command on the kernel
 /// client. SET records swizzId and the memory span. GET fills a zero memSize
 /// and applies the bGetAll admin check to the reply.
 #[inline(never)]
 fn mig_partitions_on_kernel_client(
     g: &mut Ga10xGpu,
+    gpu: u32,
     client: u32,
     cmd: u32,
     params: &mut [u8],
@@ -1175,6 +1444,22 @@ fn mig_partitions_on_kernel_client(
                     n.flag,
                     fb_bytes as u32,
                     (fb_bytes >> 32) as u32,
+                );
+            }
+            if n.swizz <= 14 {
+                let minor = nv_rs_core::rmapi::status::mig_gi_access_minor(gpu, n.swizz)
+                    .unwrap_or(0xffff);
+                if n.valid == 1 {
+                    mig_gi_cap_publish(gpu, n.swizz, 1);
+                } else {
+                    mig_drop_gi_caps(gpu, n.swizz);
+                }
+                hw_note(
+                    b"mig gi cap (gpu, swizz, minor, present)\0",
+                    gpu,
+                    n.swizz,
+                    minor,
+                    n.valid,
                 );
             }
         }
@@ -2368,7 +2653,7 @@ pub(crate) fn pre(
     // internal MIGMGR command on the kernel client instead. SET and CONFIGURE still require
     // admin or a live MIG config session at this call. GET does not; the global-list check
     // is applied to the reply. Resending the public command is still 0x1b.
-    r = mig_partitions_on_kernel_client(g, client, cmd, params, r);
+    r = mig_partitions_on_kernel_client(g, m.gpu, client, cmd, params, r);
     if nv_rs_core::rmapi::status::mig_subscription_privileged(cmd) {
         let st = match r {
             Ok((s, _)) => s,
@@ -2423,6 +2708,25 @@ pub(crate) fn pre(
             return Some(0);
         }
     };
+    if cmd == nv_rs_core::rmapi::status::CMD_GPU_DESCRIBE_PARTITIONS && copied_back {
+        let (fb_lo, fb_bytes) = mig_fb(g);
+        let n = nv_rs_core::rmapi::status::mig_describe_fill_memory(params, fb_lo, fb_bytes);
+        let mem = if params.len() >= 72 {
+            u64::from(rd(params, 64)) | (u64::from(rd(params, 68)) << 32)
+        } else {
+            0
+        };
+        hw_note(
+            b"mig describe (count, mem_lo, mem_hi, fb_bytes)\0",
+            n,
+            mem as u32,
+            (mem >> 32) as u32,
+            fb_bytes as u32,
+        );
+    }
+    if copied_back && matches!(r, Ok((0, _))) {
+        mig_publish_exec_caps(client, object, cmd, params);
+    }
     // the hwmon parsers read 580.178.04 reply layouts (0x2080a613 grew from 16916 to 79936 bytes in 615): in 615
     // mode the replies go to the caller untouched and nothing is mirrored into hwmon
     let mirror_hwmon = copied_back && !g.gmc();
@@ -3245,9 +3549,11 @@ pub(crate) fn post(
             let (root, parent, object) = (rd(top, 0), rd(top, 4), rd(top, 8));
             if object == root {
                 release_mig_config_client(root);
+                mig_sub_drop_client(root);
                 free_client(&mut node.gpu_nice, root);
             } else {
                 release_mig_config_object(root, object);
+                mig_sub_drop_object(root, object);
                 // Cancel any queued or in-flight `0x78`/`0x7e` callbacks for this object before
                 // returning to the caller.
                 purge_deferred_kcbs(root, object);
@@ -5418,6 +5724,26 @@ fn post_alloc(
             };
             let g = ga10x::get(par.gpu)?;
             let len = params.len().min(16);
+            let gate = mig_subscription_gate(
+                class,
+                client,
+                parent,
+                par.gpu,
+                g.mem.info.client,
+                &params[..len],
+            );
+            let id = nv_rs_core::rmapi::status::mig_sub_swizz(&params[..len]).unwrap_or(0);
+            let cap = nv_rs_core::rmapi::status::mig_sub_cap(&params[..len]).unwrap_or(0);
+            hw_note(
+                b"mig subscription cap (class, id, minor, st)\0",
+                class,
+                id,
+                mig_cap_fd_minor(cap),
+                gate,
+            );
+            if nv_rs_core::rmapi::status::mig_subscription_cap_refused(gate) {
+                return Some(gate);
+            }
             let p = scratch(len);
             fw::copy(p, &params[..len]);
             let r = g.rm_alloc(client, parent, object, class, p);
@@ -5433,6 +5759,9 @@ fn post_alloc(
                 return Some(st);
             }
             fw::copy(&mut params[..len], p);
+            if class == 0xc637 && id <= 14 {
+                mig_sub_remember(client, object, par.gpu, id);
+            }
             Some(record(g, mirror(par.gpu)).err().unwrap_or(0))
         }
         // pure GSP-side objects below a mirrored device / subdevice / display:

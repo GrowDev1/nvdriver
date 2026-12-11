@@ -1054,6 +1054,9 @@ u32 nv_rs_mig_cap_acquire(u32 client, u32 object, u64 cap_descriptor);
 void nv_rs_mig_cap_facts(u32 client, u8 *has_session, u8 *dup_open);
 void nv_rs_mig_cap_release_client(u32 client);
 void nv_rs_mig_cap_release_object(u32 client, u32 object);
+void nv_rs_mig_gi_cap_set(u32 gpu, u32 gi, u32 present);
+void nv_rs_mig_ci_cap_set(u32 gpu, u32 gi, u32 ci, u32 present);
+u32 nv_rs_mig_cap_fd_minor(u64 cap_descriptor);
 
 #ifdef CONFIG_PROC_FS
 #ifndef NV_RS_PCI_TEST_EDU
@@ -2088,6 +2091,125 @@ void nv_rs_mig_cap_release_object(u32 client, u32 object)
             nv_rs_mig_sessions[i].object == object)
             nv_rs_mig_session_clear(&nv_rs_mig_sessions[i]);
 }
+
+/* gi/ci access files. Stock creates them when the instance exists and removes
+ * them with it. Minors match mig-minors. The proc file is world-readable; the
+ * DeviceFileMode line stays 256 (0400), same as mig/config. */
+static struct proc_dir_entry *nv_rs_mig_gpu_dir[NV_RS_CAP_MIG_MAX_GPUS];
+static struct proc_dir_entry *nv_rs_gi_dir[NV_RS_CAP_MIG_MAX_GPUS][NV_RS_CAP_MIG_MAX_GIS];
+static struct proc_dir_entry *nv_rs_gi_access[NV_RS_CAP_MIG_MAX_GPUS][NV_RS_CAP_MIG_MAX_GIS];
+static struct proc_dir_entry *nv_rs_ci_dir[NV_RS_CAP_MIG_MAX_GPUS][NV_RS_CAP_MIG_MAX_GIS][NV_RS_CAP_MIG_MAX_CIS];
+static struct proc_dir_entry *nv_rs_ci_access[NV_RS_CAP_MIG_MAX_GPUS][NV_RS_CAP_MIG_MAX_GIS][NV_RS_CAP_MIG_MAX_CIS];
+
+/* Same formula as mig_gi_access_minor. It stays here because the proc file's
+ * minor is stored when the file is created, and the Rust check is what the
+ * unit test runs without this module. */
+static unsigned int nv_rs_gi_access_minor(unsigned int gpu, unsigned int gi)
+{
+    return NV_RS_CAP_MINOR_MIG_GPU_BASE +
+           (gpu * NV_RS_CAP_MIG_MAX_GIS + gi) * (1u + NV_RS_CAP_MIG_MAX_CIS);
+}
+
+static void nv_rs_mig_caps_forget(unsigned int gpu)
+{
+    unsigned int gi, ci;
+
+    if (gpu >= NV_RS_CAP_MIG_MAX_GPUS)
+        return;
+    nv_rs_mig_gpu_dir[gpu] = NULL;
+    for (gi = 0; gi < NV_RS_CAP_MIG_MAX_GIS; gi++) {
+        nv_rs_gi_dir[gpu][gi] = NULL;
+        nv_rs_gi_access[gpu][gi] = NULL;
+        for (ci = 0; ci < NV_RS_CAP_MIG_MAX_CIS; ci++) {
+            nv_rs_ci_dir[gpu][gi][ci] = NULL;
+            nv_rs_ci_access[gpu][gi][ci] = NULL;
+        }
+    }
+}
+
+void nv_rs_mig_gi_cap_set(u32 gpu, u32 gi, u32 present)
+{
+    struct proc_dir_entry *mig;
+    char name[8];
+    unsigned int ci;
+
+    if (gpu >= NV_RS_CAP_MIG_MAX_GPUS || gi >= NV_RS_CAP_MIG_MAX_GIS)
+        return;
+    if (!present) {
+        if (nv_rs_gi_dir[gpu][gi])
+            proc_remove(nv_rs_gi_dir[gpu][gi]);
+        nv_rs_gi_dir[gpu][gi] = NULL;
+        nv_rs_gi_access[gpu][gi] = NULL;
+        for (ci = 0; ci < NV_RS_CAP_MIG_MAX_CIS; ci++) {
+            nv_rs_ci_dir[gpu][gi][ci] = NULL;
+            nv_rs_ci_access[gpu][gi][ci] = NULL;
+        }
+        return;
+    }
+    if (nv_rs_gi_access[gpu][gi])
+        return;
+    mig = nv_rs_mig_gpu_dir[gpu];
+    if (!mig)
+        return;
+    snprintf(name, sizeof(name), "gi%u", gi);
+    if (!nv_rs_gi_dir[gpu][gi])
+        nv_rs_gi_dir[gpu][gi] = proc_mkdir(name, mig);
+    if (!nv_rs_gi_dir[gpu][gi])
+        return;
+    nv_rs_gi_access[gpu][gi] = proc_create_single_data(
+        "access", 0444, nv_rs_gi_dir[gpu][gi], nv_rs_proc_cap_show,
+        (void *)(uintptr_t)nv_rs_gi_access_minor(gpu, gi));
+}
+
+void nv_rs_mig_ci_cap_set(u32 gpu, u32 gi, u32 ci, u32 present)
+{
+    char name[8];
+
+    if (gpu >= NV_RS_CAP_MIG_MAX_GPUS || gi >= NV_RS_CAP_MIG_MAX_GIS ||
+        ci >= NV_RS_CAP_MIG_MAX_CIS)
+        return;
+    if (!present) {
+        if (nv_rs_ci_dir[gpu][gi][ci])
+            proc_remove(nv_rs_ci_dir[gpu][gi][ci]);
+        nv_rs_ci_dir[gpu][gi][ci] = NULL;
+        nv_rs_ci_access[gpu][gi][ci] = NULL;
+        return;
+    }
+    if (nv_rs_ci_access[gpu][gi][ci] || !nv_rs_gi_dir[gpu][gi])
+        return;
+    snprintf(name, sizeof(name), "ci%u", ci);
+    if (!nv_rs_ci_dir[gpu][gi][ci])
+        nv_rs_ci_dir[gpu][gi][ci] = proc_mkdir(name, nv_rs_gi_dir[gpu][gi]);
+    if (!nv_rs_ci_dir[gpu][gi][ci])
+        return;
+    nv_rs_ci_access[gpu][gi][ci] = proc_create_single_data(
+        "access", 0444, nv_rs_ci_dir[gpu][gi][ci], nv_rs_proc_cap_show,
+        (void *)(uintptr_t)(nv_rs_gi_access_minor(gpu, gi) + 1u + ci));
+}
+
+/* Minor of an nvidia-caps fd. 0xffffffff: chrdev not registered.
+ * 0xfffffffe: not our caps device. Otherwise the minor. */
+u32 nv_rs_mig_cap_fd_minor(u64 cap_descriptor)
+{
+    struct file *file;
+    u32 minor;
+    int fd;
+
+    if (!nv_rs_caps_registered)
+        return 0xffffffffu;
+    if (cap_descriptor > 0x7fffffffu)
+        return 0xfffffffeu;
+    fd = (int)cap_descriptor;
+    file = fget(fd);
+    if (!file || file->f_op != &nv_rs_caps_fops) {
+        if (file)
+            fput(file);
+        return 0xfffffffeu;
+    }
+    minor = iminor(file_inode(file));
+    fput(file);
+    return minor;
+}
 #else
 static inline void nv_rs_proc_init(void) {}
 static inline void nv_rs_proc_exit(void) {}
@@ -2116,6 +2238,27 @@ void nv_rs_mig_cap_release_object(u32 client, u32 object)
 {
     (void)client;
     (void)object;
+}
+
+void nv_rs_mig_gi_cap_set(u32 gpu, u32 gi, u32 present)
+{
+    (void)gpu;
+    (void)gi;
+    (void)present;
+}
+
+void nv_rs_mig_ci_cap_set(u32 gpu, u32 gi, u32 ci, u32 present)
+{
+    (void)gpu;
+    (void)gi;
+    (void)ci;
+    (void)present;
+}
+
+u32 nv_rs_mig_cap_fd_minor(u64 cap_descriptor)
+{
+    (void)cap_descriptor;
+    return 0xffffffffu;
 }
 #endif
 
@@ -9420,8 +9563,9 @@ int nv_rs_rmapi_node_gpu_add_desc(const struct nv_rs_rmapi_gpu_desc *desc)
 
         snprintf(caps_name, sizeof(caps_name), "gpu%d", node->minor_index);
         node->caps_dir = proc_mkdir(caps_name, nv_rs_proc_caps);
-        if (node->caps_dir)
-            proc_mkdir("mig", node->caps_dir);
+        if (node->caps_dir && node->minor_index >= 0 &&
+            node->minor_index < (int)NV_RS_CAP_MIG_MAX_GPUS)
+            nv_rs_mig_gpu_dir[node->minor_index] = proc_mkdir("mig", node->caps_dir);
     }
 #endif
     return minor;
@@ -9654,8 +9798,11 @@ static void nv_rs_rmapi_node_gpu_remove_dev(u32 domain, u8 bus, u8 slot, struct 
             proc_remove(nv_rs_rmapi_gpu_nodes[minor].proc_dir);
             nv_rs_rmapi_gpu_nodes[minor].proc_dir = NULL;
         }
-        if (caps_dir)
+        if (caps_dir) {
+            if (minor >= 0 && minor < (int)NV_RS_CAP_MIG_MAX_GPUS)
+                nv_rs_mig_caps_forget((unsigned int)minor);
             proc_remove(caps_dir);
+        }
 #endif
         if (nv_rs_compat_gpu_registered && nv_rs_compat_class)
             device_destroy(nv_rs_compat_class, MKDEV(NV_RS_COMPAT_MAJOR, (unsigned int)minor));

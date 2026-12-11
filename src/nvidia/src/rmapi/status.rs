@@ -138,6 +138,44 @@ const MIG_GET_VALID: usize = 208;
 const MIG_GET_COUNT: usize = 1856;
 const MIG_GET_ALL: usize = 1860;
 
+/// `NV2080_CTRL_CMD_GPU_DESCRIBE_PARTITIONS`. Profile names (`MIG 1g.10gb`)
+/// come from each entry's `memorySize`, which stock sets to `rangeLength` of
+/// the CPU range for that flag's memory class.
+pub const CMD_GPU_DESCRIBE_PARTITIONS: u32 = 0x2080_0185;
+
+const MIG_DESC_BYTES: usize = 5768;
+const MIG_DESC_INFO: usize = 8;
+const MIG_DESC_ENTRY: usize = 64;
+const MIG_DESC_MEM: usize = 56;
+const MIG_DESC_MAX: usize = 90;
+
+/// nvidia-caps minor of `gpuN/mig/giM/access`. Stock assigns minor 0 to nvlink
+/// fabric-mgmt, 1 to mig/config, 2 to mig/monitor, then these: gpu 0..31, gi
+/// 0..14, the gi access file, then ci 0..7.
+pub const MIG_CAP_MINOR_BASE: u32 = 3;
+pub const MIG_CAP_GPUS: u32 = 32;
+pub const MIG_CAP_GIS: u32 = 15;
+pub const MIG_CAP_CIS: u32 = 8;
+
+/// `NVC637_DEVICE_PROFILING_SWIZZID`. No GI access file.
+pub const MIG_DEVICE_PROFILING_SWIZZ: u32 = 0xffff_fffe;
+
+/// `nv_rs_mig_cap_fd_minor` when the nvidia-caps chrdev is not registered.
+/// Stock's acquire returns `NV_ERR_NOT_SUPPORTED` and the subscription is allowed.
+pub const MIG_CAP_FD_ABSENT: u32 = 0xffff_ffff;
+/// The fd is missing or is not an nvidia-caps node.
+pub const MIG_CAP_FD_FOREIGN: u32 = 0xffff_fffe;
+
+pub const MIG_SUB_BYTES: usize = 16;
+const MIG_SUB_SWIZZ: usize = 8;
+
+const MIG_CI_CREATE_BYTES: usize = 460;
+const MIG_CI_CREATE_N: usize = 8;
+const MIG_CI_CREATE_ID: usize = 428;
+const MIG_CI_DELETE_BYTES: usize = 36;
+const MIG_CI_DELETE_ID: usize = 4;
+pub const MIG_CI_ID_INVALID: u32 = 0xffff_ffff;
+
 /// One GPU instance recorded from a successful internal set.
 ///
 /// `mem_bytes` is the span length stock writes into GET `memSize`
@@ -252,6 +290,166 @@ fn canonical_swizz(flag: u32) -> u32 {
         2 => 3,
         _ => 7,
     }
+}
+
+/// Minor of `capabilities/gpu<gpu>/mig/gi<gi>/access`.
+pub fn mig_gi_access_minor(gpu: u32, gi: u32) -> Option<u32> {
+    if gpu >= MIG_CAP_GPUS || gi >= MIG_CAP_GIS {
+        return None;
+    }
+    Some(MIG_CAP_MINOR_BASE + (gpu * MIG_CAP_GIS + gi) * (1 + MIG_CAP_CIS))
+}
+
+/// Minor of `capabilities/gpu<gpu>/mig/gi<gi>/ci<ci>/access`.
+pub fn mig_ci_access_minor(gpu: u32, gi: u32, ci: u32) -> Option<u32> {
+    if ci >= MIG_CAP_CIS {
+        return None;
+    }
+    mig_gi_access_minor(gpu, gi).map(|minor| minor + 1 + ci)
+}
+
+/// User subscription fd check. `probed` is the fd's nvidia-caps minor.
+///
+/// [`MIG_CAP_FD_ABSENT`] is stock's not-supported caps device: the alloc is
+/// allowed. Any other minor than `expected_minor`, including a foreign fd,
+/// is [`INSUFFICIENT_PERMISSIONS`]. Admin does not skip this check.
+pub fn mig_subscription_fd_status(expected_minor: u32, probed: u32) -> u32 {
+    if probed == MIG_CAP_FD_ABSENT {
+        return NOT_SUPPORTED.0;
+    }
+    if probed == expected_minor {
+        OK.0
+    } else {
+        INSUFFICIENT_PERMISSIONS.0
+    }
+}
+
+/// `true` when stock's `osRmCapAcquire` result must fail the alloc.
+/// Not-supported (no caps device) is allowed. OK is allowed.
+pub fn mig_subscription_cap_refused(st: u32) -> bool {
+    st != OK.0 && st != NOT_SUPPORTED.0
+}
+
+/// `0xc637` alloc. Device-profiling swizz has no GI file: admin, or
+/// unprivileged profiling, is enough. Any other swizz must be a live GI and
+/// the fd must be that GI's access minor.
+pub fn mig_gi_subscription_status(
+    gpu: u32,
+    swizz: u32,
+    in_use: bool,
+    probed: u32,
+    admin: bool,
+    unpriv_profiling: bool,
+) -> u32 {
+    if swizz == MIG_DEVICE_PROFILING_SWIZZ {
+        if !unpriv_profiling && !admin {
+            return INSUFFICIENT_PERMISSIONS.0;
+        }
+        return OK.0;
+    }
+    let Some(minor) = mig_gi_access_minor(gpu, swizz) else {
+        return INVALID_ARGUMENT.0;
+    };
+    if !in_use {
+        return INVALID_ARGUMENT.0;
+    }
+    mig_subscription_fd_status(minor, probed)
+}
+
+/// `0xc638` alloc. The exec partition must already exist, and the fd must be
+/// that CI's access minor.
+pub fn mig_ci_subscription_status(gpu: u32, gi: u32, ci: u32, ci_live: bool, probed: u32) -> u32 {
+    if !ci_live {
+        return INVALID_ARGUMENT.0;
+    }
+    let Some(minor) = mig_ci_access_minor(gpu, gi, ci) else {
+        return INVALID_ARGUMENT.0;
+    };
+    mig_subscription_fd_status(minor, probed)
+}
+
+/// SwizzId in a 16-byte `0xc637` alloc, or `None` when the buffer is short.
+pub fn mig_sub_swizz(params: &[u8]) -> Option<u32> {
+    if params.len() < MIG_SUB_BYTES {
+        return None;
+    }
+    Some(crate::le::idx::u32(params, MIG_SUB_SWIZZ))
+}
+
+/// Capability fd in a 16-byte `0xc637` or `0xc638` alloc.
+pub fn mig_sub_cap(params: &[u8]) -> Option<u64> {
+    if params.len() < MIG_SUB_BYTES {
+        return None;
+    }
+    Some(crate::le::idx::u64(params, 0))
+}
+
+/// Ids written back by `0xc6370101`. A query (`bQuery`) creates nothing.
+/// `0xffffffff` and ids above 7 are dropped.
+pub fn mig_ci_create_ids(params: &[u8]) -> (bool, u32, [u32; 8]) {
+    let mut ids = [MIG_CI_ID_INVALID; 8];
+    if params.len() < MIG_CI_CREATE_BYTES {
+        return (false, 0, ids);
+    }
+    if params[0] != 0 {
+        return (true, 0, ids);
+    }
+    let n = (crate::le::idx::u32(params, MIG_CI_CREATE_N) as usize).min(8);
+    let mut count = 0u32;
+    let mut i = 0;
+    while i < n {
+        let id = crate::le::idx::u32(params, MIG_CI_CREATE_ID + i * 4);
+        if id < MIG_CAP_CIS {
+            ids[count as usize] = id;
+            count += 1;
+        }
+        i += 1;
+    }
+    (false, count, ids)
+}
+
+/// Ids named by `0xc6370102`.
+pub fn mig_ci_delete_ids(params: &[u8]) -> (u32, [u32; 8]) {
+    let mut ids = [MIG_CI_ID_INVALID; 8];
+    if params.len() < MIG_CI_DELETE_BYTES {
+        return (0, ids);
+    }
+    let n = (crate::le::idx::u32(params, 0) as usize).min(8);
+    let mut count = 0u32;
+    let mut i = 0;
+    while i < n {
+        let id = crate::le::idx::u32(params, MIG_CI_DELETE_ID + i * 4);
+        if id < MIG_CAP_CIS {
+            ids[count as usize] = id;
+            count += 1;
+        }
+        i += 1;
+    }
+    (count, ids)
+}
+
+/// Write each profile's `memorySize` from the CPU range. Stock does this after
+/// the RPC, including when the length is 0. Returns how many entries were written.
+pub fn mig_describe_fill_memory(params: &mut [u8], total_lo: u64, total_bytes: u64) -> u32 {
+    if params.len() < MIG_DESC_BYTES {
+        return 0;
+    }
+    let count = (crate::le::idx::u32(params, 0) as usize).min(MIG_DESC_MAX);
+    if MIG_DESC_INFO + count * MIG_DESC_ENTRY > params.len() {
+        return 0;
+    }
+    let mut i = 0;
+    while i < count {
+        let base = MIG_DESC_INFO + i * MIG_DESC_ENTRY;
+        let flag = crate::le::idx::u32(params, base);
+        let swizz = canonical_swizz(flag);
+        let bytes = mig_swizz_mem(swizz, total_lo, total_bytes)
+            .map(|(len, _, _)| len)
+            .unwrap_or(0);
+        crate::le::idx::put_u64(params, base + MIG_DESC_MEM, bytes);
+        i += 1;
+    }
+    count as u32
 }
 
 fn find_swizz(slots: &[MigGi], swizz: u32) -> Option<usize> {
@@ -380,10 +578,12 @@ pub fn mig_record_set_partitions(
 }
 
 fn put_span(params: &mut [u8], base: usize, bytes: u64, span_lo: u64, span_hi: u64) {
+    crate::le::idx::put_u64(params, base + MIG_GET_MEM, bytes);
     if bytes == 0 {
+        crate::le::idx::put_u64(params, base + MIG_GET_SPAN_LO, 0);
+        crate::le::idx::put_u64(params, base + MIG_GET_SPAN_HI, 0);
         return;
     }
-    crate::le::idx::put_u64(params, base + MIG_GET_MEM, bytes);
     crate::le::idx::put_u64(params, base + MIG_GET_SPAN_LO, span_lo);
     crate::le::idx::put_u64(params, base + MIG_GET_SPAN_HI, span_hi);
 }
@@ -425,9 +625,9 @@ fn write_slot_entry(params: &mut [u8], index: usize, slot: MigGi) {
 /// [`INSUFFICIENT_PERMISSIONS`] and the reply is wiped. A caller who is
 /// neither, and did not set `bGetAll`, also gets a wiped count of 0. There is
 /// no per-device subscription ref here, so that caller is the stock path
-/// where the device has no GI. A privileged caller keeps the reply. A zero
-/// `memSize` is filled from the recorded span, or from the swizzId rule when
-/// the reply id does not match a slot. One slot adopts the reply's swizzId
+/// where the device has no GI. A privileged caller keeps the reply. `memSize`
+/// is replaced with the recorded span length (stock assigns `rangeLength`
+/// even when GSP already wrote the field). One slot adopts the reply's swizzId
 /// so a later delete clears the same id GET showed.
 pub fn mig_finish_get_partitions(
     params: &mut [u8],
@@ -492,21 +692,18 @@ pub fn mig_finish_get_partitions(
     let mut i = 0;
     while i < n {
         let base = i * MIG_GET_ENTRY;
-        if crate::le::idx::u64(params, base + MIG_GET_MEM) == 0 {
-            let swizz = crate::le::idx::u32(params, base);
-            if let Some(idx) = find_swizz(slots, swizz) {
-                put_span(
-                    params,
-                    base,
-                    slots[idx].mem_bytes,
-                    slots[idx].span_lo,
-                    slots[idx].span_hi,
-                );
-            } else if let Some((bytes, span_lo, span_hi)) =
-                mig_swizz_mem(swizz, total_lo, total_bytes)
-            {
-                put_span(params, base, bytes, span_lo, span_hi);
-            }
+        let swizz = crate::le::idx::u32(params, base);
+        if let Some(idx) = find_swizz(slots, swizz) {
+            put_span(
+                params,
+                base,
+                slots[idx].mem_bytes,
+                slots[idx].span_lo,
+                slots[idx].span_hi,
+            );
+        } else if let Some((bytes, span_lo, span_hi)) = mig_swizz_mem(swizz, total_lo, total_bytes)
+        {
+            put_span(params, base, bytes, span_lo, span_hi);
         }
         i += 1;
     }
@@ -812,5 +1009,139 @@ mod tests {
         assert_eq!(view.status, OK.0);
         assert_eq!(view.count, 0);
         assert_eq!(crate::le::idx::u64(&params, 184), 0);
+    }
+
+    #[test]
+    fn mig_get_replaces_nonzero_mem_size() {
+        let mut params = [0u8; 1864];
+        crate::le::idx::put_u32(&mut params, 0, 3);
+        crate::le::idx::put_u32(&mut params, 1856, 1);
+        params[1860] = 1;
+        crate::le::idx::put_u64(&mut params, 184, 0x5_ec28_0000);
+        let mut slots = [MIG_GI_EMPTY; 8];
+        slots[0] = MigGi {
+            used: true,
+            swizz: 3,
+            flag: 2,
+            mem_bytes: 2 << 30,
+            span_lo: 0x1000,
+            span_hi: 0x1000 + (2 << 30) - 1,
+        };
+        let view = mig_finish_get_partitions(&mut params, &mut slots, true, false, 0, 8 << 30);
+        assert_eq!(view.mem, 2 << 30);
+        assert_eq!(crate::le::idx::u64(&params, 192), 0x1000);
+    }
+
+    #[test]
+    fn mig_describe_memory_size_is_the_cpu_range() {
+        let mut params = [0u8; 5768];
+        crate::le::idx::put_u32(&mut params, 0, 2);
+        crate::le::idx::put_u32(&mut params, 8, 3);
+        crate::le::idx::put_u64(&mut params, 64, 0);
+        crate::le::idx::put_u32(&mut params, 8 + 64, 0);
+        crate::le::idx::put_u64(&mut params, 64 + 64, 99);
+        let total = 8u64 << 30;
+        let n = mig_describe_fill_memory(&mut params, 0x20_0000, total);
+        assert_eq!(n, 2);
+        assert_eq!(crate::le::idx::u64(&params, 64), 1 << 30);
+        assert_eq!(crate::le::idx::u64(&params, 128), total);
+        let mut empty = [0u8; 5768];
+        crate::le::idx::put_u32(&mut empty, 0, 1);
+        crate::le::idx::put_u32(&mut empty, 8, 3);
+        crate::le::idx::put_u64(&mut empty, 64, 99);
+        assert_eq!(mig_describe_fill_memory(&mut empty, 0, 0), 1);
+        assert_eq!(crate::le::idx::u64(&empty, 64), 0);
+    }
+
+    #[test]
+    fn mig_subscription_fd_matches_the_gi_minor() {
+        assert_eq!(mig_gi_access_minor(0, 3), Some(30));
+        assert_eq!(mig_ci_access_minor(0, 3, 0), Some(31));
+        assert_eq!(mig_gi_access_minor(0, 0), Some(3));
+        assert_eq!(mig_ci_access_minor(1, 0, 0), Some(3 + 135 + 1));
+        assert_eq!(mig_gi_access_minor(0, 15), None);
+        assert_eq!(
+            mig_gi_subscription_status(0, 3, true, 30, true, false),
+            OK.0
+        );
+        assert_eq!(
+            mig_gi_subscription_status(0, 3, true, 1, true, false),
+            INSUFFICIENT_PERMISSIONS.0
+        );
+        assert_eq!(
+            mig_gi_subscription_status(0, 3, true, MIG_CAP_FD_FOREIGN, true, false),
+            INSUFFICIENT_PERMISSIONS.0
+        );
+        assert_eq!(
+            mig_gi_subscription_status(0, 3, true, MIG_CAP_FD_ABSENT, false, false),
+            NOT_SUPPORTED.0
+        );
+        assert!(!mig_subscription_cap_refused(NOT_SUPPORTED.0));
+        assert!(mig_subscription_cap_refused(INSUFFICIENT_PERMISSIONS.0));
+        assert_eq!(
+            mig_gi_subscription_status(0, 3, false, 30, true, false),
+            INVALID_ARGUMENT.0
+        );
+        assert_eq!(
+            mig_gi_subscription_status(0, MIG_DEVICE_PROFILING_SWIZZ, false, 30, false, false),
+            INSUFFICIENT_PERMISSIONS.0
+        );
+        assert_eq!(
+            mig_gi_subscription_status(0, MIG_DEVICE_PROFILING_SWIZZ, false, 30, true, false),
+            OK.0
+        );
+        assert_eq!(mig_ci_subscription_status(0, 3, 0, true, 31), OK.0);
+        assert_eq!(
+            mig_ci_subscription_status(0, 3, 0, true, 30),
+            INSUFFICIENT_PERMISSIONS.0
+        );
+        assert_eq!(
+            mig_ci_subscription_status(0, 3, 0, false, 31),
+            INVALID_ARGUMENT.0
+        );
+        assert_eq!(
+            mig_ci_subscription_status(0, 3, 8, true, 31),
+            INVALID_ARGUMENT.0
+        );
+    }
+
+    #[test]
+    fn mig_ci_create_ids_skip_a_query() {
+        let mut params = [0u8; 460];
+        params[0] = 1;
+        crate::le::idx::put_u32(&mut params, 8, 1);
+        crate::le::idx::put_u32(&mut params, 428, 0);
+        let (query, count, _) = mig_ci_create_ids(&params);
+        assert!(query);
+        assert_eq!(count, 0);
+        params[0] = 0;
+        crate::le::idx::put_u32(&mut params, 428, 0);
+        crate::le::idx::put_u32(&mut params, 432, MIG_CI_ID_INVALID);
+        let (query, count, ids) = mig_ci_create_ids(&params);
+        assert!(!query);
+        assert_eq!(count, 1);
+        assert_eq!(ids[0], 0);
+        let mut del = [0u8; 36];
+        crate::le::idx::put_u32(&mut del, 0, 1);
+        crate::le::idx::put_u32(&mut del, 4, 2);
+        let (count, ids) = mig_ci_delete_ids(&del);
+        assert_eq!(count, 1);
+        assert_eq!(ids[0], 2);
+    }
+
+    #[test]
+    fn mig_caps_are_wired() {
+        let src = include_str!("../../kernel/gsp_route.rs");
+        assert!(src.contains("mig_describe_fill_memory"));
+        assert!(src.contains("mig_gi_subscription_status"));
+        assert!(src.contains("nv_rs_mig_gi_cap_set"));
+        assert!(src.contains("nv_rs_mig_ci_cap_set"));
+        assert!(src.contains("nv_rs_mig_cap_fd_minor"));
+        let c = include_str!("../../../../kernel-open/nvidia/rmapi_node.c");
+        assert!(c.contains("nv_rs_mig_gi_cap_set"));
+        assert!(c.contains("nv_rs_mig_cap_fd_minor"));
+        let launch = include_str!("../../../../tools/rmapi_namespace_launcher.py");
+        assert!(launch.contains("/proc/driver/nvidia/capabilities"));
+        assert!(launch.contains("live-capabilities"));
     }
 }

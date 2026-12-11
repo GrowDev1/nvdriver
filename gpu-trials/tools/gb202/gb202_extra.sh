@@ -127,7 +127,7 @@ check_codec() {
         done
     done
     PROBE=""
-    for c in "$OUT/codec_probe.py" "$REPO/gpu-trials/tools/gb202/codec_probe.py" "$REPO/.swarm/out/codec_probe.py"; do
+    for c in "$REPO/gpu-trials/tools/gb202/codec_probe.py" "$OUT/codec_probe.py" "$REPO/.swarm/out/codec_probe.py"; do
         if [ -f "$c" ]; then
             PROBE=$c
             break
@@ -152,7 +152,7 @@ check_codec() {
             sed 's/^/PROBE_ERR /' /tmp/codec.e | head -40
         fi
     else
-        PROBE_ERR="missing codec_probe.py (tried $OUT/codec_probe.py $REPO/gpu-trials/tools/gb202/codec_probe.py $REPO/.swarm/out/codec_probe.py)"
+        PROBE_ERR="missing codec_probe.py (tried $REPO/gpu-trials/tools/gb202/codec_probe.py $OUT/codec_probe.py $REPO/.swarm/out/codec_probe.py)"
         PROBE_JSON='{"error":"missing_codec_probe"}'
         printf 'PROBE_ERR %s\n' "$PROBE_ERR"
         printf 'PROBE_JSON %s\n' "$PROBE_JSON"

@@ -104,7 +104,13 @@ def caps_to_dict(c: CUVIDDECODECAPS, rc: int) -> dict:
     }
 
 
-def query_nvdec(cuvid, codec: int, bit_depth: int) -> dict:
+def phase(name: str) -> None:
+    sys.stderr.write("probe_phase %s\n" % name)
+    sys.stderr.flush()
+
+
+def query_nvdec(cuvid, name: str, codec: int, bit_depth: int) -> dict:
+    phase("cuvidGetDecoderCaps_%s" % name)
     caps = CUVIDDECODECAPS()
     caps.eCodecType = codec
     caps.eChromaFormat = CUDA_VIDEO_CHROMA_420
@@ -141,18 +147,21 @@ def main() -> int:
     cuCtxDestroy.argtypes = [ctypes.c_void_p]
     cuCtxDestroy.restype = ctypes.c_int
 
+    phase("cuInit")
     rc = cuInit(0)
     if rc != CUDA_SUCCESS:
         out["error"] = f"cuInit:{rc}"
         print(json.dumps(out))
         return 0
     dev = ctypes.c_int(0)
+    phase("cuDeviceGet")
     rc = cuDeviceGet(ctypes.byref(dev), 0)
     if rc != CUDA_SUCCESS:
         out["error"] = f"cuDeviceGet:{rc}"
         print(json.dumps(out))
         return 0
     ctx = ctypes.c_void_p()
+    phase("cuCtxCreate")
     rc = cuCtxCreate(ctypes.byref(ctx), 0, dev)
     if rc != CUDA_SUCCESS:
         out["error"] = f"cuCtxCreate:{rc}"
@@ -161,15 +170,16 @@ def main() -> int:
 
     cuvid_ok = False
     try:
+        phase("libnvcuvid")
         libcuvid = ctypes.CDLL("libnvcuvid.so.1")
         cuvidGetDecoderCaps = libcuvid.cuvidGetDecoderCaps
         cuvidGetDecoderCaps.argtypes = [ctypes.POINTER(CUVIDDECODECAPS)]
         cuvidGetDecoderCaps.restype = ctypes.c_int
         import types
         cuv = types.SimpleNamespace(cuvidGetDecoderCaps=cuvidGetDecoderCaps)
-        out["nvdec"]["h264"] = query_nvdec(cuv, CUDA_VIDEO_CODEC_H264, 0)
-        out["nvdec"]["hevc"] = query_nvdec(cuv, CUDA_VIDEO_CODEC_HEVC, 0)
-        out["nvdec"]["av1"] = query_nvdec(cuv, CUDA_VIDEO_CODEC_AV1, 0)
+        out["nvdec"]["h264"] = query_nvdec(cuv, "h264", CUDA_VIDEO_CODEC_H264, 0)
+        out["nvdec"]["hevc"] = query_nvdec(cuv, "hevc", CUDA_VIDEO_CODEC_HEVC, 0)
+        out["nvdec"]["av1"] = query_nvdec(cuv, "av1", CUDA_VIDEO_CODEC_AV1, 0)
         cuvid_ok = all(
             out["nvdec"][k]["rc"] == 0 for k in ("h264", "hevc", "av1")
         )
@@ -203,6 +213,7 @@ def main() -> int:
         else:
             out["nvenc"]["phase"] = "before_open"
             print(json.dumps(out), flush=True)
+            phase("nvenc_open")
             open_fn = ctypes.CFUNCTYPE(
                 ctypes.c_uint32,
                 ctypes.POINTER(NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS),

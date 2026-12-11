@@ -685,12 +685,34 @@ while [ "$i" -lt "$GPU_COUNT" ]; do
     i=$((i + 1))
 done
 
-mkdir -p /tmp/proc_driver/nvidia/gpus
+mkdir -p /tmp/nvidia_proc_real /tmp/proc_driver/nvidia/gpus
+# Save the driver's proc tree first. The stub below replaces /proc/driver, and
+# the launcher decides it is nvidia_rs from version. GI/CI access files appear
+# under capabilities/ while nvidia-smi runs. check_mig reads nvidia-caps/mig-minors.
+if mount --bind /proc/driver /tmp/nvidia_proc_real; then
+    NV_PROC_SAVED=1
+else
+    NV_PROC_SAVED=0
+fi
 for bdf in $GPU_BDF_LIST; do
     mkdir -p "/tmp/proc_driver/nvidia/gpus/$bdf"
 done
 printf 'ModifyDeviceFiles: 0\\nDeviceFileUID: 0\\nDeviceFileGID: 0\\nDeviceFileMode: 438\\n' > /tmp/proc_driver/nvidia/params
 mount --bind /tmp/proc_driver /proc/driver
+if [ "$NV_PROC_SAVED" = 1 ]; then
+    if [ -d /tmp/nvidia_proc_real/nvidia/capabilities ]; then
+        mkdir -p /proc/driver/nvidia/capabilities
+        mount --bind /tmp/nvidia_proc_real/nvidia/capabilities /proc/driver/nvidia/capabilities
+    fi
+    if [ -f /tmp/nvidia_proc_real/nvidia/version ]; then
+        touch /proc/driver/nvidia/version
+        mount --bind /tmp/nvidia_proc_real/nvidia/version /proc/driver/nvidia/version
+    fi
+    if [ -d /tmp/nvidia_proc_real/nvidia-caps ]; then
+        mkdir -p /proc/driver/nvidia-caps
+        mount --bind /tmp/nvidia_proc_real/nvidia-caps /proc/driver/nvidia-caps
+    fi
+fi
 
 mkdir -p /tmp/sys_module/nvidia /tmp/sys_module/nvidia_uvm
 echo live > /tmp/sys_module/nvidia/initstate

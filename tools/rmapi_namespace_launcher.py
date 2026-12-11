@@ -75,8 +75,8 @@ STRACE_FILTER = ("trace=stat,newfstatat,mknod,mknodat,symlink,symlinkat,unlink,u
 REPORTED_ENV = ("LD_PRELOAD", "LD_LIBRARY_PATH", "CUDA_VISIBLE_DEVICES")
 HOST_PSEUDO_ROOTS = ("/dev", "/proc", "/sys")
 # The only mount targets outside the staging directory.
-FINAL_MOUNT_TARGETS = frozenset({"/dev", "/proc/driver", "/proc/driver/nvidia", "/sys/module",
-                                 MODPROBE})
+FINAL_MOUNT_TARGETS = frozenset({"/dev", "/proc/driver", "/proc/driver/nvidia",
+                                 "/proc/driver/nvidia/capabilities", "/sys/module", MODPROBE})
 
 MOUNT_FLAGS = {"rdonly": 1, "nosuid": 2, "nodev": 4, "noexec": 8, "remount": 32,
                "bind": 4096, "move": 8192, "rec": 16384, "private": 1 << 18}
@@ -535,6 +535,18 @@ def build_plan(config: Config, facts: HostFacts) -> Plan:
                           % (path, minor), detail={"path": path, "mode": 0o555}))
     if rust_driver_version(facts.version_text):
         steps.extend(_cap_proc_steps(proc_nvidia, facts))
+    # The staged capabilities/ tree is a snapshot. GI and CI access files are
+    # created while nvidia-smi is running, so the namespace must see the live
+    # directory. Save it before the cover mount, then bind it back on top.
+    if nvidia_rs_owns_caps(facts) and facts.proc_driver_nvidia_exists:
+        live_caps = os.path.join(workdir, "live-capabilities")
+        steps.append(_mkdir(live_caps))
+        steps.append(_mount(
+            "preserve the live MIG capability tree (gi/ci files appear after this plan is built)",
+            "/proc/driver/nvidia/capabilities", live_caps, None, ["bind"]))
+        final_mounts.append(_mount(
+            "bind the live MIG capability tree over the staged copy",
+            live_caps, "/proc/driver/nvidia/capabilities", None, ["bind"]))
 
     # --- /sys/module/<m>/initstate -------------------------------------------
     missing_modules = [m for m in MODULES if facts.module_initstate.get(m) is None]
@@ -1040,6 +1052,19 @@ def self_check() -> None:
     cap_at = next(i for i, s in enumerate(plan.steps)
                   if s.kind == "mount" and s.detail.get("target") == cap_target)
     assert cap_at < rdonly_at
+    # Live capabilities/: save the real tree before the cover, bind it back after.
+    live_save = next(i for i, s in enumerate(plan.steps)
+                     if s.kind == "mount"
+                     and s.detail.get("source") == "/proc/driver/nvidia/capabilities"
+                     and str(s.detail.get("target", "")).endswith("/live-capabilities"))
+    cover_at = next(i for i, s in enumerate(plan.steps)
+                    if s.kind == "mount" and s.detail.get("target") == "/proc/driver/nvidia"
+                    and s.detail.get("source") == work + "/proc-driver-nvidia")
+    live_back = next(i for i, s in enumerate(plan.steps)
+                     if s.kind == "mount"
+                     and s.detail.get("target") == "/proc/driver/nvidia/capabilities"
+                     and str(s.detail.get("source", "")).endswith("/live-capabilities"))
+    assert live_save < cover_at < live_back
 
     plan = build_plan(config(), facts(
         version_text=stock_version, chrdev_majors=caps_majors,
@@ -1047,6 +1072,9 @@ def self_check() -> None:
     assert not any(str(m.get("target", "")).endswith("nvidia-cap1") for m in mounts(plan))
     assert 234 in forbidden_majors(facts(version_text=stock_version, chrdev_majors=caps_majors))
     assert not any("capabilities" in str(s.detail.get("path", "")) for s in plan.steps)
+    assert not any("live-capabilities" in str(s.detail.get("source", ""))
+                   or "live-capabilities" in str(s.detail.get("target", ""))
+                   for s in plan.steps)
 
     # P1-4: rust version plus stock nvidia-caps nodes, but no capabilities/ proc.
     mixed = facts(
