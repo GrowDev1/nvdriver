@@ -4720,17 +4720,52 @@ mod tests {
         );
     }
 
+    /// A Nested suspend skips `nv_rs_gpu_pm_suspend_cleanup`, so it forgets the heap zero
+    /// itself. Otherwise an open that boots the GPU while it is still marked suspended (after
+    /// a failed resume) keeps its zero through the next hibernate.
+    #[test]
+    fn pm_nested_suspend_forgets_heap_zero() {
+        let begin = glue_fn(
+            include_str!("../../kernel/gpu.rs"),
+            "fn nv_rs_gpu_pm_suspend_begin(",
+        );
+        assert_glue_order(
+            begin,
+            [
+                "Ok(SuspendDecision::Nested) => {",
+                "gsp_bringup::nv_rs_gpu_pm_forget_heap_zero(gpu_id)",
+                "Ok(SuspendDecision::Perform) => 1",
+            ],
+            1,
+        );
+        let helper = glue_fn(
+            include_str!("../../kernel/gsp_bringup.rs"),
+            "fn nv_rs_gpu_pm_forget_heap_zero(",
+        );
+        assert_glue_order(
+            helper,
+            [
+                "NodeLockGuard::acquire()",
+                "rmapi_node::ga10x_forget_heap_zeroed(gpu_id)",
+            ],
+            1,
+        );
+    }
+
     /// A runtime suspend also forgets the heap zero, so each runtime resume would zero the
     /// whole client heap again (~95 GiB on GB202). That is free only while runtime PM never
     /// fires: the PCI core forbids it at enumeration and probe keeps the usage count
     /// `local_pci_probe` took, since every `pm_runtime_put_noidle` balances a get in
     /// `nv_rs_pci_power_get`. Enabling RTD3 must first make the runtime path keep the zero
     /// when VRAM stays powered (D3hot), or measure the re-zero per resume.
+    ///
+    /// Every `.c`, `.h` and `.rs` under `kernel-open/` and `src/nvidia/kernel/` is scanned.
+    /// The only allowed calls are the balanced pairs in `ALLOWED`. The GV11B platform
+    /// driver's `pm_runtime_put_sync` (its test stub and the unbind put of probe's
+    /// `pm_runtime_resume_and_get`) is a platform device, not the PCI runtime suspend.
     #[test]
     fn runtime_pm_stays_off_while_runtime_suspend_forgets_heap_zero() {
-        let driver = include_str!("../../../../kernel-open/nvidia/pci_driver.c");
-        let adapter = include_str!("../../../../kernel-open/nvidia/pci_adapter.c");
-        for call in [
+        const CALLS: [&str; 10] = [
             "pm_runtime_allow(",
             "pm_runtime_put(",
             "pm_runtime_put_sync(",
@@ -4740,12 +4775,65 @@ mod tests {
             "pm_runtime_set_autosuspend_delay(",
             "pm_runtime_idle(",
             "pm_runtime_mark_last_busy(",
-        ] {
-            assert!(!driver.contains(call), "pci_driver.c calls {call}");
-            assert!(!adapter.contains(call), "pci_adapter.c calls {call}");
+            "pm_runtime_put_noidle(",
+        ];
+        const ALLOWED: [(&str, &str, usize); 2] = [
+            (
+                "kernel-open/nvidia/pci_adapter.c",
+                "pm_runtime_put_noidle(",
+                2,
+            ),
+            (
+                "kernel-open/nvidia/platform_driver.c",
+                "pm_runtime_put_sync(",
+                2,
+            ),
+        ];
+        fn walk(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    walk(&path, out);
+                } else if matches!(
+                    path.extension().and_then(|e| e.to_str()),
+                    Some("c" | "h" | "rs")
+                ) {
+                    out.push(path);
+                }
+            }
         }
-        assert!(!driver.contains("pm_runtime_put_noidle("));
-        assert_eq!(adapter.matches("pm_runtime_put_noidle(").count(), 2);
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let mut files = Vec::new();
+        walk(&root.join("kernel-open"), &mut files);
+        walk(&root.join("src/nvidia/kernel"), &mut files);
+        assert!(files.len() >= 120, "scanned only {} files", files.len());
+        let mut seen = 0;
+        for path in &files {
+            let rel = path
+                .strip_prefix(&root)
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .replace('\\', "/");
+            let bytes = std::fs::read(path).unwrap();
+            let text = std::string::String::from_utf8_lossy(&bytes);
+            for call in CALLS {
+                let n = text.matches(call).count();
+                let allowed = ALLOWED
+                    .iter()
+                    .find(|(f, c, _)| *f == rel && *c == call)
+                    .map_or(0, |a| a.2);
+                assert_eq!(n, allowed, "{rel} calls {call} {n} times");
+                if allowed != 0 {
+                    seen += 1;
+                }
+            }
+        }
+        assert_eq!(seen, ALLOWED.len());
+        let adapter = include_str!("../../../../kernel-open/nvidia/pci_adapter.c");
+        let platform = include_str!("../../../../kernel-open/nvidia/platform_driver.c");
+        assert!(platform.contains("pm_runtime_resume_and_get(dev)"));
+        assert!(platform.contains("if (g->pm_active) {\n        pm_runtime_put_sync(dev);"));
         let power = glue_fn(adapter, "int nv_rs_pci_power_get(");
         assert!(power.contains("pm_runtime_put_noidle(dev);"));
         let put = glue_fn(adapter, "void nv_rs_pci_power_put(");
