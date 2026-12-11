@@ -9,6 +9,7 @@ CUDA helper whose fill/scan answers come from the test; the verdict is always th
 import json
 import os
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -106,12 +107,63 @@ class PraminTests(unittest.TestCase):
         self.assertEqual(vp.main(["pramin", self.res + ".none", "0x200000", "1", "8"]), 2)
 
 
+def note(name, ntype, desc):
+    """One ELF note: namesz, descsz, type, then name and desc, each padded to 4 bytes."""
+    pad = lambda b: b + bytes(-len(b) % 4)  # noqa: E731
+    return struct.pack("=III", len(name), len(desc), ntype) + pad(name) + pad(desc)
+
+
+BUILD_ID = "5c0ffee0" * 5
+OTHER_ID = "badbeef0" * 5
+
+
+class BuildIdNoteTests(unittest.TestCase):
+    def test_skips_the_note_header(self):
+        self.assertEqual(vp.note_build_id(note(b"GNU\0", 3, bytes.fromhex(BUILD_ID))), BUILD_ID)
+
+    def test_skips_other_notes_before_it(self):
+        data = note(b"Linux\0", 1, b"\x01\x02\x03") + note(b"GNU\0", 1, b"abcd") + \
+            note(b"GNU\0", 3, bytes.fromhex(BUILD_ID))
+        self.assertEqual(vp.note_build_id(data), BUILD_ID)
+
+    def test_no_or_truncated_note_is_empty(self):
+        whole = note(b"GNU\0", 3, bytes.fromhex(BUILD_ID))
+        for data in (b"", bytes(16), whole[:-1], note(b"GNU\0", 3, b""), note(b"GNX\0", 3, b"abcd")):
+            self.assertEqual(vp.note_build_id(data), "", data.hex())
+
+    def test_cli_reads_the_sysfs_note_file(self):
+        fd, path = tempfile.mkstemp(prefix="note-")
+        os.close(fd)
+        try:
+            Path(path).write_bytes(note(b"GNU\0", 3, bytes.fromhex(BUILD_ID)))
+            r = subprocess.run([sys.executable, str(HERE / "vram_pattern.py"), "buildid", path],
+                               capture_output=True, text=True, timeout=60)
+            self.assertEqual((r.returncode, r.stdout.strip()), (0, BUILD_ID), r.stderr)
+            Path(path).write_bytes(b"")
+            r = subprocess.run([sys.executable, str(HERE / "vram_pattern.py"), "buildid", path],
+                               capture_output=True, text=True, timeout=60)
+            self.assertEqual((r.returncode, r.stdout.strip()), (1, ""))
+        finally:
+            os.unlink(path)
+        r = subprocess.run([sys.executable, str(HERE / "vram_pattern.py"), "buildid", path],
+                           capture_output=True, text=True, timeout=60)
+        self.assertEqual((r.returncode, r.stdout), (2, ""))
+
+    def test_usage_lists_every_subcommand_the_script_needs(self):
+        r = subprocess.run([sys.executable, str(HERE / "vram_pattern.py")], capture_output=True, text=True,
+                           timeout=60)
+        self.assertEqual(r.returncode, 64)
+        for sub in ("pramin", "buildid"):
+            self.assertIn(f"vram_pattern.py {sub} ", r.stderr)
+
+
 ALL_OK = ["params=0", "fill_inload=0", "scan_inload=0", "fill_rmmod=0", "rmmod=0", "insmod=0",
           "nodes_rmmod=0", "params_after=0", "scan_rmmod=0", "fill_unbind=0", "unbind=0",
           "foreign_write=0", "bind=0", "nodes_unbind=0", "scan_unbind=0", "heap_zero_again=0",
           "rmmod_big=0", "insmod_big=0", "nodes_big=0", "big=0"]
-SAME_SRC = ["ko_srcversion=5C0FFEE", "start_srcversion=5C0FFEE", "loaded_srcversion=5C0FFEE"]
-CLEAN = ["inload_hits=0", "rmmod_hits=0", "unbind_hits=0"] + SAME_SRC
+ID_KEYS = ("ko_build_id", "start_build_id", "insmod_build_id", "bind_build_id")
+SAME_ID = [k + "=" + BUILD_ID for k in ID_KEYS]
+CLEAN = ["inload_hits=0", "rmmod_hits=0", "unbind_hits=0"] + SAME_ID
 
 
 class VerdictTests(unittest.TestCase):
@@ -159,28 +211,47 @@ class VerdictTests(unittest.TestCase):
     def test_no_steps_fails(self):
         self.assertIs(self.v(CLEAN)["passed"], False)
 
-    def test_srcversion_mismatch_or_unknown_fails(self):
+    def test_each_loaded_build_id_must_be_the_kos(self):
         hits = CLEAN[:3]
-        for ko, loaded in (("5C0FFEE", "BADBEEF"), ("unknown", "unknown"), ("", ""), ("5C0FFEE", "")):
-            out = self.v(ALL_OK + hits + ["ko_srcversion=" + ko, "loaded_srcversion=" + loaded])
-            self.assertIs(out["passed"], False, (ko, loaded))
-            self.assertIs(out["srcversion_match"], False)
-            self.assertEqual(out["failed_step"], "srcversion")
-        self.assertIs(self.v(ALL_OK + hits)["passed"], False)
-        self.assertIs(self.v(ALL_OK + CLEAN)["srcversion_match"], True)
+        for key in ID_KEYS[1:]:
+            for bad in (OTHER_ID, "", "unknown", "none"):
+                ids = [k + "=" + (bad if k == key else BUILD_ID) for k in ID_KEYS]
+                out = self.v(ALL_OK + hits + ids)
+                self.assertIs(out["passed"], False, (key, bad))
+                self.assertIs(out["build_id_match"], False, (key, bad))
+                self.assertEqual(out["failed_step"], "build_id", (key, bad))
+                self.assertIn(key, out["build_id_reason"])
+            out = self.v(ALL_OK + hits + [i for i in SAME_ID if not i.startswith(key)])
+            self.assertEqual(out["failed_step"], "build_id", key)
+        out = self.v(ALL_OK + CLEAN)
+        self.assertIs(out["build_id_match"], True)
+        self.assertIsNone(out["build_id_reason"])
+        self.assertEqual(out["build_ids"]["bind_build_id"], BUILD_ID)
 
-    def test_the_module_loaded_at_start_must_be_the_ko(self):
-        hits = CLEAN[:3]
-        after = ["ko_srcversion=5C0FFEE", "loaded_srcversion=5C0FFEE"]
-        for start in (["start_srcversion=OLD0001"], ["start_srcversion=unknown"], ["start_srcversion="], []):
-            out = self.v(ALL_OK + hits + after + start)
-            self.assertIs(out["passed"], False, start)
-            self.assertIs(out["srcversion_match"], False, start)
-            self.assertEqual(out["failed_step"], "srcversion", start)
+    def test_build_id_compare_ignores_hex_case(self):
+        ids = [k + "=" + (BUILD_ID.upper() if k == "ko_build_id" else BUILD_ID) for k in ID_KEYS]
+        self.assertIs(self.v(ALL_OK + CLEAN[:3] + ids)["passed"], True)
 
-    def test_a_failed_step_is_named_before_srcversion(self):
+    def test_a_matching_srcversion_does_not_hide_a_build_id_mismatch(self):
+        src = ["ko_srcversion=F8BEBA0279637841428148C", "start_srcversion=F8BEBA0279637841428148C",
+               "loaded_srcversion=F8BEBA0279637841428148C"]
+        ids = [k + "=" + (OTHER_ID if k == "start_build_id" else BUILD_ID) for k in ID_KEYS]
+        for args in (ids + src, src + ids, src):
+            out = self.v(ALL_OK + CLEAN[:3] + args)
+            self.assertIs(out["passed"], False, args)
+            self.assertEqual(out["failed_step"], "build_id", args)
+
+    def test_a_ko_without_a_build_id_note_fails_first_with_the_reason(self):
+        steps = [s.split("=")[0] + "=255" for s in ALL_OK]
+        for ko in ("ko_build_id=", "ko_build_id=xyz"):
+            out = self.v(steps + CLEAN[:3] + [ko] + SAME_ID[1:])
+            self.assertIs(out["passed"], False)
+            self.assertEqual(out["failed_step"], "build_id")
+            self.assertIn("no GNU build-id note", out["build_id_reason"])
+
+    def test_a_failed_step_is_named_before_a_build_id_mismatch(self):
         steps = ["bind=1" if s == "bind=0" else s for s in ALL_OK]
-        self.assertEqual(self.v(steps + CLEAN[:3])["failed_step"], "bind")
+        self.assertEqual(self.v(steps + CLEAN[:3] + SAME_ID[:3])["failed_step"], "bind")
 
     def test_cli_prints_one_json_line(self):
         r = subprocess.run([sys.executable, str(HERE / "vram_pattern.py"), "verdict", *ALL_OK, *CLEAN],
@@ -195,9 +266,9 @@ STUB_HELPER = r'''
 import json, os, sys
 sys.path.insert(0, os.environ["REAL_HELPER_DIR"])
 import vram_pattern
-cmd = sys.argv[1]
-if cmd == "verdict":
+if sys.argv[1:2] in ([], ["verdict"], ["buildid"]):
     sys.exit(vram_pattern.main(sys.argv[1:]))
+cmd = sys.argv[1]
 log = os.environ["STUB_LOG"]
 with open(log, "a") as f:
     f.write(" ".join(sys.argv[1:]) + "\n")
@@ -231,7 +302,8 @@ STUB_TOOL = '''#!/bin/sh
 echo "$(basename "$0") $*" >> "$STUB_LOG"
 case "$(basename "$0")" in
   rmmod) [ -n "$STUB_RMMOD_SLEEP" ] && sleep "$STUB_RMMOD_SLEEP"; exit ${STUB_RMMOD_RC:-0} ;;
-  insmod) [ -n "$STUB_INSMOD_SRC" ] && echo "$STUB_INSMOD_SRC" > "$STUB_SRCFILE"; exit ${STUB_INSMOD_RC:-0} ;;
+  insmod) [ -n "$STUB_INSMOD_SRC" ] && echo "$STUB_INSMOD_SRC" > "$STUB_SRCFILE"
+          [ -n "$STUB_INSMOD_NOTE" ] && cp "$STUB_INSMOD_NOTE" "$STUB_NOTEFILE"; exit ${STUB_INSMOD_RC:-0} ;;
 esac
 '''
 
@@ -263,7 +335,11 @@ class ShellTests(unittest.TestCase):
         self.log = self.tmp / "calls.log"
         self.log.write_text("")
         (params.parent / "srcversion").write_text("5C0FFEE\n")
+        self.notefile = params.parent / "notes/.note.gnu.build-id"
+        self.notefile.parent.mkdir()
+        self.notefile.write_bytes(note(b"GNU\0", 3, bytes.fromhex(BUILD_ID)))
         self.tool("modinfo", '[ "$1 $2" = "-F srcversion" ] && echo 5C0FFEE\n')
+        self.readelf(BUILD_ID)
         self.dmesg = self.tmp / "dmesg.txt"
         self.dmesg.write_text(HZ_LINE + "\n")
         self.tool("dmesg", '[ "$1" = -n ] && exit 0\ncat "$STUB_DMESG"\n')
@@ -277,6 +353,20 @@ class ShellTests(unittest.TestCase):
         path.write_text("#!/bin/sh\n" + body, newline="\n")
         path.chmod(0o755)
 
+    def readelf(self, build_id):
+        """readelf -n of a module: a .note.gnu.build-id section, then the .note.Linux one."""
+        gnu = ("Displaying notes found in: .note.gnu.build-id\n  Owner  Data size  Description\n"
+               f"  GNU    0x00000014 NT_GNU_BUILD_ID (unique build ID bitstring)\n    Build ID: {build_id}\n"
+               if build_id else "")
+        self.tool("readelf", f'[ "$1" = -n ] || exit 1\ncat <<EOF\n\n{gnu}\nDisplaying notes found in: '
+                  '.note.Linux\n  Owner  Data size  Description\n  Linux  0x00000004 '
+                  'func\n    description data: 00 00 00 00\nEOF\n')
+
+    def write_note(self, build_id):
+        path = self.tmp / ("note-" + build_id)
+        path.write_bytes(note(b"GNU\0", 3, bytes.fromhex(build_id)))
+        return path
+
     def tearDown(self):
         shutil.rmtree(self.tmp, ignore_errors=True)
 
@@ -289,6 +379,7 @@ class ShellTests(unittest.TestCase):
             "RELOAD_HELPER": p(self.tmp / "helper.py"), "RELOAD_PY": p(sys.executable),
             "RELOAD_LAUNCH": "0", "RELOAD_TMP": p(self.tmp / "work"), "RELOAD_KO": "/fake/nvidia_rs.ko",
             "RELOAD_MODINFO": p(self.tmp / "bin/modinfo"), "RELOAD_DMESG": p(self.tmp / "bin/dmesg"),
+            "RELOAD_READELF": p(self.tmp / "bin/readelf"), "STUB_NOTEFILE": str(self.notefile),
             "RELOAD_UPTIME": p(self.tmp / "uptime"), "RELOAD_PCIDEV": p(self.pcidev),
             "REAL_HELPER_DIR": str(HERE), "STUB_LOG": str(self.log), "STUB_DMESG": str(self.dmesg),
             "STUB_HZ_LINE": HZ_LINE, "STUB_SRCFILE": str(self.tmp / "sys/module/nvidia_rs/srcversion"),
@@ -307,7 +398,7 @@ class ShellTests(unittest.TestCase):
     def test_clean_run_passes_and_runs_every_phase(self):
         out, text, _ = self.run_script()
         self.assertIs(out["passed"], True, text)
-        self.assertIs(out["srcversion_match"], True)
+        self.assertIs(out["build_id_match"], True)
         self.assertEqual(self.calls().count("fill"), 3)
         self.assertEqual(self.calls().count("scan"), 3)
         log = self.log.read_text()
@@ -362,20 +453,68 @@ class ShellTests(unittest.TestCase):
         self.assertEqual([ln.split()[0] for ln in lines[-3:]], ["rmmod", "insmod", "big"])
         self.assertEqual(lines[-1], "big 85 123.45")
 
-    def test_srcversion_mismatch_fails(self):
-        self.tool("modinfo", "echo BADBEEF\n")
+    def test_build_id_is_checked_at_start_after_insmod_and_after_bind(self):
+        out, text, _ = self.run_script()
+        self.assertIs(out["passed"], True, text)
+        self.assertIs(out["build_id_match"], True)
+        self.assertIn(f"RELOAD_LOG ko sha256=unknown srcversion=5C0FFEE build_id={BUILD_ID}", text)
+        for when in ("start", "after_insmod", "after_bind"):
+            self.assertIn(f"RELOAD_LOG loaded {when} srcversion=5C0FFEE build_id={BUILD_ID}", text)
+        self.assertEqual(out["build_ids"], {k: BUILD_ID for k in ID_KEYS})
+
+    def test_a_different_rust_build_with_the_same_srcversion_fails(self):
+        # The scrub10 and scrub11 .ko: one srcversion, two sha256s.
+        self.notefile.write_bytes(note(b"GNU\0", 3, bytes.fromhex(OTHER_ID)))
+        out, text, _ = self.run_script(STUB_INSMOD_NOTE=str(self.write_note(BUILD_ID)))
+        self.assertIs(out["passed"], False, text)
+        self.assertEqual(out["failed_step"], "build_id")
+        self.assertIn("start_build_id", out["build_id_reason"])
+        self.assertIn(f"RELOAD_LOG loaded start srcversion=5C0FFEE build_id={OTHER_ID}", text)
+        self.assertIn(f"RELOAD_LOG loaded after_insmod srcversion=5C0FFEE build_id={BUILD_ID}", text)
+
+    def test_insmod_of_another_build_fails(self):
+        out, text, _ = self.run_script(STUB_INSMOD_NOTE=str(self.write_note(OTHER_ID)))
+        self.assertIs(out["passed"], False, text)
+        self.assertEqual(out["failed_step"], "build_id")
+        self.assertIn("insmod_build_id", out["build_id_reason"])
+
+    def test_a_ko_without_a_build_id_note_stops_before_any_step(self):
+        self.readelf("")
         out, text, _ = self.run_script()
         self.assertIs(out["passed"], False)
-        self.assertEqual(out["failed_step"], "srcversion")
-        self.assertIn("RELOAD_LOG loaded after_insmod srcversion=5C0FFEE", text)
+        self.assertEqual(out["failed_step"], "build_id")
+        self.assertIn("no GNU build-id note", out["build_id_reason"])
+        self.assertIn("RELOAD_LOG no GNU build-id note in /fake/nvidia_rs.ko", text)
+        self.assertEqual(self.calls(), [])
 
-    def test_a_different_module_loaded_at_start_fails(self):
-        (self.tmp / "sys/module/nvidia_rs/srcversion").write_text("OLD0001\n")
-        out, text, _ = self.run_script(STUB_INSMOD_SRC="5C0FFEE")
+    def test_a_loaded_module_without_a_build_id_note_fails(self):
+        self.notefile.unlink()
+        out, text, _ = self.run_script()
         self.assertIs(out["passed"], False, text)
-        self.assertEqual(out["failed_step"], "srcversion")
-        self.assertIn("RELOAD_LOG loaded start srcversion=OLD0001", text)
-        self.assertIn("RELOAD_LOG loaded after_insmod srcversion=5C0FFEE", text)
+        self.assertEqual(out["failed_step"], "build_id")
+        self.assertIn("RELOAD_LOG loaded start srcversion=5C0FFEE build_id=none", text)
+
+    def test_a_helper_without_pramin_is_rejected_clearly(self):
+        old = self.tmp / "old_helper.py"
+        old.write_text('import sys\nsys.stderr.write("    vram_pattern.py fill N MIB\\n")\nsys.exit(64)\n')
+        out, text, _ = self.run_script(RELOAD_HELPER=old.as_posix())
+        self.assertIs(out["passed"], False)
+        self.assertEqual(out["failed_step"], "verdict")
+        self.assertIn(f"RELOAD_LOG {old.as_posix()} lacks a vram_pattern.py subcommand (pramin buildid)", text)
+        self.assertIn("helper=127", out["steps"])
+        self.assertEqual(self.calls(), [])
+
+    def test_a_stale_tree_helper_is_passed_over_for_one_with_pramin(self):
+        repo = self.tmp / "repo"
+        stale = repo / "gpu-trials/tools/gb202/vram_pattern.py"
+        stale.parent.mkdir(parents=True)
+        stale.write_text('import sys\nsys.stderr.write("    vram_pattern.py fill N MIB\\n")\nsys.exit(64)\n')
+        (repo / "target").mkdir()
+        shutil.copy(self.tmp / "helper.py", repo / "target/vram_pattern.py")
+        out, text, _ = self.run_script(RELOAD_HELPER="", RELOAD_REPO=repo.as_posix())
+        self.assertIs(out["passed"], True, text)
+        self.assertIn(f"helper={(repo / 'target/vram_pattern.py').as_posix()} ", text)
+        self.assertIn(f"RELOAD_LOG {stale.as_posix()} lacks a vram_pattern.py subcommand", text)
 
     def test_stale_words_after_each_reload_kind_fail(self):
         for i, key in enumerate(("inload", "rmmod", "unbind")):
@@ -440,7 +579,7 @@ class ShellTests(unittest.TestCase):
         self.assertEqual(out["steps"]["rmmod"], 124)
         self.assertLess(took, 40)
 
-    def test_logs_the_ko_hash_and_both_srcversions(self):
+    def test_logs_the_ko_hash_srcversion_and_build_id(self):
         ko = self.tmp / "nvidia_rs.ko"
         ko.write_bytes(b"abc")
         (self.tmp / "sys/module/nvidia_rs/srcversion").write_text("5C0FFEE\n")
@@ -450,9 +589,7 @@ class ShellTests(unittest.TestCase):
         out, text, _ = self.run_script(RELOAD_KO=ko.as_posix(), RELOAD_MODINFO=modinfo.as_posix())
         self.assertIs(out["passed"], True, text)
         sha = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
-        self.assertIn(f"RELOAD_LOG ko sha256={sha} srcversion=5C0FFEE", text)
-        self.assertIn("RELOAD_LOG loaded start srcversion=5C0FFEE", text)
-        self.assertIn("RELOAD_LOG loaded after_insmod srcversion=5C0FFEE", text)
+        self.assertIn(f"RELOAD_LOG ko sha256={sha} srcversion=5C0FFEE build_id={BUILD_ID}", text)
 
     def test_private_sysfs_mount_is_unmounted(self):
         bin_ = self.tmp / "bin"

@@ -11,21 +11,28 @@
                                    window (RES: the function's sysfs resource0; BASE: 0x hex) and reads it back
     vram_pattern.py big PCT SINCE  one cuMemAlloc of PCT% of free VRAM right after a load; SINCE is
                                    /proc/uptime at the load. Records the time, not a pass/fail
+    vram_pattern.py buildid NOTES  the GNU build-id in hex of a raw ELF note file such as
+                                   /sys/module/nvidia_rs/notes/.note.gnu.build-id; exit 1 when none
     vram_pattern.py verdict STEP=RC ... inload_hits=H rmmod_hits=H unbind_hits=H
-                                   ko_srcversion=S start_srcversion=S loaded_srcversion=S
+                                   ko_build_id=X start_build_id=X insmod_build_id=X bind_build_id=X
                                    the check's one JSON line
 """
 import ctypes
 import json
 import mmap
 import os
+import string
+import struct
 import sys
 import time
 
 MIB = 1 << 20
 M64 = (1 << 64) - 1
 HIT_KEYS = ("inload", "rmmod", "unbind")
-SRC_KEYS = ("ko_srcversion", "start_srcversion", "loaded_srcversion")
+# srcversion hashes only a module's C sources, so two Rust builds can share it; the linker's
+# build-id covers every byte linked in.
+ID_KEYS = ("ko_build_id", "start_build_id", "insmod_build_id", "bind_build_id")
+NT_GNU_BUILD_ID = 3
 # NV_XAL_EP_BAR0_WINDOW (Hopper and later, gb202/pri_nv_xal_ep.h): BASE = VRAM offset >> 16,
 # TARGET 0 = video memory. NV_PRAMIN is the 1 MiB window at BAR0 0x700000 (gb202/dev_ram.h).
 BAR0_WINDOW = 0x10FD40
@@ -62,28 +69,53 @@ def count_hits(data, pats):
     return sum(data.count(p) for p in pats)
 
 
+def note_build_id(data):
+    """The NT_GNU_BUILD_ID desc in hex from a run of ELF notes (native byte order), "" when none.
+    Each note is namesz, descsz, type, then name and desc, each padded to 4 bytes."""
+    off = 0
+    while off + 12 <= len(data):
+        namesz, descsz, ntype = struct.unpack_from("=III", data, off)
+        desc = off + 12 + (namesz + 3 & ~3)
+        if desc + descsz > len(data):
+            break
+        if ntype == NT_GNU_BUILD_ID and descsz and data[off + 12:off + 12 + namesz] == b"GNU\0":
+            return data[desc:desc + descsz].hex()
+        off = desc + (descsz + 3 & ~3)
+    return ""
+
+
 def verdict(args):
     steps = {}
     hits = {k: None for k in HIT_KEYS}
-    src = {k: "" for k in SRC_KEYS}
+    ids = {k: "" for k in ID_KEYS}
     for arg in args:
         key, _, val = arg.partition("=")
         if key.endswith("_hits") and key[:-5] in hits:
             hits[key[:-5]] = int(val) if val.isdigit() else None
-        elif key in src:
-            src[key] = val
+        elif key in ids:
+            ids[key] = val.lower() if val and all(c in string.hexdigits for c in val) else ""
+        elif key.endswith("_srcversion"):
+            pass
         else:
             steps[key] = int(val) if val.lstrip("-").isdigit() else val
-    # The module phase (a) ran on and the one the rmmod phase loaded must both be the .ko under test.
-    ko = src["ko_srcversion"]
-    same = ko not in ("", "unknown") and ko == src["start_srcversion"] == src["loaded_srcversion"]
+    # The module at start (phase a), after the insmod (b) and after the rebind (c) must each be the
+    # .ko under test.
+    ko = ids["ko_build_id"]
+    bad = next((k for k in ID_KEYS[1:] if ids[k] != ko), None)
+    if not ko:
+        reason = "the .ko has no GNU build-id note (readelf -n): cannot tell which build is loaded"
+    elif bad:
+        reason = "%s=%s differs from ko_build_id=%s" % (bad, ids[bad] or "none", ko)
+    else:
+        reason = None
     failed = next((k for k, rc in steps.items() if rc != 0), None)
-    if failed is None and not same:
-        failed = "srcversion"
+    if not ko or (failed is None and reason):
+        failed = "build_id"
     passed = bool(steps) and failed is None and all(h == 0 for h in hits.values())
     out = {"check": "vram_reload"}
     out.update({k + "_hits": hits[k] for k in ("rmmod", "unbind", "inload")})
-    out.update({"srcversion_match": same, "passed": passed, "failed_step": failed, "steps": steps})
+    out.update({"build_id_match": reason is None, "build_id_reason": reason, "build_ids": ids,
+                "passed": passed, "failed_step": failed, "steps": steps})
     return out
 
 
@@ -224,6 +256,17 @@ def main(argv):
     if argv[:1] == ["verdict"]:
         print(json.dumps(verdict(argv[1:]), separators=(",", ":")))
         return 0
+    if len(argv) == 2 and argv[0] == "buildid":
+        # stdout is the id or nothing: the caller stores it as is.
+        try:
+            with open(argv[1], "rb") as f:
+                bid = note_build_id(f.read())
+        except OSError as e:
+            sys.stderr.write("%s\n" % e)
+            return 2
+        if bid:
+            print(bid)
+        return 0 if bid else 1
     try:
         if len(argv) == 5 and argv[0] == "pramin":
             return pramin(argv[1], int(argv[2], 0), int(argv[3]) * MIB, int(argv[4]))

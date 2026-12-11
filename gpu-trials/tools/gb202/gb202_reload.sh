@@ -21,6 +21,7 @@ DEV=${RELOAD_DEV:-/dev}
 INSMOD=${RELOAD_INSMOD:-insmod}
 RMMOD=${RELOAD_RMMOD:-rmmod}
 MODINFO=${RELOAD_MODINFO:-modinfo}
+READELF=${RELOAD_READELF:-readelf}
 DMESG=${RELOAD_DMESG:-dmesg}
 UPTIME=${RELOAD_UPTIME:-/proc/uptime}
 BIG_PCT=${RELOAD_BIG_PCT:-90}
@@ -35,15 +36,38 @@ T_NODES=${RELOAD_T_NODES:-60}
 DEADLINE=$(($(date +%s) + ${RELOAD_BUDGET:-900}))
 mkdir -p "$TMP"
 
-HELPER=${RELOAD_HELPER:-}
-if [ -z "$HELPER" ]; then
-    for c in "$REPO/gpu-trials/tools/gb202/vram_pattern.py" "$REPO/target/vram_pattern.py" "$(dirname "$0")/vram_pattern.py"; do
-        if [ -f "$c" ]; then
-            HELPER=$c
-            break
-        fi
+log() {
+    printf 'RELOAD_LOG %s\n' "$*"
+}
+
+# The helper is the first candidate whose usage lists every subcommand used here: an older
+# vram_pattern.py in the tree answers pramin with its usage and rc 64.
+NEEDS="pramin buildid"
+has_subcommands() {
+    u=$("$PY" "$1" 2>&1)
+    for s in $NEEDS; do
+        case "$u" in
+            *"vram_pattern.py $s "*) ;;
+            *) return 1 ;;
+        esac
     done
+}
+
+if [ -n "${RELOAD_HELPER:-}" ]; then
+    set -- "$RELOAD_HELPER"
+else
+    set -- "$REPO/gpu-trials/tools/gb202/vram_pattern.py" "$REPO/target/vram_pattern.py" "$(dirname "$0")/vram_pattern.py"
 fi
+HELPER=""
+for c in "$@"; do
+    if [ ! -f "$c" ]; then
+        continue
+    elif has_subcommands "$c"; then
+        HELPER=$c
+        break
+    fi
+    log "$c lacks a vram_pattern.py subcommand ($NEEDS)"
+done
 
 # The launcher bind-mounts a stub tree over /sys/module, so the module's live parameters are read
 # from a private sysfs mount. It is unmounted before the verdict.
@@ -59,10 +83,6 @@ if [ -z "$SYS" ]; then
     fi
 fi
 PCIDEV=${RELOAD_PCIDEV:-$SYS/bus/pci/devices/$BDF}
-
-log() {
-    printf 'RELOAD_LOG %s\n' "$*"
-}
 
 STEPS=""
 STOP=0
@@ -161,14 +181,16 @@ sysfs_write() {
     echo "$1" >"$2"
 }
 
-# loaded WHEN: the srcversion of the module in the kernel. The verdict compares the start and
-# after_insmod ones with the .ko's.
+# loaded WHEN: the build-id of the module in the kernel, which the verdict compares with the .ko's.
+# srcversion is only logged: it hashes the C sources, not the Rust objects.
 loaded() {
     src=$(cat "$SYS/module/nvidia_rs/srcversion" 2>/dev/null)
-    log "loaded $1 srcversion=${src:-unknown}"
+    id=$("$PY" "$HELPER" buildid "$SYS/module/nvidia_rs/notes/.note.gnu.build-id" 2>/dev/null)
+    log "loaded $1 srcversion=${src:-unknown} build_id=${id:-none}"
     case $1 in
-        start) START_SRC=$src ;;
-        after_insmod) LOADED_SRC=$src ;;
+        start) START_ID=$id ;;
+        after_insmod) INSMOD_ID=$id ;;
+        after_bind) BIND_ID=$id ;;
     esac
 }
 
@@ -209,19 +231,25 @@ foreign_write() {
 log "bdf=$BDF n=$N mib=$MIB ko=$KO helper=$HELPER sys=$SYS modparams=$MODPARAMS"
 KO_SHA=$(sha256sum "$KO" 2>/dev/null | cut -d' ' -f1)
 KO_SRC=$("$MODINFO" -F srcversion "$KO" 2>/dev/null)
-log "ko sha256=${KO_SHA:-unknown} srcversion=${KO_SRC:-unknown}"
+KO_ID=$("$READELF" -n "$KO" 2>/dev/null | sed -n 's/^ *Build ID: *\([0-9a-fA-F][0-9a-fA-F]*\) *$/\1/p' | head -n 1)
+log "ko sha256=${KO_SHA:-unknown} srcversion=${KO_SRC:-unknown} build_id=${KO_ID:-none}"
+START_ID=""
+INSMOD_ID=""
+BIND_ID=""
 loaded start
 INLOAD_HITS=""
 RMMOD_HITS=""
 UNBIND_HITS=""
-LOADED_SRC=""
 HZ_BEFORE=0
 LOADED=1
 RELOADED=0
 
 if [ -z "$HELPER" ]; then
-    log "missing vram_pattern.py"
+    log "missing vram_pattern.py with the subcommands $NEEDS"
     STEPS=" helper=127"
+    STOP=1
+elif [ -z "$KO_ID" ]; then
+    log "no GNU build-id note in $KO (readelf -n): cannot tell which build is loaded"
     STOP=1
 fi
 
@@ -270,12 +298,15 @@ if [ "$LOADED" -eq 1 ] && step fill_unbind "$T_CUDA" cuda fill "$N" "$MIB"; then
             skip nodes_unbind scan_unbind heap_zero_again
         elif ! step nodes_unbind "$((T_NODES + 5))" wait_nodes; then
             skip scan_unbind heap_zero_again
-        elif step scan_unbind "$T_CUDA" cuda scan "$N" "$MIB"; then
-            UNBIND_HITS=$(scan_hits scan_unbind)
-            heap_zero_log after_bind
-            step heap_zero_again 5 heap_zero_again
         else
-            skip heap_zero_again
+            loaded after_bind
+            if step scan_unbind "$T_CUDA" cuda scan "$N" "$MIB"; then
+                UNBIND_HITS=$(scan_hits scan_unbind)
+                heap_zero_log after_bind
+                step heap_zero_again 5 heap_zero_again
+            else
+                skip heap_zero_again
+            fi
         fi
     else
         skip foreign_write bind nodes_unbind scan_unbind heap_zero_again
@@ -316,7 +347,8 @@ if [ -n "$MOUNTED" ] && ! umount "$MOUNTED" 2>/dev/null; then
     log "umount $MOUNTED failed"
 fi
 # shellcheck disable=SC2086
-LINE=$("$PY" "$HELPER" verdict $STEPS "inload_hits=$INLOAD_HITS" "rmmod_hits=$RMMOD_HITS" "unbind_hits=$UNBIND_HITS"     "ko_srcversion=$KO_SRC" "start_srcversion=$START_SRC" "loaded_srcversion=$LOADED_SRC" 2>/dev/null | tail -n 1)
+LINE=$("$PY" "$HELPER" verdict $STEPS "inload_hits=$INLOAD_HITS" "rmmod_hits=$RMMOD_HITS" "unbind_hits=$UNBIND_HITS" \
+    "ko_build_id=$KO_ID" "start_build_id=$START_ID" "insmod_build_id=$INSMOD_ID" "bind_build_id=$BIND_ID" 2>/dev/null | tail -n 1)
 case "$LINE" in
     '{"check":"vram_reload"'*) printf '%s\n' "$LINE" ;;
     *) printf '{"check":"vram_reload","rmmod_hits":null,"unbind_hits":null,"inload_hits":null,"passed":false,"failed_step":"verdict","steps":"%s"}\n' "$STEPS" ;;

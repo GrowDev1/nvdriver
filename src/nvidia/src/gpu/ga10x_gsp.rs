@@ -4720,6 +4720,38 @@ mod tests {
         );
     }
 
+    /// A runtime suspend also forgets the heap zero, so each runtime resume would zero the
+    /// whole client heap again (~95 GiB on GB202). That is free only while runtime PM never
+    /// fires: the PCI core forbids it at enumeration and probe keeps the usage count
+    /// `local_pci_probe` took, since every `pm_runtime_put_noidle` balances a get in
+    /// `nv_rs_pci_power_get`. Enabling RTD3 must first make the runtime path keep the zero
+    /// when VRAM stays powered (D3hot), or measure the re-zero per resume.
+    #[test]
+    fn runtime_pm_stays_off_while_runtime_suspend_forgets_heap_zero() {
+        let driver = include_str!("../../../../kernel-open/nvidia/pci_driver.c");
+        let adapter = include_str!("../../../../kernel-open/nvidia/pci_adapter.c");
+        for call in [
+            "pm_runtime_allow(",
+            "pm_runtime_put(",
+            "pm_runtime_put_sync(",
+            "pm_runtime_put_autosuspend(",
+            "pm_runtime_put_sync_autosuspend(",
+            "pm_runtime_use_autosuspend(",
+            "pm_runtime_set_autosuspend_delay(",
+            "pm_runtime_idle(",
+            "pm_runtime_mark_last_busy(",
+        ] {
+            assert!(!driver.contains(call), "pci_driver.c calls {call}");
+            assert!(!adapter.contains(call), "pci_adapter.c calls {call}");
+        }
+        assert!(!driver.contains("pm_runtime_put_noidle("));
+        assert_eq!(adapter.matches("pm_runtime_put_noidle(").count(), 2);
+        let power = glue_fn(adapter, "int nv_rs_pci_power_get(");
+        assert!(power.contains("pm_runtime_put_noidle(dev);"));
+        let put = glue_fn(adapter, "void nv_rs_pci_power_put(");
+        assert!(put.contains("pm_runtime_put_noidle(&p->pdev->dev);"));
+    }
+
     /// The poll itself drains. A drain only above `poll_sleep` does not count.
     #[test]
     fn wait_seq_drains_msgq_inside_the_poll() {

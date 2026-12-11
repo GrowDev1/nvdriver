@@ -207,6 +207,9 @@ static int nv_rs_probe(struct pci_dev *pdev, const struct pci_device_id *id)
      * runtime-suspended GPUs still preserve direct_complete. */
     dev_pm_set_driver_flags(&pdev->dev, DPM_FLAG_SMART_PREPARE);
 #endif
+    /* Runtime PM stays off: probe keeps local_pci_probe's usage reference and never
+     * allows runtime PM. A runtime suspend forgets the client heap zero, so
+     * enabling RTD3 would re-zero the whole heap (~95 GiB on GB202) per resume. */
     /* RM API inventory (NV_ESC_CARD_INFO, probed ids). Failure only hides the GPU there. */
     error = nv_rs_rmapi_node_gpu_add(pdev, info.boot0);
     if (error < 0)
