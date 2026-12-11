@@ -9,7 +9,8 @@
                                    chunks, halved down to 2 MiB until none fits) and count pattern
                                    words in one 8-byte sample per 64 KiB page:
                                    {"hits":..,"words":..,"bytes":..,"free":..,"covered":..}; exit 3
-                                   when the sweep held less than N * MIB MiB
+                                   when the sweep held less than N * MIB MiB, or stopped more
+                                   than SWEEP_SLACK short of the free VRAM it read after the fill
     vram_pattern.py pramin RES BASE MIB N
                                    with no driver bound, writes the foreign word (patterns(N + 1)[N])
                                    every 64 KiB of VRAM [BASE, BASE + MIB MiB) through BAR0's PRAMIN
@@ -47,6 +48,11 @@ FOREIGN_STRIDE = 64 << 10
 TIMEOUT_MS = 2000  # SCRUB_TIMEOUT_US in kernel/ga10x_scrub.rs
 SAMPLE = 64 << 10  # the scrub page: a fill word fills every page it touched
 MIN_CHUNK = 2 * MIB
+# What a sweep that really filled VRAM may still leave of the free count it read: free gaps under
+# MIN_CHUNK, and the page tables and RM objects its own allocations add after the read (under
+# 1 MiB of page tables for 95 GiB of 2 MiB pages). An OOM with more than this free is a stall (a
+# scrub-wait timeout or a held gpu), not a full VRAM.
+SWEEP_SLACK = 32 * MIB
 CUDA_ERROR_OUT_OF_MEMORY = 2
 
 
@@ -258,7 +264,9 @@ def inload(n, mib, cu=None, run_fill=fill_child):
         for ptr in ptrs:
             cu.free(ptr)
     data = b"".join(samples)
-    covered = swept >= n * mib * MIB
+    # ponytail: up to SWEEP_SLACK of fill's frames can sit in an unswept tail. Upgrade path: the
+    # debug ioctl above.
+    covered = swept >= max(free - SWEEP_SLACK, n * mib * MIB)
     print(json.dumps({"hits": count_hits(data, pats), "words": len(data) // 8, "bytes": swept, "free": free,
                       "covered": covered}, separators=(",", ":")))
     return 0 if covered else 3

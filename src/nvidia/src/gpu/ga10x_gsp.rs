@@ -5612,6 +5612,16 @@ mod tests {
         assert!(zero.contains("scrub_video_memory_for_kind"));
     }
 
+    /// A modeset free must not scrub a scanout a dup or an export pin still holds.
+    #[test]
+    fn modeset_free_releases_only_unreferenced_video() {
+        let src = include_str!("../../kernel/rmapi_node.rs");
+        let free = src.split_once("fn modeset_vram_free(").unwrap().1;
+        let free = free.split_once("\n}\n").unwrap().0;
+        assert!(free.contains("channel::release_video_if_unreferenced("));
+        assert!(!free.contains("release_video_final"));
+    }
+
     #[test]
     fn disp_low_engine_idx_resolves_r580_and_gmcapi_r620() {
         assert_eq!(MC_ENGINE_IDX_DISP, 0x02);

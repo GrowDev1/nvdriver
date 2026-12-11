@@ -250,6 +250,35 @@ class InloadTests(unittest.TestCase):
         rc, out = self.run_inload(vram, fill_then_cap)
         self.assertEqual((rc, out["covered"]), (3, False), out)
 
+    def test_a_low_free_count_does_not_lower_the_fill_floor(self):
+        vram = FakeVram(self.VRAM, scrub=False)
+        vram.mem_free = lambda: 0
+
+        def fill_then_cap(n, mib):
+            rc = vram.fill(n, mib)
+            vram.quota = n * mib * vp.MIB - vp.MIN_CHUNK
+            return rc
+
+        rc, out = self.run_inload(vram, fill_then_cap)
+        self.assertEqual((rc, out["covered"]), (3, False), out)
+
+    def test_an_early_oom_with_free_vram_left_is_not_covered(self):
+        """A scrub-wait timeout or a held gpu returns OOM at 2 MiB with VRAM still free. The sweep
+        then stops past the fill size but before it reaches fill's frames."""
+        vram = FakeVram(self.VRAM, scrub=False)
+
+        def fill_then_stall(n, mib):
+            rc = vram.fill(n, mib)
+            vram.quota = 2 * n * mib * vp.MIB
+            return rc
+
+        rc, out = self.run_inload(vram, fill_then_stall)
+        self.assertEqual((rc, out["hits"], out["covered"]), (3, 0, False), out)
+        self.assertGreater(out["bytes"], self.N * self.MIB * vp.MIB)
+        self.assertEqual(out["free"] - out["bytes"], (self.VRAM - 2 * self.N * self.MIB) * vp.MIB)
+        verdict = vp.verdict(ALL_OK[:1] + ["inload=%d" % rc] + ALL_OK[2:] + CLEAN)
+        self.assertEqual((verdict["passed"], verdict["failed_step"]), (False, "inload"))
+
     def test_a_failed_fill_is_the_rc(self):
         vram = FakeVram(self.VRAM, scrub=False)
         self.assertEqual(vp.inload(self.N, self.MIB, cu=vram, run_fill=lambda n, mib: 3), 3)
