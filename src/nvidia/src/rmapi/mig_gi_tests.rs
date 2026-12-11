@@ -382,6 +382,89 @@ fn mig_gi_extent_controls_are_stock_and_traced() {
     assert!(rpc_traced_control(VMMU_SEGMENT_CMD) && rpc_traced_control(SWIZZ_RANGES_CMD));
 }
 
+// kmigmgrAllocGPUInstanceHandles_IMPL (kernel_mig_manager.c:742-779): rmapiutilAllocClientAndDeviceHandles
+// (rmapi_utils.c:42-117), the AMPERE_SMC_PARTITION_REF with the swizzId under that subdevice, then
+// _kmigmgrAllocThirdPartyP2PObject (:698-731, BAR1 type off coherent systems, a failure only warns)
+#[test]
+fn mig_gi_handles_are_the_stock_client_subscription_and_p2p() {
+    use super::mig_gi::{
+        gi_handle_alloc, gi_handle_client, GiAlloc, GI_DEVICE, GI_HANDLE_ALLOCS,
+        GI_HANDLE_PARAM_BYTES, GI_P2P, GI_SUBDEVICE, GI_SUBSCRIPTION,
+    };
+    let c = gi_handle_client(3).unwrap();
+    let want = [
+        (0, c, 0u32, 120usize, true),
+        (c, GI_DEVICE, 0x80, 0x38, true),
+        (GI_DEVICE, GI_SUBDEVICE, 0x2080, 4, true),
+        (GI_SUBDEVICE, GI_SUBSCRIPTION, 0xc637, 16, true),
+        (GI_SUBDEVICE, GI_P2P, 0x503c, 4, false),
+    ];
+    assert_eq!(GI_HANDLE_ALLOCS, want.len());
+    for (step, &(parent, object, class, len, required)) in want.iter().enumerate() {
+        let mut p = [0xa5u8; GI_HANDLE_PARAM_BYTES];
+        let a = gi_handle_alloc(3, step, &mut p).unwrap();
+        let alloc = GiAlloc {
+            client: c,
+            parent,
+            object,
+            class,
+            len,
+            required,
+        };
+        assert_eq!(a, alloc, "step {step}");
+        let set: &[(usize, u32)] = match step {
+            // NV0000_ALLOC_PARAMETERS as the golden client is sent: hClient, processID
+            0 => &[(0, c), (4, u32::MAX)],
+            // NV0080_ALLOC_PARAMETERS: deviceId 0, hClientShare the GI's client
+            1 => &[(4, c)],
+            // NVC637_ALLOCATION_PARAMETERS: capDescriptor 0 (kernel), swizzId
+            3 => &[(8, 3)],
+            // NV503C_ALLOC_PARAMETERS_FLAGS_TYPE_BAR1
+            4 => &[(0, 1)],
+            _ => &[],
+        };
+        let mut words = vec![0u32; len / 4];
+        for &(o, v) in set {
+            words[o / 4] = v;
+        }
+        let got: Vec<u32> = (0..len / 4).map(|i| idx::u32(&p, i * 4)).collect();
+        assert_eq!(got, words, "step {step}");
+    }
+    assert_eq!(
+        gi_handle_alloc(3, GI_HANDLE_ALLOCS, &mut [0; GI_HANDLE_PARAM_BYTES]),
+        None
+    );
+    assert_eq!(gi_handle_alloc(3, 0, &mut [0; 8]), None);
+    assert_eq!(gi_handle_client(15), None);
+    // one client per GI, apart from the golden client (0xc1e0f001) and GSP-RM's internal client
+    let clients: Vec<u32> = (0..15).map(|s| gi_handle_client(s).unwrap()).collect();
+    for (i, &a) in clients.iter().enumerate() {
+        assert!(a != 0xc1e0_f001 && a >> 24 == 0xc1, "{a:#x}");
+        assert!(clients[i + 1..].iter().all(|&b| b != a));
+    }
+}
+
+// _kmigmgrProcessGPUInstanceEntry (kernel_mig_manager.c:7496-7620), steps 5 and 6: CPU-RM drops the GI (and its
+// handles) before GSP-RM deletes it, so the swizzIds come from the request
+#[test]
+fn mig_gi_deletes_are_read_from_the_request() {
+    use super::mig_gi::set_partitions_deletes;
+    let mut p = vec![0u8; MIG_SET_BYTES];
+    idx::put_u32(&mut p, 0, 3);
+    let entry = |p: &mut [u8], i: usize, swizz: u32, valid: u8| {
+        idx::put_u32(p, 8 + i * 48, swizz);
+        p[8 + i * 48 + 24] = valid;
+    };
+    entry(&mut p, 0, 3, 1);
+    entry(&mut p, 1, 5, 0);
+    entry(&mut p, 2, 0xffff_ffff, 0);
+    entry(&mut p, 3, 7, 0); // past partitionCount
+    assert_eq!(set_partitions_deletes(&p), 1 << 5);
+    idx::put_u32(&mut p, 0, 4);
+    assert_eq!(set_partitions_deletes(&p), 1 << 5 | 1 << 7);
+    assert_eq!(set_partitions_deletes(&p[..MIG_SET_BYTES - 1]), 0);
+}
+
 #[test]
 fn mig_partitionable_is_sent_once_per_boot_and_only_on_mig_chips() {
     let regions = [fb(0, MIG3_HEAP_LIMIT, 0)];

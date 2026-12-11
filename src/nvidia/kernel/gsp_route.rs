@@ -1130,6 +1130,76 @@ fn mig_release_runlists(node: &mut Node, swizz: u32) {
     );
 }
 
+// ponytail: GI handle sets by swizzId, one GPU as MIG_GI.
+static mut MIG_GI_HANDLES: u16 = 0;
+
+fn mig_gi_handles() -> &'static mut u16 {
+    unsafe { &mut *core::ptr::addr_of_mut!(MIG_GI_HANDLES) }
+}
+
+/// `kmigmgrFreeGPUInstanceHandles_IMPL`: the free of the GI's client takes the rest. Kept only when GSP-RM did not
+/// answer, so a later create frees it first.
+#[inline(never)]
+fn mig_gi_handles_free(g: &mut Ga10xGpu, swizz: u32) {
+    let Some(client) = nv_rs_core::rmapi::mig_gi::gi_handle_client(swizz) else {
+        return;
+    };
+    if *mig_gi_handles() & (1 << swizz) == 0 {
+        return;
+    }
+    let r = g.rm_free(client, 0, client);
+    if r.is_ok() {
+        *mig_gi_handles() &= !(1 << swizz);
+    }
+    hw_note(
+        b"mig gi handles freed (swizz, client, st, errno)\0",
+        swizz,
+        client,
+        r.unwrap_or(u32::MAX),
+        r.err().unwrap_or(0) as u32,
+    );
+}
+
+/// `kmigmgrAllocGPUInstanceHandles_IMPL` (kernel_mig_manager.c:742-779). Stock fails the create when a required
+/// alloc fails; here that is logged and the create goes on, so a refusal does not hide the next step.
+#[inline(never)]
+fn mig_gi_handles_alloc(g: &mut Ga10xGpu, swizz: u32) {
+    use nv_rs_core::rmapi::mig_gi::{
+        gi_handle_alloc, gi_handle_client, GI_HANDLE_ALLOCS, GI_HANDLE_PARAM_BYTES,
+    };
+    mig_gi_handles_free(g, swizz);
+    if gi_handle_client(swizz).is_none() || *mig_gi_handles() & (1 << swizz) != 0 {
+        return;
+    }
+    let p = scratch(GI_HANDLE_PARAM_BYTES);
+    for step in 0..GI_HANDLE_ALLOCS {
+        let Some(a) = gi_handle_alloc(swizz, step, p) else {
+            return;
+        };
+        let r = g.rm_alloc(a.client, a.parent, a.object, a.class, &mut p[..a.len]);
+        let st = match r {
+            Ok(st) => st,
+            Err(e) => 0x8000_0000 | e as u32,
+        };
+        hw_note(
+            b"mig gi handle (swizz, client, class, st)\0",
+            swizz,
+            a.client,
+            a.class,
+            st,
+        );
+        // the client is GSP-RM's from its alloc on, unless GSP-RM refused it
+        if step == 0 && r != Ok(0) && r.is_ok() {
+            return;
+        }
+        *mig_gi_handles() |= 1 << swizz;
+        if st != 0 && a.required {
+            mig_gi_handles_free(g, swizz);
+            return;
+        }
+    }
+}
+
 /// `kmigmgrCreateGPUInstanceRunlists_FWCLIENT` (kernel_mig_manager.c:2473-2625) for a GI that needs memory
 /// partitioning: GSP-RM skips the runlist buffers of the GI's engines at schedInit and waits for CPU-RM to
 /// promote them, in the GI's own memory (its ctx buf pool). `Ok(RM status)`. A transport error keeps the
@@ -1612,6 +1682,13 @@ fn mig_partitions_on_kernel_client(
         hw_note(miss_msg, ic, isub, 0, 0);
         return r;
     }
+    if cmd == CMD_GPU_SET_PARTITIONS {
+        // _kmigmgrProcessGPUInstanceEntry: CPU-RM's GI handles go before GSP-RM deletes the GI
+        let deletes = nv_rs_core::rmapi::mig_gi::set_partitions_deletes(params);
+        for swizz in (0..16).filter(|s| deletes >> s & 1 != 0) {
+            mig_gi_handles_free(g, swizz);
+        }
+    }
     r = g.rm_control_with_copyback_staged(ic, isub, kcmd, params);
     let kst = match r {
         Ok((s, _)) => s,
@@ -1650,7 +1727,10 @@ fn mig_partitions_on_kernel_client(
             let mig = nv_rs_core::rmapi::mig_gi::mig_capable(id.boot42_arch(), id.implementation);
             if mig && n.valid == 0 {
                 mig_release_runlists(node, n.swizz);
-            } else if mig && n.swizz != 0 {
+            } else if mig {
+                mig_gi_handles_alloc(g, n.swizz);
+            }
+            if mig && n.valid == 1 && n.swizz != 0 {
                 let p = mig_promote_runlists(g, node, gpu, ic, isub, n.swizz);
                 let pst = match p {
                     Ok(st) => st,
