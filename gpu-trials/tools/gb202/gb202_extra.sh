@@ -163,6 +163,15 @@ check_codec() {
 }
 
 # --- (d) MIG ---
+mig_create_trace() {
+    dmesg | LC_ALL=C awk -v since="$1" '
+        /^\[[[:space:]]*[0-9]+\.[0-9]+\]/ &&
+            substr($0, 2, index($0, "]") - 2) + 0 <= since { next }
+        /nvidia_rs.*(rt GSP_MIG_RPC |mig (set-partitions|gi cap|ci cap|subscription)|smc alloc|rt RM_ALLOC class=0xc63[78] |rt RM_CONTROL cmd=0x(20800174|c637010[12]) |rpc timeout \(|gmc: rpc timeout \()/ {
+            print "MIG_TRACE " $0
+        }'
+}
+
 check_mig() {
     passed=false
     mig_en_rc=1
@@ -201,12 +210,14 @@ check_mig() {
     prof_id=$(printf "%s\n" "$LGIP" | awk '{gsub(/\|/," "); if($1~/^[0-9]+$/ && $2=="MIG" && $4~/^[0-9]+$/ && $5~/^[1-9][0-9]*\/[0-9]+$/){print $4; exit}}')
 
     if [ "$CUR" = "Enabled" ] && [ -n "$prof_id" ]; then
+        mig_trace_since=$(dmesg | LC_ALL=C awk '
+            /^\[[[:space:]]*[0-9]+\.[0-9]+\]/ { stamp = substr($0, 2, index($0, "]") - 2) + 0 }
+            END { printf "%.6f", stamp }')
         RUN mig "$SMI" mig -i 0 -cgi "$prof_id" -C >/tmp/smi.o 2>&1; mig_cgi_rc=$?; sed "s/^/SMI_OUT mig_cgi_rc /" /tmp/smi.o
+        # Capture the create sequence before list/cleanup calls can fill the ring.
+        mig_create_trace "$mig_trace_since"
         LGI=$(RUN mig "$SMI" mig -i 0 -lgi 2>/dev/null) || LGI=""
         LCI=$(RUN mig "$SMI" mig -i 0 -lci 2>/dev/null) || LCI=""
-        # The guest's final dmesg tail can lose these lines to GET_PARTITIONS spam.
-        dmesg | grep -E 'mig (gi cap|ci cap|subscription)|smc alloc|rt RM_ALLOC class=0xc63[78]' \
-            | sed 's/^/MIG_TRACE /'
         gi_ok=false
         ci_ok=false
         printf "%s\n" "$LGI" | grep -q MIG && gi_ok=true

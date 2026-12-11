@@ -601,8 +601,42 @@ impl Ga10xGpu {
         tx_len: usize,
     ) -> Result<(u32, usize), (i32, bool)> {
         let s = unsafe { core::slice::from_raw_parts_mut(self.scratch, SCRATCH_BYTES) };
+        // Read the command/class before the RPC replaces the request with its reply.
+        let mig_id = match function {
+            function::GSP_RM_CONTROL => match fw::rd32(s, 8).unwrap_or(0) {
+                id @ (0x2080_0174
+                | 0x2080_0a43
+                | 0x2080_0a44
+                | 0x2080_0a53
+                | 0x2080_0aa3..=0x2080_0aa5
+                | 0xc637_0101
+                | 0xc637_0102) => id,
+                _ => 0,
+            },
+            function::GSP_RM_ALLOC => match fw::rd32(s, 12).unwrap_or(0) {
+                class @ (0xc637 | 0xc638) => class,
+                _ => 0,
+            },
+            _ => 0,
+        };
         let gsp = unsafe { &mut *self.gsp };
-        gsp.rpc_inplace_staged(function, s, tx_len)
+        let result = gsp.rpc_inplace_staged(function, s, tx_len);
+        if mig_id != 0 {
+            // This is the transport result, not the RM status in the reply payload.
+            let (status, published) = match result {
+                Ok((status, _)) => (status, true),
+                Err((errno, published)) => (errno as u32, published),
+            };
+            ga10x_gsp::note(
+                self.pci,
+                b"rt GSP_MIG_RPC (fn, id, result, published)\0",
+                u64::from(function),
+                u64::from(mig_id),
+                u64::from(status),
+                u64::from(published),
+            );
+        }
+        result
     }
 
     /// `GSP_RM_ALLOC` (`rpc_gsp_rm_alloc_v03_00`): the RM status, with the parameters GSP-RM wrote back.
