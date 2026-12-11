@@ -524,6 +524,54 @@ class HostApertureTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             vfio.check_host_aperture(57, sys_class=td)
 
+    @staticmethod
+    def _sysfs(td: str, units: dict[str, str], owners: dict[str, str]) -> tuple[str, str]:
+        """Fake /sys: class/iommu/<unit> -> devices/virtual/iommu/<unit>, bus/pci/devices/<bdf>/iommu -> unit."""
+        virt = Path(td, "devices/virtual/iommu")
+        cls = Path(td, "class/iommu")
+        pci = Path(td, "bus/pci/devices")
+        cls.mkdir(parents=True)
+        for unit, cap in units.items():
+            sub = "intel-iommu" if unit.startswith("dmar") else "amd-iommu"
+            (virt / unit / sub).mkdir(parents=True)
+            if cap:
+                (virt / unit / sub / "cap").write_text(f"{cap}\n")
+            (cls / unit).symlink_to(Path(f"../../devices/virtual/iommu/{unit}"), target_is_directory=True)
+        for bdf, unit in owners.items():
+            (pci / bdf).mkdir(parents=True)
+            if unit:
+                (pci / bdf / "iommu").symlink_to(
+                    Path(f"../../../../devices/virtual/iommu/{unit}"), target_is_directory=True)
+        return str(cls), str(pci)
+
+    def test_unused_narrow_unit_does_not_constrain(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            cls, pci = self._sysfs(td, {"dmar0": "d2008c40660462", "dmar1": "d2008c406f0462"},
+                                   {"0000:b3:00.0": "dmar1"})
+            self.assertEqual(vfio.host_iommu_aperture_bits(["0000:b3:00.0"], sys_class=cls, sysfs=pci), 48)
+            vfio.check_host_aperture(40, ["0000:b3:00.0"], sys_class=cls, sysfs=pci)
+
+    def test_gpus_on_two_units_take_their_minimum(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            cls, pci = self._sysfs(
+                td, {"dmar0": "d2008c40660462", "dmar1": "d2008c406f0462", "dmar2": "f9ed008cee780c66"},
+                {"0000:b3:00.0": "dmar1", "0000:ca:00.0": "dmar2"})
+            bdfs = ["0000:b3:00.0", "0000:ca:00.0"]
+            self.assertEqual(vfio.host_iommu_aperture_bits(bdfs, sys_class=cls, sysfs=pci), 48)
+
+    def test_device_without_iommu_link_uses_all_units(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            cls, pci = self._sysfs(td, {"dmar0": "d2008c40660462", "dmar1": "d2008c406f0462"},
+                                   {"0000:b3:00.0": "dmar1", "0000:ca:00.0": ""})
+            self.assertEqual(vfio.host_iommu_aperture_bits(["0000:ca:00.0"], sys_class=cls, sysfs=pci), 39)
+            bdfs = ["0000:b3:00.0", "0000:ca:00.0"]
+            self.assertEqual(vfio.host_iommu_aperture_bits(bdfs, sys_class=cls, sysfs=pci), 39)
+
+    def test_amd_owned_gpu_is_unknown(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            cls, pci = self._sysfs(td, {"ivhd0": ""}, {"0000:41:00.0": "ivhd0"})
+            self.assertIsNone(vfio.host_iommu_aperture_bits(["0000:41:00.0"], sys_class=cls, sysfs=pci))
+
 
 class BuildQemuCmdTests(unittest.TestCase):
     """QEMU argument assembly is pure, so its shape can be asserted without a GPU."""
