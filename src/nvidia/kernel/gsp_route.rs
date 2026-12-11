@@ -22,6 +22,7 @@ use nv_rs_core::rmapi::mem_mapper::{
 use nv_rs_core::rmapi::memory::{Backing, OsMemory};
 use nv_rs_core::rmapi::pid_info as pi;
 use nv_rs_core::rmapi::rusd;
+use nv_rs_core::rmapi::system::GpuTable;
 
 unsafe extern "C" {
     fn nv_rs_ga10x_note(
@@ -1090,7 +1091,7 @@ struct MigSub {
     used: bool,
     client: u32,
     object: u32,
-    gpu: u32,
+    gpu_minor: u32,
     swizz: u32,
 }
 
@@ -1098,7 +1099,7 @@ static mut MIG_SUB: [MigSub; 32] = [MigSub {
     used: false,
     client: 0,
     object: 0,
-    gpu: 0,
+    gpu_minor: 0,
     swizz: 0,
 }; 32];
 
@@ -1158,13 +1159,13 @@ fn mig_unpriv_profiling() -> bool {
     }
 }
 
-fn mig_sub_remember(client: u32, object: u32, gpu: u32, swizz: u32) {
+fn mig_sub_remember(client: u32, object: u32, gpu_minor: u32, swizz: u32) {
     let slots = mig_sub_slots();
     let mut free = None;
     let mut i = 0;
     while i < slots.len() {
         if slots[i].used && slots[i].client == client && slots[i].object == object {
-            slots[i].gpu = gpu;
+            slots[i].gpu_minor = gpu_minor;
             slots[i].swizz = swizz;
             return;
         }
@@ -1178,7 +1179,7 @@ fn mig_sub_remember(client: u32, object: u32, gpu: u32, swizz: u32) {
             used: true,
             client,
             object,
-            gpu,
+            gpu_minor,
             swizz,
         };
     }
@@ -1189,7 +1190,7 @@ fn mig_sub_find(client: u32, object: u32) -> Option<(u32, u32)> {
     let mut i = 0;
     while i < slots.len() {
         if slots[i].used && slots[i].client == client && slots[i].object == object {
-            return Some((slots[i].gpu, slots[i].swizz));
+            return Some((slots[i].gpu_minor, slots[i].swizz));
         }
         i += 1;
     }
@@ -1299,7 +1300,7 @@ fn mig_subscription_gate(
     class: u32,
     client: u32,
     parent: u32,
-    gpu: u32,
+    gpu_minor: Option<u32>,
     kernel_client: u32,
     params: &[u8],
 ) -> u32 {
@@ -1321,11 +1322,9 @@ fn mig_subscription_gate(
     };
     let admin = kernel || unsafe { nv_rs_os_capable_admin() };
     if class == 0xc637 {
-        let in_use = id <= 14
-            && nv_rs_core::rmapi::status::mig_gi_access_minor(gpu, id).is_some()
-            && mig_gi_slots().iter().any(|s| s.used && s.swizz == id);
+        let in_use = mig_gi_slots().iter().any(|s| s.used && s.swizz == id);
         return mig_gi_subscription_status(
-            gpu,
+            gpu_minor.unwrap_or(u32::MAX),
             id,
             in_use,
             probed,
@@ -1348,6 +1347,7 @@ fn mig_subscription_gate(
 #[inline(never)]
 fn mig_partitions_on_kernel_client(
     g: &mut Ga10xGpu,
+    gpus: &GpuTable,
     gpu: u32,
     client: u32,
     cmd: u32,
@@ -1446,21 +1446,23 @@ fn mig_partitions_on_kernel_client(
                     (fb_bytes >> 32) as u32,
                 );
             }
-            if n.swizz <= 14 {
-                let minor = nv_rs_core::rmapi::status::mig_gi_access_minor(gpu, n.swizz)
-                    .unwrap_or(0xffff);
-                if n.valid == 1 {
-                    mig_gi_cap_publish(gpu, n.swizz, 1);
-                } else {
-                    mig_drop_gi_caps(gpu, n.swizz);
+            // RM GPU IDs encode the PCI address. The proc tree uses Linux GPU minors.
+            if let Some(gpu_minor) = gpus.minor_of(gpu) {
+                if let Some(minor) = nv_rs_core::rmapi::status::mig_gi_access_minor(gpu_minor, n.swizz)
+                {
+                    if n.valid == 1 {
+                        mig_gi_cap_publish(gpu_minor, n.swizz, 1);
+                    } else {
+                        mig_drop_gi_caps(gpu_minor, n.swizz);
+                    }
+                    hw_note(
+                        b"mig gi cap (gpu, swizz, minor, present)\0",
+                        gpu_minor,
+                        n.swizz,
+                        minor,
+                        n.valid,
+                    );
                 }
-                hw_note(
-                    b"mig gi cap (gpu, swizz, minor, present)\0",
-                    gpu,
-                    n.swizz,
-                    minor,
-                    n.valid,
-                );
             }
         }
     } else if cmd == CMD_GPU_GET_PARTITIONS {
@@ -2653,7 +2655,7 @@ pub(crate) fn pre(
     // internal MIGMGR command on the kernel client instead. SET and CONFIGURE still require
     // admin or a live MIG config session at this call. GET does not; the global-list check
     // is applied to the reply. Resending the public command is still 0x1b.
-    r = mig_partitions_on_kernel_client(g, m.gpu, client, cmd, params, r);
+    r = mig_partitions_on_kernel_client(g, &node.gpus, m.gpu, client, cmd, params, r);
     if nv_rs_core::rmapi::status::mig_subscription_privileged(cmd) {
         let st = match r {
             Ok((s, _)) => s,
@@ -5724,11 +5726,12 @@ fn post_alloc(
             };
             let g = ga10x::get(par.gpu)?;
             let len = params.len().min(16);
+            let gpu_minor = node.gpus.minor_of(par.gpu);
             let gate = mig_subscription_gate(
                 class,
                 client,
                 parent,
-                par.gpu,
+                gpu_minor,
                 g.mem.info.client,
                 &params[..len],
             );
@@ -5760,7 +5763,9 @@ fn post_alloc(
             }
             fw::copy(&mut params[..len], p);
             if class == 0xc637 && id <= 14 {
-                mig_sub_remember(client, object, par.gpu, id);
+                if let Some(gpu_minor) = gpu_minor {
+                    mig_sub_remember(client, object, gpu_minor, id);
+                }
             }
             Some(record(g, mirror(par.gpu)).err().unwrap_or(0))
         }

@@ -8,7 +8,9 @@ namespace the command sees:
   /dev                       a read-only, nodev tmpfs holding only generic nodes
                              (null, zero, ...), /dev/nvidiactl and /dev/nvidia<N>
                              bind-mounted from the Rust nodes, and the
-                             /dev/char/195:<minor> symlinks
+                             /dev/char/195:<minor> symlinks; Rust capability
+                             nodes may also use a read-only /dev/nvidia-caps
+                             submount
   /proc/driver/nvidia        a staged directory: params (ModifyDeviceFiles: 0)
                              and gpus/<bdf>/
   /sys/module/<m>/initstate  left alone when the host has it, otherwise staged
@@ -145,6 +147,7 @@ class HostFacts:
     cap_proc_dirs: List[str] = dataclasses.field(default_factory=list)
     # Basenames under /dev/nvidia-caps/.
     cap_nodes: Dict[str, NodeInfo] = dataclasses.field(default_factory=dict)
+    cap_mig_minors: str = ""
 
 
 @dataclasses.dataclass
@@ -223,6 +226,7 @@ def gather_host_facts(config: Config) -> HostFacts:
     cap_proc_files: Dict[str, str] = {}
     cap_proc_dirs: List[str] = []
     cap_nodes: Dict[str, NodeInfo] = {}
+    cap_mig_minors = ""
     if rust_driver_version(version_text):
         cap_root = "/proc/driver/nvidia/capabilities"
         if os.path.isdir(cap_root):
@@ -234,6 +238,7 @@ def gather_host_facts(config: Config) -> HostFacts:
                     text = read_text(os.path.join(dirpath, filename))
                     if text is not None:
                         cap_proc_files[rel] = text
+            cap_mig_minors = read_text("/proc/driver/nvidia-caps/mig-minors") or ""
             for name in list_dir("/dev/nvidia-caps"):
                 if name.startswith("nvidia-cap"):
                     cap_nodes[name] = stat_node("/dev/nvidia-caps/" + name)
@@ -252,6 +257,7 @@ def gather_host_facts(config: Config) -> HostFacts:
         cap_proc_files=cap_proc_files,
         cap_proc_dirs=cap_proc_dirs,
         cap_nodes=cap_nodes,
+        cap_mig_minors=cap_mig_minors,
     )
 
 
@@ -343,24 +349,63 @@ def _symlink(path: str, target: str) -> Step:
     return Step("symlink", "%s -> %s" % (path, target), detail={"path": path, "target": target})
 
 
-def _cap_dev_steps(stage_dev: str, facts: HostFacts, blocked: Sequence[int]) -> List[Step]:
-    """Bind nvidia_rs /dev/nvidia-caps nodes. Missing nodes are a note, not a failure.
+def _cap_node_modes(facts: HostFacts) -> Dict[int, int]:
+    # GI/CI files are published after create, but mig-minors already names their
+    # future device minors. Only reserve rows for GPUs with a live proc directory.
+    modes = {}
+    dirs = set(facts.cap_proc_dirs)
+    for line in facts.cap_mig_minors.splitlines():
+        path, sep, minor = line.partition(" ")
+        gpu, _, access = path.partition("/")
+        if (sep and access and "capabilities/%s/mig" % gpu in dirs
+                and re.fullmatch(r"gi[0-9]+/(?:ci[0-9]+/)?access", access)
+                and minor.isdecimal() and int(minor) < 1 << 20):
+            modes[int(minor)] = 0o400  # DeviceFileMode of future GI/CI access files.
 
-    Modes are the host's (config is 0400). A --user that cannot open them is not a
-    plan error: stock leaves MIG config to root and to holders of that node.
-    """
-    steps = [_mkdir(os.path.join(stage_dev, "nvidia-caps"))]
-    rust_major = facts.chrdev_majors.get("nvidia-caps")
-    bound = 0
-    for name in sorted(facts.cap_nodes):
-        node = facts.cap_nodes[name]
-        if not (node.exists and node.is_chr and rust_major is not None
-                and node.major == rust_major and node.major not in blocked):
-            continue
-        steps.extend(_bind_node(stage_dev, os.path.join("nvidia-caps", name),
-                                "/dev/nvidia-caps/" + name, node, "nvidia_rs capability node"))
-        bound += 1
-    if bound == 0:
+    for text in facts.cap_proc_files.values():
+        fields = {}
+        for line in text.splitlines():
+            key, _, value = line.partition(":")
+            fields[key] = value.strip()
+        minor = fields.get("DeviceFileMinor", "")
+        mode = fields.get("DeviceFileMode", "")
+        if minor.isdecimal() and mode.isdecimal() and int(minor) < 1 << 20 and int(mode) <= 0o777:
+            modes[int(minor)] = int(mode)
+    return modes
+
+
+def _cap_dev_steps(stage_dev: str, facts: HostFacts, blocked: Sequence[int]) -> List[Step]:
+    """Keep delegated Rust caps nodes and stage any missing ones privately."""
+    caps_dir = os.path.join(stage_dev, "nvidia-caps")
+    steps = [_mkdir(caps_dir)]
+    major = facts.chrdev_majors.get("nvidia-caps")
+    existing = {}
+    missing = {}
+    if major is not None and major not in blocked:
+        existing = {name: node for name, node in facts.cap_nodes.items()
+                    if node.exists and node.is_chr and node.major == major
+                    and name == "nvidia-cap%d" % node.minor}
+        missing = {minor: mode for minor, mode in _cap_node_modes(facts).items()
+                   if "nvidia-cap%d" % minor not in existing}
+    if missing:
+        # Unlike /dev, this mount must allow device opens. Seal it before exec
+        # so the application cannot create a node with any other major/minor.
+        steps.append(_mount("private tmpfs for nvidia_rs capability nodes", "tmpfs",
+                            caps_dir, "tmpfs", ["nosuid", "noexec"], "mode=0755"))
+        for minor, mode in sorted(missing.items()):
+            name = "nvidia-cap%d" % minor
+            steps.append(Step(
+                "mknod", "stage /dev/nvidia-caps/%s (char %d:%d mode %04o owner 0:0)"
+                % (name, major, minor, mode), detail={"path": os.path.join(caps_dir, name),
+                                                     "major": major, "minor": minor, "mode": mode}))
+    for name, node in sorted(existing.items()):
+        rel = os.path.join("nvidia-caps", name)
+        steps.extend(_bind_node(stage_dev, rel, "/dev/nvidia-caps/" + name, node,
+                                "nvidia_rs capability node"))
+    if missing:
+        steps.append(_mount("make the private nvidia-caps mount read-only", None, caps_dir, None,
+                            ["remount", "bind", "rdonly", "nosuid", "noexec"]))
+    if not (existing or missing):
         steps.append(Step(
             "note",
             "no nvidia_rs /dev/nvidia-caps node to present; MIG config stays unavailable "
@@ -727,6 +772,16 @@ class Executor:
         check_stage_path(path, self.workdir)
         os.symlink(str(detail["target"]), path)
 
+    def do_mknod(self, detail: Dict[str, object]) -> None:
+        if not self.in_private_namespace:
+            raise LauncherError("mknod requested before the namespace check; aborting")
+        path = str(detail["path"])
+        check_stage_path(path, self.workdir)
+        mode = int(detail["mode"])
+        os.mknod(path, stat.S_IFCHR | mode, os.makedev(int(detail["major"]), int(detail["minor"])))
+        os.chown(path, 0, 0)
+        os.chmod(path, mode)
+
     def do_symlink_farm(self, detail: Dict[str, object]) -> None:
         for name in detail["names"]:
             self.do_symlink({"path": os.path.join(str(detail["directory"]), name),
@@ -1065,6 +1120,29 @@ def self_check() -> None:
                      and s.detail.get("target") == "/proc/driver/nvidia/capabilities"
                      and str(s.detail.get("source", "")).endswith("/live-capabilities"))
     assert live_save < cover_at < live_back
+
+    # GPU 0 exists at plan time, but gi3/access and ci0/access do not yet.
+    # An existing node with the right name but wrong rdev cannot stand in for gi3.
+    late_caps = dataclasses.replace(
+        owned_caps, cap_proc_dirs=[*owned_caps.cap_proc_dirs, "capabilities/gpu0/mig"],
+        cap_proc_files={**cap_files, "capabilities/nvlink/fabric-mgmt":
+                        "DeviceFileMinor: 0\nDeviceFileMode: 288\nDeviceFileModify: 0\n"},
+        cap_mig_minors="config 1\nmonitor 2\ngpu0/gi3/access 30\n"
+                       "gpu0/gi3/ci0/access 31\ngpu1/gi3/access 165\n",
+        cap_nodes={**owned_caps.cap_nodes, "nvidia-cap30": monitor_cap})
+    plan = build_plan(config(), late_caps)
+    caps_dir = os.path.join(work, "dev", "nvidia-caps")
+    staged = {os.path.basename(s.detail["path"]):
+              (s.detail["major"], s.detail["minor"], s.detail["mode"])
+              for s in plan.steps if s.kind == "mknod"}
+    assert staged == {"nvidia-cap0": (234, 0, 0o440),
+                      "nvidia-cap30": (234, 30, 0o400),
+                      "nvidia-cap31": (234, 31, 0o400)}, staged
+    caps_mounts = [s.detail["flags"] for s in plan.steps
+                   if s.kind == "mount" and s.detail["target"] == caps_dir]
+    assert caps_mounts == [["nosuid", "noexec"],
+                           ["remount", "bind", "rdonly", "nosuid", "noexec"]], caps_mounts
+    assert not any(m["source"] == "/dev/nvidia-caps/nvidia-cap30" for m in mounts(plan))
 
     plan = build_plan(config(), facts(
         version_text=stock_version, chrdev_majors=caps_majors,

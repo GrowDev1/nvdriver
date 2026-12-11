@@ -179,28 +179,6 @@ check_mig() {
         return 0
     fi
 
-    CAPS_MAJ=$(awk '$2=="nvidia-caps"{print $1; exit}' /proc/devices 2>/dev/null)
-    if [ -n "$CAPS_MAJ" ]; then
-        mkdir -p /dev/nvidia-caps 2>/dev/null || true
-        if [ -r /proc/driver/nvidia-caps/mig-minors ]; then
-            MINORS=$(awk '$1=="config" || $1=="monitor" || $1 ~ /^gpu0\//{print $2}' /proc/driver/nvidia-caps/mig-minors)
-        else
-            MINORS="1
-2"
-        fi
-        printf "%s\n" "$MINORS" | while read -r m; do
-            [ -n "$m" ] || continue
-            if [ ! -c "/dev/nvidia-caps/nvidia-cap$m" ]; then
-                mknod "/dev/nvidia-caps/nvidia-cap$m" c "$CAPS_MAJ" "$m" 2>/dev/null || continue
-                if [ "$m" = 2 ]; then
-                    chmod 0444 "/dev/nvidia-caps/nvidia-cap$m" 2>/dev/null || true
-                else
-                    chmod 0400 "/dev/nvidia-caps/nvidia-cap$m" 2>/dev/null || true
-                fi
-            fi
-        done
-    fi
-
     cleanup_mig() {
         RUN mig "$SMI" mig -i 0 -dci >/dev/null 2>&1 || true
         RUN mig "$SMI" mig -i 0 -dgi >/dev/null 2>&1 || true
@@ -219,12 +197,16 @@ check_mig() {
     fi
 
     LGIP=$(RUN mig "$SMI" mig -i 0 -lgip 2>/dev/null); mig_lgip_rc=$?
+    printf '%s\n' "$LGIP" | sed 's/^/SMI_OUT mig_lgip_rc /'
     prof_id=$(printf "%s\n" "$LGIP" | awk '{gsub(/\|/," "); if($1~/^[0-9]+$/ && $2=="MIG" && $4~/^[0-9]+$/ && $5~/^[1-9][0-9]*\/[0-9]+$/){print $4; exit}}')
 
     if [ "$CUR" = "Enabled" ] && [ -n "$prof_id" ]; then
         RUN mig "$SMI" mig -i 0 -cgi "$prof_id" -C >/tmp/smi.o 2>&1; mig_cgi_rc=$?; sed "s/^/SMI_OUT mig_cgi_rc /" /tmp/smi.o
         LGI=$(RUN mig "$SMI" mig -i 0 -lgi 2>/dev/null) || LGI=""
         LCI=$(RUN mig "$SMI" mig -i 0 -lci 2>/dev/null) || LCI=""
+        # The guest's final dmesg tail can lose these lines to GET_PARTITIONS spam.
+        dmesg | grep -E 'mig (gi cap|ci cap|subscription)|smc alloc|rt RM_ALLOC class=0xc63[78]' \
+            | sed 's/^/MIG_TRACE /'
         gi_ok=false
         ci_ok=false
         printf "%s\n" "$LGI" | grep -q MIG && gi_ok=true

@@ -1130,6 +1130,34 @@ mod tests {
     }
 
     #[test]
+    fn mig_routes_use_linux_minor_for_publication_and_subscription() {
+        // HW-MIG5: PCI-derived RM GPU ID 0x100, Linux minor 0, GI 3, CI 0.
+        // The kernel route is outside the cargo workspace; pin both boundary
+        // calls as well as running the actual capability status checks.
+        let route = include_str!("../../kernel/gsp_route.rs");
+        assert!(
+            route.contains("Some(gpu_minor) = gpus.minor_of(gpu)")
+                && route.contains("mig_gi_cap_publish(gpu_minor, n.swizz, 1)")
+                && route.contains("mig_drop_gi_caps(gpu_minor, n.swizz)"),
+            "SET publication"
+        );
+        assert!(
+            route.contains("let gpu_minor = node.gpus.minor_of(par.gpu);")
+                && route.contains("mig_sub_remember(client, object, gpu_minor, id)"),
+            "subscription alloc"
+        );
+        assert_eq!(
+            mig_gi_subscription_status(0, 3, true, 30, true, false),
+            OK.0
+        );
+        assert_eq!(
+            mig_gi_subscription_status(0x100, 3, true, 30, true, false),
+            INVALID_ARGUMENT.0
+        );
+        assert_eq!(mig_ci_subscription_status(0, 3, 0, true, 31), OK.0);
+    }
+
+    #[test]
     fn mig_caps_are_wired() {
         let src = include_str!("../../kernel/gsp_route.rs");
         assert!(src.contains("mig_describe_fill_memory"));
