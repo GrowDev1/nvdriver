@@ -1,0 +1,222 @@
+#!/bin/sh
+# GB202 VRAM persistence across a driver reload (REVIEW-SCRUB-8 condition 1). Runs inside the VFIO
+# guest as /repo/target/gb202_reload.sh, with nvidia_rs loaded by tools/vm/run_vfio_guest.py.
+# Three phases: fill N buffers, free, then rescan fresh buffers (a) in the same load, (b) after
+# rmmod + insmod with the same params, (c) after a PCI unbind + bind of the GPU. POSIX sh.
+# Prints exactly one JSON line ({"check":"vram_reload",...}) and exits 0; progress is RELOAD_LOG.
+REPO=${RELOAD_REPO:-/repo}
+U580=$REPO/target/u580
+export LD_LIBRARY_PATH="$U580:$U580/lib:${LD_LIBRARY_PATH:-}"
+export PYTHONPATH="$REPO/target/sp312:${PYTHONPATH:-}"
+BDF=${RELOAD_BDF:-0000:01:00.0}
+N=${RELOAD_N:-8}
+MIB=${RELOAD_MIB:-256}
+KO=${RELOAD_KO:-$REPO/kernel-open/nvidia_rs.ko}
+# run_guest.sh's insmod: run_vfio_guest.py adds pci_target and runtime_engines=1 to its --modparams.
+MODPARAMS=${RELOAD_MODPARAMS:-"pci_target=$BDF runtime_engines=1 gsp_abi=580 driver_version=580.178.04"}
+DEV=${RELOAD_DEV:-/dev}
+INSMOD=${RELOAD_INSMOD:-insmod}
+RMMOD=${RELOAD_RMMOD:-rmmod}
+PY=${RELOAD_PY:-python3}
+TMP=${RELOAD_TMP:-/tmp/reload$$}
+T_CUDA=${RELOAD_T_CUDA:-180}
+T_RMMOD=${RELOAD_T_RMMOD:-90}
+T_INSMOD=${RELOAD_T_INSMOD:-240}
+T_BIND=${RELOAD_T_BIND:-240}
+T_NODES=${RELOAD_T_NODES:-60}
+# Every step ends by this deadline, so the verdict prints before run_guest.sh's 1200 s VM timeout.
+DEADLINE=$(($(date +%s) + ${RELOAD_BUDGET:-900}))
+mkdir -p "$TMP"
+
+HELPER=${RELOAD_HELPER:-}
+if [ -z "$HELPER" ]; then
+    for c in "$REPO/gpu-trials/tools/gb202/vram_pattern.py" "$REPO/target/vram_pattern.py" "$(dirname "$0")/vram_pattern.py"; do
+        if [ -f "$c" ]; then
+            HELPER=$c
+            break
+        fi
+    done
+fi
+
+# The launcher bind-mounts a stub tree over /sys/module, so the module's live parameters are read
+# from a private sysfs mount.
+SYS=${RELOAD_SYS:-}
+if [ -z "$SYS" ]; then
+    SYS=$TMP/sys
+    mkdir -p "$SYS"
+    mount -t sysfs sysfs "$SYS" 2>/dev/null || SYS=/sys
+fi
+
+log() {
+    printf 'RELOAD_LOG %s\n' "$*"
+}
+
+STEPS=""
+STOP=0
+LAST=0
+
+# step NAME SECS CMD...: run CMD in the background and poll for its rc. A task stuck in D state
+# cannot be killed, so timeout(1) would wait on it forever; this loop gives up and moves on. A
+# timeout (rc 124) stops every later step: AGENTS.md treats it as a stop signal.
+step() {
+    name=$1
+    secs=$2
+    shift 2
+    left=$((DEADLINE - $(date +%s)))
+    [ "$secs" -le "$left" ] || secs=$left
+    if [ "$STOP" -ne 0 ]; then
+        LAST=255
+    else
+        rm -f "$TMP/$name.rc"
+        ( "$@" >"$TMP/$name.out" 2>&1; echo $? >"$TMP/$name.rc" ) &
+        pid=$!
+        t=0
+        while [ ! -s "$TMP/$name.rc" ] && [ "$t" -lt "$secs" ]; do
+            sleep 1
+            t=$((t + 1))
+        done
+        if [ -s "$TMP/$name.rc" ]; then
+            LAST=$(cat "$TMP/$name.rc")
+        else
+            kill -KILL "$pid" 2>/dev/null
+            LAST=124
+            STOP=1
+        fi
+        sed "s/^/RELOAD_OUT $name /" "$TMP/$name.out" 2>/dev/null | tail -n 20
+    fi
+    log "step $name rc=$LAST"
+    STEPS="$STEPS $name=$LAST"
+    return "$LAST"
+}
+
+skip() {
+    for s in "$@"; do
+        log "step $s rc=255 (not run)"
+        STEPS="$STEPS $s=255"
+    done
+}
+
+# cuda fill|scan N MIB, in the namespace launcher's private /dev. It is built from the
+# nvidia-rs-* nodes on every call, so it survives a reload; $name is the calling step's.
+cuda() {
+    if [ "${RELOAD_LAUNCH:-1}" = 0 ]; then
+        "$PY" "$HELPER" "$@"
+    else
+        python3 "$REPO/tools/rmapi_namespace_launcher.py" --gpu-node "0=$DEV/nvidia-rs-rmapi-gpu0" --bdf "0=$BDF" \
+            --workdir "$TMP/ns-$name" -- env LD_LIBRARY_PATH="$LD_LIBRARY_PATH" PYTHONPATH="$PYTHONPATH" "$PY" "$HELPER" "$@"
+    fi
+}
+
+# scan_hits NAME: the hits count from step NAME's scan output, empty when absent.
+scan_hits() {
+    sed -n 's/.*"hits":\([0-9][0-9]*\).*/\1/p' "$TMP/$1.out" 2>/dev/null | tail -n 1
+}
+
+check_params() {
+    for kv in $MODPARAMS; do
+        k=${kv%%=*}
+        want=${kv#*=}
+        got=$(cat "$SYS/module/nvidia_rs/parameters/$k" 2>/dev/null)
+        case "$want:$got" in
+            1:Y | 0:N) got=$want ;;
+        esac
+        echo "param $k want=$want got=$got"
+        [ "$got" = "$want" ] || return 1
+    done
+}
+
+wait_nodes() {
+    t=0
+    while [ "$t" -lt "$T_NODES" ]; do
+        if [ -e "$DEV/nvidia-rs-rmapi-ctl" ] && [ -e "$DEV/nvidia-rs-rmapi-gpu0" ]; then
+            return 0
+        fi
+        sleep 1
+        t=$((t + 1))
+    done
+    return 1
+}
+
+unload() {
+    for m in $(awk '$1 ~ /^nvidia_rs_/ { print $1 }' /proc/modules 2>/dev/null); do
+        "$RMMOD" "$m" || return
+    done
+    "$RMMOD" nvidia_rs
+}
+
+sysfs_write() {
+    echo "$1" >"$2"
+}
+
+dmesg -n 1 2>/dev/null || true
+log "bdf=$BDF n=$N mib=$MIB ko=$KO helper=$HELPER sys=$SYS modparams=$MODPARAMS"
+INLOAD_HITS=""
+RMMOD_HITS=""
+UNBIND_HITS=""
+LOADED=1
+
+if [ -z "$HELPER" ]; then
+    log "missing vram_pattern.py"
+    STEPS=" helper=127"
+    STOP=1
+fi
+
+# (a) Same load. Scrub-on-free must already make this clean.
+if step fill_inload "$T_CUDA" cuda fill "$N" "$MIB" && step scan_inload "$T_CUDA" cuda scan "$N" "$MIB"; then
+    INLOAD_HITS=$(scan_hits scan_inload)
+fi
+
+# (b) rmmod + insmod with the params the live module has.
+if step params 10 check_params; then
+    if step fill_rmmod "$T_CUDA" cuda fill "$N" "$MIB"; then
+        if step rmmod "$T_RMMOD" unload; then
+            LOADED=0
+            # shellcheck disable=SC2086
+            if ! step insmod "$T_INSMOD" "$INSMOD" "$KO" $MODPARAMS; then
+                skip nodes_rmmod params_after scan_rmmod
+            elif ! step nodes_rmmod "$((T_NODES + 5))" wait_nodes; then
+                skip params_after scan_rmmod
+            else
+                LOADED=1
+                step params_after 10 check_params
+                if step scan_rmmod "$T_CUDA" cuda scan "$N" "$MIB"; then
+                    RMMOD_HITS=$(scan_hits scan_rmmod)
+                fi
+            fi
+        else
+            skip insmod nodes_rmmod params_after scan_rmmod
+        fi
+    else
+        skip rmmod insmod nodes_rmmod params_after scan_rmmod
+    fi
+else
+    skip fill_rmmod rmmod insmod nodes_rmmod params_after scan_rmmod
+fi
+
+# (c) PCI unbind + bind of the GPU's function, module kept loaded.
+if [ "$LOADED" -eq 1 ] && step fill_unbind "$T_CUDA" cuda fill "$N" "$MIB"; then
+    if step unbind "$T_RMMOD" sysfs_write "$BDF" "$SYS/bus/pci/drivers/nvidia_rs/unbind"; then
+        if ! step bind "$T_BIND" sysfs_write "$BDF" "$SYS/bus/pci/drivers/nvidia_rs/bind"; then
+            skip nodes_unbind scan_unbind
+        elif ! step nodes_unbind "$((T_NODES + 5))" wait_nodes; then
+            skip scan_unbind
+        elif step scan_unbind "$T_CUDA" cuda scan "$N" "$MIB"; then
+            UNBIND_HITS=$(scan_hits scan_unbind)
+        fi
+    else
+        skip bind nodes_unbind scan_unbind
+    fi
+elif [ "$LOADED" -ne 1 ]; then
+    skip fill_unbind unbind bind nodes_unbind scan_unbind
+else
+    skip unbind bind nodes_unbind scan_unbind
+fi
+
+dmesg 2>/dev/null | grep -E 'nvidia_rs|Xid|Oops|BUG:' | tail -n 40 | sed 's/^/RELOAD_DMESG /'
+# shellcheck disable=SC2086
+LINE=$("$PY" "$HELPER" verdict $STEPS "inload_hits=$INLOAD_HITS" "rmmod_hits=$RMMOD_HITS" "unbind_hits=$UNBIND_HITS" 2>/dev/null | tail -n 1)
+case "$LINE" in
+    '{"check":"vram_reload"'*) printf '%s\n' "$LINE" ;;
+    *) printf '{"check":"vram_reload","rmmod_hits":null,"unbind_hits":null,"inload_hits":null,"passed":false,"failed_step":"verdict","steps":"%s"}\n' "$STEPS" ;;
+esac
+exit 0
