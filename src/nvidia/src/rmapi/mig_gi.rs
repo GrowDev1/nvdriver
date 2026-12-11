@@ -37,6 +37,7 @@ pub const fn rpc_traced_control(cmd: u32) -> bool {
             | 0x2080_017e
             | 0x2080_0a43
             | 0x2080_0a44
+            | 0x2080_0a4c
             | 0x2080_0a53
             | 0x2080_0a61
             | 0x2080_0a66

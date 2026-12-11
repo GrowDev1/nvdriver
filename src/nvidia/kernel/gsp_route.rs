@@ -1596,6 +1596,61 @@ fn mig_subscription_gate(
     nv_rs_core::rmapi::status::OK.0
 }
 
+/// `subdeviceCtrlCmdGpuSetPartitioningMode_IMPL`: the public `0x20800183` stays
+/// here. GSP-RM gets `0x20800aa3` on the kernel client, then `GET_SMC_MODE`.
+/// A pending mode is still success: stock leaves the real switch for the next
+/// GPU reset and does not send anything else.
+#[inline(never)]
+fn mig_partitioning_mode(g: &mut Ga10xGpu, top: &mut [u8], params: &mut [u8]) -> Option<i32> {
+    use nv_rs_core::rmapi::status::{
+        mig_partitioning_mode_kernel_cmd, CMD_GPU_SET_PARTITIONING_MODE,
+        CMD_INTERNAL_GPU_GET_SMC_MODE,
+    };
+    let Some(kcmd) = mig_partitioning_mode_kernel_cmd(CMD_GPU_SET_PARTITIONING_MODE) else {
+        return None;
+    };
+    let mode = rd(params, 0);
+    let (ic, isub) = (g.mem.info.client, g.mem.info.subdevice);
+    if ic == 0 || isub == 0 {
+        hw_note(
+            b"mig partitioning mode: no kernel client (ic, isub, mode)\0",
+            ic,
+            isub,
+            mode,
+            0,
+        );
+        wr(top, 28, ST_INVALID_STATE);
+        return Some(0);
+    }
+    let ctrl_st = |r: Result<(u32, bool), (i32, bool)>| -> u32 {
+        match fw::route_control_copyback(r, 4) {
+            Some(Ok(_)) => 0,
+            Some(Err(st)) => st,
+            None => ST_NOT_SUPPORTED,
+        }
+    };
+    let mut p = [0u8; 4];
+    wr(&mut p, 0, mode);
+    let kst = ctrl_st(g.rm_control_with_copyback_staged(ic, isub, kcmd, &mut p));
+    hw_note(
+        b"mig partitioning mode (mode, ic, isub, kst)\0",
+        mode,
+        ic,
+        isub,
+        kst,
+    );
+    if kst != 0 {
+        wr(top, 28, kst);
+        return Some(0);
+    }
+    let mut q = [0u8; 4];
+    let qst =
+        ctrl_st(g.rm_control_with_copyback_staged(ic, isub, CMD_INTERNAL_GPU_GET_SMC_MODE, &mut q));
+    hw_note(b"mig smc mode (smc, qst, mode)\0", rd(&q, 0), qst, mode, 0);
+    wr(top, 28, qst);
+    Some(0)
+}
+
 /// Reissue SET / GET / CONFIGURE as the internal MIGMGR command on the kernel
 /// client. SET records swizzId and the memory span. GET fills a zero memSize
 /// and applies the bGetAll admin check to the reply.
@@ -2951,6 +3006,11 @@ pub(crate) fn pre(
             wr(top, 28, ST_INSUFFICIENT_PERMISSIONS);
             return Some(0);
         }
+    }
+    // Public SET_PARTITIONING_MODE is CPU-RM's. Stock sends internal 0x20800aa3 on the
+    // kernel client and never this command. Forwarding 0x183 is what r60 did; aa3 was absent.
+    if cmd == nv_rs_core::rmapi::status::CMD_GPU_SET_PARTITIONING_MODE && m.class == 0x2080 {
+        return mig_partitioning_mode(g, top, params);
     }
     let mut r = g.rm_control_with_copyback_staged(client, object, cmd, params);
     // Public MIG commands come back 0x1b from GSP on the userspace client. Stock sends the

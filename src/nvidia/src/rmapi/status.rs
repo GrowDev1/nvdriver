@@ -121,6 +121,29 @@ pub fn mig_subscription_refused(cmd: u32, admin: bool, mig_config: bool) -> bool
     mig_subscription_privileged(cmd) && !admin && !mig_config
 }
 
+/// `NV2080_CTRL_CMD_GPU_SET_PARTITIONING_MODE`. CPU-RM only: flags `0x4`
+/// (privileged), no `ROUTE_TO_PHYSICAL`. Stock sends [`CMD_INTERNAL_MIGMGR_SET_PARTITIONING_MODE`]
+/// on the kernel client and does not forward this command to GSP-RM.
+pub const CMD_GPU_SET_PARTITIONING_MODE: u32 = 0x2080_0183;
+
+/// `NV2080_CTRL_CMD_INTERNAL_MIGMGR_SET_PARTITIONING_MODE`. Same 4-byte
+/// `partitioningMode` as the public command. Flags `0xc0` (internal, route to physical).
+pub const CMD_INTERNAL_MIGMGR_SET_PARTITIONING_MODE: u32 = 0x2080_0aa3;
+
+/// `NV2080_CTRL_CMD_INTERNAL_GPU_GET_SMC_MODE`. One `smcMode` word.
+/// `kmigmgrSetPartitioningMode` reads it after the internal mode command.
+pub const CMD_INTERNAL_GPU_GET_SMC_MODE: u32 = 0x2080_0a4c;
+
+/// Public partitioning-mode command stock replaces with the internal one.
+/// Any other command is `None` (it is not this translation).
+pub fn mig_partitioning_mode_kernel_cmd(cmd: u32) -> Option<u32> {
+    if cmd == CMD_GPU_SET_PARTITIONING_MODE {
+        Some(CMD_INTERNAL_MIGMGR_SET_PARTITIONING_MODE)
+    } else {
+        None
+    }
+}
+
 /// `NV2080_CTRL_CMD_GPU_GET_PARTITIONS`. Same bytes as the internal get below.
 pub const CMD_GPU_GET_PARTITIONS: u32 = 0x2080_0175;
 
@@ -825,6 +848,29 @@ mod tests {
         assert!(objs.contains("media falcon info begin"));
         assert!(objs.contains("media promote begin"));
         assert!(objs.contains("media rm_alloc begin"));
+    }
+
+    #[test]
+    fn mig_partitioning_mode_is_the_internal_command() {
+        assert_eq!(
+            mig_partitioning_mode_kernel_cmd(CMD_GPU_SET_PARTITIONING_MODE),
+            Some(CMD_INTERNAL_MIGMGR_SET_PARTITIONING_MODE)
+        );
+        assert_eq!(CMD_INTERNAL_MIGMGR_SET_PARTITIONING_MODE, 0x2080_0aa3);
+        assert_eq!(CMD_INTERNAL_GPU_GET_SMC_MODE, 0x2080_0a4c);
+        assert_ne!(
+            mig_partitioning_mode_kernel_cmd(CMD_GPU_SET_PARTITIONING_MODE),
+            Some(CMD_GPU_SET_PARTITIONING_MODE)
+        );
+        assert_eq!(
+            mig_partitioning_mode_kernel_cmd(CMD_GPU_SET_PARTITIONS),
+            None
+        );
+        let src = include_str!("../../kernel/gsp_route.rs");
+        assert!(src.contains("mig_partitioning_mode_kernel_cmd"));
+        assert!(src.contains("return mig_partitioning_mode(g, top, params)"));
+        assert!(src.contains("mig partitioning mode (mode, ic, isub, kst)"));
+        assert!(src.contains("mig smc mode (smc, qst, mode)"));
     }
 
     #[test]
