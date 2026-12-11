@@ -1205,10 +1205,19 @@ mod tests {
         assert!(src.contains("nv_rs_mig_gi_cap_set"));
         assert!(src.contains("nv_rs_mig_ci_cap_set"));
         assert!(src.contains("nv_rs_mig_cap_fd_minor"));
+        // stock nvidia-smi opens the CI access file right after the create returns
+        assert!(src.contains(
+            "if copied_back && matches!(r, Ok((0, _))) {\n        mig_publish_exec_caps(client, object, cmd, params);"
+        ));
+        assert!(src.contains("mig_ci_cap_publish(gpu, swizz, ci, 1);"));
         let c = include_str!("../../../../kernel-open/nvidia/rmapi_node.c");
         assert!(c.contains("nv_rs_mig_gi_cap_set"));
+        assert!(c.contains(
+            "void nv_rs_mig_ci_cap_set(u32 gpu, u32 gi, u32 ci, u32 present)\n{\n    char name[8];"
+        ));
         assert!(c.contains("nv_rs_mig_cap_fd_minor"));
         let launch = include_str!("../../../../tools/rmapi_namespace_launcher.py");
+        assert!(launch.contains("/proc/driver/nvidia-caps/mig-minors"));
         assert!(launch.contains("/proc/driver/nvidia/capabilities"));
         assert!(launch.contains("live-capabilities"));
     }
