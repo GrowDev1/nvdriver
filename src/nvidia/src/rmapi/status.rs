@@ -1158,6 +1158,46 @@ mod tests {
     }
 
     #[test]
+    fn mig_subscription_metadata_follows_mirror_lifetime() {
+        let route = include_str!("../../kernel/gsp_route.rs");
+        let clear = route.split_once("fn clear_mirror_slot(").unwrap().1;
+        let clear = clear.split_once("\nfn rd(").unwrap().0;
+        assert!(
+            clear.contains("mig_sub_drop_object(e.client, e.object)"),
+            "implicit file close and subtree removal must retire GI subscription metadata"
+        );
+        let alloc = route
+            .split_once("c if fw::gsp_smc_subscription_class(c)")
+            .unwrap()
+            .1;
+        assert!(
+            alloc
+                .find("if let Err(st) = record(g, mirror(par.gpu))")
+                .unwrap()
+                < alloc
+                    .find("mig_sub_remember(client, object, gpu_minor, id)")
+                    .unwrap(),
+            "cannot retain metadata for an unrecorded mirror"
+        );
+    }
+
+    #[test]
+    fn mig_ci_create_reports_published_gsp_timeout() {
+        let route = include_str!("../../kernel/gsp_route.rs");
+        let reply = route
+            .split_once("b\"mig subscription (cmd, status)\\0\"")
+            .unwrap()
+            .1;
+        let reply = reply
+            .split_once("fw::route_control_copyback(r, params.len())")
+            .unwrap()
+            .0;
+        assert!(reply.contains("cmd == 0xc637_0101"));
+        assert!(reply.contains("Err((crate::ga10x_gsp::ETIMEDOUT, true))"));
+        assert!(reply.contains("wr(top, 28, nv_rs_core::rmapi::status::TIMEOUT.0)"));
+    }
+
+    #[test]
     fn mig_caps_are_wired() {
         let src = include_str!("../../kernel/gsp_route.rs");
         assert!(src.contains("mig_describe_fill_memory"));

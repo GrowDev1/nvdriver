@@ -332,6 +332,9 @@ fn clear_mirror_slot(idx: usize) {
     if !e.used {
         return;
     }
+    if e.class == 0xc637 {
+        mig_sub_drop_object(e.client, e.object);
+    }
     if e.class != CLASS_ROOT {
         let b = mirror_bucket_idx(e.client, e.object);
         let target = (idx + 1) as u16;
@@ -1202,17 +1205,6 @@ fn mig_sub_drop_object(client: u32, object: u32) {
     let mut i = 0;
     while i < slots.len() {
         if slots[i].used && slots[i].client == client && slots[i].object == object {
-            slots[i].used = false;
-        }
-        i += 1;
-    }
-}
-
-fn mig_sub_drop_client(client: u32) {
-    let slots = mig_sub_slots();
-    let mut i = 0;
-    while i < slots.len() {
-        if slots[i].used && slots[i].client == client {
             slots[i].used = false;
         }
         i += 1;
@@ -2662,6 +2654,12 @@ pub(crate) fn pre(
             Err((e, _)) => 0x8000_0000 | e as u32,
         };
         hw_note(b"mig subscription (cmd, status)\0", cmd, st, 0, 0);
+        // A published create may have reached GSP-RM. Return the transport
+        // timeout like stock; don't retry it or publish a CI without a reply.
+        if cmd == 0xc637_0101 && matches!(r, Err((crate::ga10x_gsp::ETIMEDOUT, true))) {
+            wr(top, 28, nv_rs_core::rmapi::status::TIMEOUT.0);
+            return Some(0);
+        }
     }
     // Remove artificial GeForce 8-session concurrent NVENC limit (`0x2080_8163`, kind 0) when
     // GSP-RM rejects session 9+ with `0x69`, preserving staged fallback for all other outcomes.
@@ -3551,11 +3549,9 @@ pub(crate) fn post(
             let (root, parent, object) = (rd(top, 0), rd(top, 4), rd(top, 8));
             if object == root {
                 release_mig_config_client(root);
-                mig_sub_drop_client(root);
                 free_client(&mut node.gpu_nice, root);
             } else {
                 release_mig_config_object(root, object);
-                mig_sub_drop_object(root, object);
                 // Cancel any queued or in-flight `0x78`/`0x7e` callbacks for this object before
                 // returning to the caller.
                 purge_deferred_kcbs(root, object);
@@ -5762,12 +5758,15 @@ fn post_alloc(
                 return Some(st);
             }
             fw::copy(&mut params[..len], p);
+            if let Err(st) = record(g, mirror(par.gpu)) {
+                return Some(st);
+            }
             if class == 0xc637 && id <= 14 {
                 if let Some(gpu_minor) = gpu_minor {
                     mig_sub_remember(client, object, gpu_minor, id);
                 }
             }
-            Some(record(g, mirror(par.gpu)).err().unwrap_or(0))
+            Some(0)
         }
         // pure GSP-side objects below a mirrored device / subdevice / display:
         // NV2081_BINAPI, Display RM classes (0x0073 DispCommon, NvDisplay *70, DispSfUser *71,
