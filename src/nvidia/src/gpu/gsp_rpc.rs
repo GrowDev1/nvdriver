@@ -759,28 +759,21 @@ pub struct MigRunlistBuffer {
 
 /// 580.178.04 `kmigmgrCreateGPUInstanceRunlists_FWCLIENT` (+0x1a3, +0x1d3,
 /// +0x1e1, +0x25f): two descriptors per runlist, followed by the mask and swizz ID.
-/// The caller owns the buffers and supplies their allocated GPU addresses and actual sizes.
+/// The caller owns the buffers: `buffer(runlist, index)` gives each one's GPU address and actual size.
 pub fn encode_mig_runlist_promotion(
     swizz: u32,
-    runlists: &[(u32, [MigRunlistBuffer; 2])],
+    mask: u64,
+    buffer: impl Fn(u32, usize) -> MigRunlistBuffer,
     out: &mut [u8],
 ) -> Result<(), Error> {
     let out = out
         .get_mut(..MIG_RUNLIST_PROMOTE_BYTES)
         .ok_or(Error::BufferTooSmall)?;
-    let mut mask = 0u64;
-    for (id, _) in runlists {
-        let bit = 1u64.checked_shl(*id).ok_or(Error::BadLength)?;
-        if mask & bit != 0 {
-            return Err(Error::BadLength);
-        }
-        mask |= bit;
-    }
-
     idx::zero(out);
-    for (id, pair) in runlists {
-        for (index, d) in pair.iter().enumerate() {
-            let off = (*id as usize * 2 + index) * 32;
+    for id in (0..64u32).filter(|id| mask >> id & 1 != 0) {
+        for index in 0..2 {
+            let d = buffer(id, index);
+            let off = (id as usize * 2 + index) * 32;
             idx::put_u64(out, off, d.base);
             idx::put_u64(out, off + 8, d.actual_size);
             idx::put_u64(out, off + 16, d.alignment);
@@ -1615,7 +1608,14 @@ mod tests {
         };
         let mut params = [0xff; 4112];
         let mut frame = [0xff; 4152];
-        encode_mig_runlist_promotion(3, &[(63, [a, b]), (2, [c, d])], &mut params).unwrap();
+        let pick = |id, i| match (id, i) {
+            (63, 0) => a,
+            (63, _) => b,
+            (2, 0) => c,
+            (2, _) => d,
+            _ => unreachable!(),
+        };
+        encode_mig_runlist_promotion(3, 1 << 63 | 1 << 2, pick, &mut params).unwrap();
         let control = RmControlHeader {
             client: 0xa000_0001,
             object: 0xa000_0003,
@@ -1655,9 +1655,7 @@ mod tests {
             cpu_cache_attrib: 2,
         };
         let mut out = [0xa5; 4112];
-        assert!(encode_mig_runlist_promotion(3, &[(64, [d; 2])], &mut out).is_err());
-        assert!(encode_mig_runlist_promotion(3, &[(0, [d; 2]); 2], &mut out).is_err());
-        assert!(encode_mig_runlist_promotion(3, &[], &mut out[..4111]).is_err());
+        assert!(encode_mig_runlist_promotion(3, 1, |_, _| d, &mut out[..4111]).is_err());
         assert!(out.iter().all(|&x| x == 0xa5));
     }
 

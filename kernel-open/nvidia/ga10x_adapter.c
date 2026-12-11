@@ -210,6 +210,21 @@ void nv_rs_ga10x_text(struct nv_rs_pci *pci, const char *what, u32 a, u32 b, u32
                 (int)min_t(u32, len, 256), text ? (const char *)text : "");
 }
 
+/* _kgspLogXid119 (kernel_gsp.c:2196), printed the way kernel_rc.c XID_PRINT_WITH_ATTR prints an Xid */
+void nv_rs_ga10x_xid119(struct nv_rs_pci *pci, u64 seconds, u32 function, const char *name, u32 name_len,
+                        u32 seq, u64 data0, u64 data1);
+void nv_rs_ga10x_xid119(struct nv_rs_pci *pci, u64 seconds, u32 function, const char *name, u32 name_len,
+                        u32 seq, u64 data0, u64 data1)
+{
+    struct device *dev = pci ? nv_rs_pci_device(pci) : NULL;
+    struct pci_dev *pdev = dev && dev_is_pci(dev) ? to_pci_dev(dev) : NULL;
+
+    pr_err("NVRM: Xid (PCI:%04x:%02x:%02x): 119, pid=%d, name=%s, Timeout after %llus of waiting for RPC response from GSP! Expected function %u (%.*s) sequence %u (0x%llx 0x%llx).\n",
+           pdev ? pci_domain_nr(pdev->bus) : 0, pdev ? pdev->bus->number : 0,
+           pdev ? PCI_SLOT(pdev->devfn) : 0, task_pid_nr(current), current->comm,
+           seconds, function, name ? (int)min_t(u32, name_len, 64) : 7, name ? name : "Unknown", seq, data0, data1);
+}
+
 /* process context only */
 void nv_rs_os_sleep_us(u32 us);
 void nv_rs_os_sleep_us(u32 us)

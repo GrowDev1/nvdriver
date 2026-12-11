@@ -7,6 +7,7 @@ use super::status::{
     MIG_GI_SLOTS, MIG_SET_BYTES, MIG_SET_ENTRY, MIG_SET_FLAG, MIG_SET_INFO, MIG_SET_VALID,
 };
 use crate::gpu::gsp_gmc::{FbRegion, FB_REGION_MAX};
+use crate::gpu::gsp_rpc::MigRunlistBuffer;
 use crate::le::idx;
 use nv_rs_abi::NvStatus;
 
@@ -36,9 +37,85 @@ pub const fn rpc_traced_control(cmd: u32) -> bool {
             | 0x2080_0a43
             | 0x2080_0a44
             | 0x2080_0a53
+            | 0x2080_0a61
             | 0x2080_0aa3..=0x2080_0aa5
+            | 0x2080_0aa8
             | 0xc637_0000..=0xc638_ffff
     )
+}
+
+/// `NV2080_CTRL_CMD_INTERNAL_MIGMGR_EXPORT_GPU_INSTANCE`: swizzId, uuid[16], then the exported info, its
+/// `enginesMask[4]` (RM engine types) at 24.
+pub const MIG_EXPORT_CMD: u32 = 0x2080_0aa8;
+pub const MIG_EXPORT_BYTES: usize = 80;
+/// `NV2080_CTRL_CMD_INTERNAL_FIFO_GET_NUM_CHANNELS`: { runlistId, numChannels }.
+pub const FIFO_NUM_CHANNELS_CMD: u32 = 0x2080_0a61;
+
+/// `kmigmgrIsEnginePartitionable_IMPL`: GR, COPY, NVDEC, NVENC, NVJPEG and OFA (`gpu_engine_type.h`).
+pub const fn engine_partitionable(rm_engine_type: usize) -> bool {
+    matches!(rm_engine_type, 0x01..=0x28 | 0x36..=0x3f)
+}
+
+/// The runlists `kmigmgrCreateGPUInstanceRunlists_FWCLIENT` promotes: those of the exported GI's partitionable
+/// engines, by the device-info table (`runlist`, indexed by RM engine type). Every partitionable type is below 64,
+/// so only `enginesMask[0]` counts. `None` for a short reply or a runlist id stock refuses (64 and up).
+pub fn gi_runlist_mask(export: &[u8], runlist: &[u8; 0x40], valid: &[bool; 0x40]) -> Option<u64> {
+    let engines = idx::u64(export.get(..MIG_EXPORT_BYTES)?, 24);
+    let mut mask = 0u64;
+    for t in (0..0x40).filter(|&t| engines >> t & 1 != 0 && engine_partitionable(t) && valid[t]) {
+        mask |= 1u64.checked_shl(u32::from(runlist[t]))?;
+    }
+    Some(mask)
+}
+
+/// Two runlist buffers per runlist of `mask`, back to back from one base, in runlist order.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RunlistPlan {
+    pub mask: u64,
+    pub size: u64,
+    pub align: u64,
+    pub stride: u64,
+}
+
+impl RunlistPlan {
+    /// `kfifoGetRunlistBufInfo_IMPL` without per-runlist channel RAM (SR-IOV off, as this driver boots GSP-RM):
+    /// 16-byte entries for every channel and one TSG per channel. Alignment `1 << kfifoRunlistGetBaseShift`:
+    /// GA100 12, GB20x 8, otherwise GA102's 10. `None` for no channels (stock asserts `numChannels > 0`).
+    pub fn new(mask: u64, num_channels: u32, boot42_arch: u32, boot42_impl: u32) -> Option<Self> {
+        if num_channels == 0 {
+            return None;
+        }
+        let shift = match (boot42_arch, boot42_impl) {
+            (0x17, 0) => 12,
+            (0x1b, _) => 8,
+            _ => 10,
+        };
+        let size = 32 * u64::from(num_channels);
+        let align = 1u64 << shift;
+        Some(Self {
+            mask,
+            size,
+            align,
+            stride: size.next_multiple_of(align),
+        })
+    }
+
+    pub fn bytes(&self) -> u64 {
+        2 * u64::from(self.mask.count_ones()) * self.stride
+    }
+
+    /// Buffer `index` (0 or 1) of `runlist` in the block at `base`: ADDR_FBMEM, write-combined
+    /// (`kfifoRunlistGetBufAllocParams_IMPL`).
+    pub fn buffer(&self, base: u64, runlist: u32, index: usize) -> MigRunlistBuffer {
+        let before = u64::from((self.mask & ((1u64 << runlist) - 1)).count_ones());
+        MigRunlistBuffer {
+            base: base + (2 * before + index as u64) * self.stride,
+            actual_size: self.size,
+            alignment: self.align,
+            address_space: 2,
+            cpu_cache_attrib: 2,
+        }
+    }
 }
 
 /// The inputs of `memmgrSetPartitionableMem_IMPL` (mem_mgr.c:2334-2468), PMA path.

@@ -11,8 +11,9 @@ use std::vec::Vec;
 const MIG_SET_BYTES: usize = 0x188;
 
 use super::mig_gi::{
-    mig_capable, overlaps, partitionable_reply, partitionable_request, rpc_traced_control,
-    Partitionable, PartitionableRequest, PARTITIONABLE_MEM_BYTES,
+    engine_partitionable, gi_runlist_mask, mig_capable, overlaps, partitionable_reply,
+    partitionable_request, rpc_traced_control, Partitionable, PartitionableRequest, RunlistPlan,
+    MIG_EXPORT_BYTES, PARTITIONABLE_MEM_BYTES,
 };
 use crate::gpu::gsp_gmc::FbRegion;
 
@@ -216,9 +217,11 @@ fn mig_rpc_trace_covers_every_gi_and_ci_subscription_control() {
         0x2080_0a43,
         0x2080_0a44,
         0x2080_0a53,
+        0x2080_0a61,
         0x2080_0aa3,
         0x2080_0aa4,
         0x2080_0aa5,
+        0x2080_0aa8,
         0xc637_0000,
         0xc637_0101,
         0xc637_0102,
@@ -241,6 +244,88 @@ fn mig_rpc_trace_covers_every_gi_and_ci_subscription_control() {
     ] {
         assert!(!rpc_traced_control(cmd), "{cmd:#x}");
     }
+}
+
+// kmigmgrIsEnginePartitionable_IMPL over gpu_engine_type.h: GR 1..8, COPY 9..0x1c, NVDEC 0x1d..0x24,
+// NVENC 0x25..0x28, NVJPEG 0x36..0x3d, OFA 0x3e..0x3f.
+#[test]
+fn mig_gi_partitionable_engines_are_the_stock_ranges() {
+    for t in [
+        1, 8, 9, 0x1c, 0x1d, 0x24, 0x25, 0x28, 0x36, 0x3d, 0x3e, 0x3f,
+    ] {
+        assert!(engine_partitionable(t), "{t:#x}");
+    }
+    for t in [0, 0x29, 0x2d, 0x31, 0x35, 0x40, 0x53] {
+        assert!(!engine_partitionable(t), "{t:#x}");
+    }
+}
+
+// HW-MIG14 (r26): the GI create sent 0x20800aa5 and nothing else, so GSP-RM never got the runlists
+// kmigmgrCreateGPUInstanceRunlists_FWCLIENT promotes: one per partitionable engine of the exported GI.
+#[test]
+fn mig_gi_runlists_are_the_partitionable_engines_of_the_export() {
+    let mut export = [0u8; MIG_EXPORT_BYTES];
+    idx::put_u32(&mut export, 0, 3);
+    // GR0, COPY2 (GR0's runlist), NVDEC0, NVENC0 (no device-info entry), SW, SEC2, OFA0; bit 0x41 in enginesMask[1]
+    let engines = [1u32, 0xb, 0x1d, 0x25, 0x2d, 0x31, 0x3e];
+    let mask = engines.iter().fold(0u64, |m, &t| m | 1 << t);
+    idx::put_u64(&mut export, 24, mask);
+    idx::put_u64(&mut export, 32, 1 << 1);
+    let mut runlist = [0u8; 0x40];
+    let mut valid = [false; 0x40];
+    for (t, rl) in [
+        (1usize, 0u8),
+        (0xb, 0),
+        (0x1d, 9),
+        (0x2d, 5),
+        (0x31, 7),
+        (0x3e, 12),
+        (2, 3),
+    ] {
+        runlist[t] = rl;
+        valid[t] = true;
+    }
+    // a stale runlist id without a device-info entry
+    runlist[0x25] = 4;
+    assert_eq!(
+        gi_runlist_mask(&export, &runlist, &valid),
+        Some(1 << 0 | 1 << 9 | 1 << 12)
+    );
+    // stock refuses a runlist id past its 64-bit runlistIdMask
+    runlist[0x3e] = 64;
+    assert_eq!(gi_runlist_mask(&export, &runlist, &valid), None);
+    assert_eq!(gi_runlist_mask(&export[..56], &runlist, &valid), None);
+}
+
+// kfifoGetRunlistBufInfo_IMPL without per-runlist channel RAM (SR-IOV off): 16-byte entries for every channel and
+// one TSG per channel; base alignment 1 << kfifoRunlistGetBaseShift (GA100 12, GB202 8, otherwise GA102's 10).
+#[test]
+fn mig_gi_runlist_buffers_follow_stock_sizes() {
+    let mask = 1u64 << 0 | 1 << 9;
+    let gb202 = RunlistPlan::new(mask, 2048, 0x1b, 2).unwrap();
+    assert_eq!(
+        (gb202.size, gb202.align, gb202.stride),
+        (0x1_0000, 0x100, 0x1_0000)
+    );
+    assert_eq!(gb202.bytes(), 4 * 0x1_0000);
+    let ga100 = RunlistPlan::new(mask, 3, 0x17, 0).unwrap();
+    assert_eq!(
+        (ga100.size, ga100.align, ga100.stride),
+        (96, 0x1000, 0x1000)
+    );
+    assert_eq!(RunlistPlan::new(mask, 3, 0x18, 0).unwrap().align, 0x400);
+    assert_eq!(RunlistPlan::new(mask, 0, 0x1b, 2), None);
+    assert_eq!(RunlistPlan::new(0, 2048, 0x1b, 2).unwrap().bytes(), 0);
+
+    let base = 0x17_b0a0_0000;
+    let b = gb202.buffer(base, 9, 1);
+    assert_eq!(b.base, base + 3 * 0x1_0000);
+    assert_eq!((b.actual_size, b.alignment), (0x1_0000, 0x100));
+    // ADDR_FBMEM, NV_MEMORY_WRITECOMBINED (kfifoRunlistGetBufAllocParams_IMPL)
+    assert_eq!((b.address_space, b.cpu_cache_attrib), (2, 2));
+    assert_eq!(gb202.buffer(base, 0, 0).base, base);
+    assert_eq!(gb202.buffer(base, 0, 1).base, base + 0x1_0000);
+    assert_eq!(gb202.buffer(base, 9, 0).base, base + 2 * 0x1_0000);
 }
 
 #[test]

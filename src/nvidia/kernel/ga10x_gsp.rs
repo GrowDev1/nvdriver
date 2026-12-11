@@ -26,6 +26,7 @@ use nv_rs_core::gpu::fsp;
 use nv_rs_core::gpu::ga10x_gsp::{self as fw, function, GSP_PAGE};
 use nv_rs_core::gpu::gsp_boot::GspFirmwareChipFamily;
 use nv_rs_core::gpu::gsp_image::GspFirmware;
+use nv_rs_core::gpu::gsp_rpc_codec::lookup_rpc;
 use nv_rs_core::gpu::gsp_sequencer::Command;
 use nv_rs_core::gpu::{gsp_gmc, msgq_gmc};
 
@@ -50,6 +51,16 @@ unsafe extern "C" {
         c: u32,
         text: *const u8,
         len: u32,
+    );
+    fn nv_rs_ga10x_xid119(
+        pci: *mut c_void,
+        seconds: u64,
+        function: u32,
+        name: *const u8,
+        name_len: u32,
+        seq: u32,
+        data0: u64,
+        data1: u64,
     );
     fn nv_rs_ga10x_cfg_read32(pci: *mut c_void, offset: u32, value: *mut u32) -> i32;
     fn nv_rs_ga10x_cfg_write32(pci: *mut c_void, offset: u32, value: u32) -> i32;
@@ -659,6 +670,11 @@ pub(crate) struct Ga10xGsp {
     /// Saved GA100 factory HBM2e `HbmCoeff` when `ga100_hbm_ndiv` tuned the PLL (`0` = untouched).
     ga100_hbm_baseline: u32,
     seq_mismatch: u32,
+    /// Once stalled, every request is refused before it is queued, as stock's `bFatalError` does.
+    rpc_health: fw::RpcHealth,
+    /// (function, sequence, stock debug data) of the last request queued, for the Xid 119 line.
+    last_tx: (u32, u32, u64, u64),
+    refused: u32,
     pub boot_id: nv_rs_core::gpu::chip_arch::BootId,
     pub fw_family: nv_rs_core::gpu::gsp_boot::GspFirmwareChipFamily,
     /// True when `NV_FUSE_STATUS_OPT_DISPLAY` (`0x21c04` Turing / `0x820c04` Ampere+) reports
@@ -1933,6 +1949,9 @@ impl Ga10xGsp {
         if payload.len() > fw::max_rpc_payload(abi) {
             return Err(E2BIG);
         }
+        self.refuse_if_stalled(function)?;
+        let (d0, d1) = fw::rpc_debug_data(function, payload);
+        self.last_tx = (function, rpc_seq, d0, d1);
         let elem = unsafe { core::slice::from_raw_parts_mut(self.elem, fw::MAX_ELEMENT_BYTES) };
         let len = fw::frame_element_abi(elem, function, payload, rpc_seq, self.cmdq_seq, abi)
             .map_err(fw_errno)?;
@@ -2068,6 +2087,57 @@ impl Ga10xGsp {
         Ok(None)
     }
 
+    /// `_kgspLogXid119` for every timeout, then whether GSP-RM is now taken as stalled (`fw::RpcHealth`).
+    #[inline(never)]
+    fn rpc_timed_out(&mut self, function: u32, seq: u32, waited_ms: u64, cmd_r: u32, cmd_w: u32) {
+        let (f, s, d0, d1) = self.last_tx;
+        let (d0, d1) = if (f, s) == (function, seq) {
+            (d0, d1)
+        } else {
+            (0, 0)
+        };
+        let name = lookup_rpc(function).map_or("Unknown", |d| d.name);
+        unsafe {
+            nv_rs_ga10x_xid119(
+                self.pci,
+                waited_ms / 1000,
+                function,
+                name.as_ptr(),
+                name.len() as u32,
+                seq,
+                d0,
+                d1,
+            )
+        };
+        if self.rpc_health.timed_out(cmd_r, cmd_w) {
+            self.error(
+                b"rpc: GSP-RM stalled, later RPCs refused until reset (timeouts in a row, cmdq r, cmdq w)\0",
+                u64::from(self.rpc_health.timeouts),
+                u64::from(cmd_r),
+                u64::from(cmd_w),
+                0,
+            );
+        }
+    }
+
+    /// `_kgspRpcSanityCheck` with `bFatalError` set: nothing is queued, so nothing waits out another timeout.
+    fn refuse_if_stalled(&mut self, function: u32) -> Result<(), i32> {
+        if !self.rpc_health.stalled {
+            return Ok(());
+        }
+        if self.refused < 4 {
+            self.refused += 1;
+            self.error(
+                b"rpc: GSP-RM stalled, RPC refused (fn)\0",
+                u64::from(function),
+                0,
+                0,
+                0,
+            );
+        }
+        Err(ETIMEDOUT)
+    }
+
     fn mark_stale(&mut self, function: u32, seq: u32) {
         self.stale[self.stale_next % self.stale.len()] = (function, seq);
         self.stale_next = self.stale_next.wrapping_add(1);
@@ -2112,6 +2182,7 @@ impl Ga10xGsp {
                 );
                 self.dump(b"rpc timeout regs\0");
                 self.mark_stale(function, seq);
+                self.rpc_timed_out(function, seq, timeout_ms, cmd_r as u32, cmd_w as u32);
                 return Err(ETIMEDOUT);
             }
             // whatever ends the wait early, the request stays known: its reply, if it still comes, is dropped
@@ -2148,6 +2219,7 @@ impl Ga10xGsp {
                     &mut rx[..c],
                     &elem[fw::RPC_HEADER_BYTES..fw::RPC_HEADER_BYTES + c],
                 );
+                self.rpc_health.replied();
                 return Ok((m.result, n));
             }
             if self.take_stale(m.function, m.sequence) {
@@ -2571,10 +2643,13 @@ impl Ga10xGsp {
         if tx_len + RPC_HEADER_BYTES > max {
             return Err((E2BIG, false));
         }
+        self.refuse_if_stalled(function).map_err(|e| (e, false))?;
         // before the request is staged: the drain below uses the same element scratch
         self.gmc_head_settled().map_err(|e| (e, false))?;
         let seq = self.rpc_seq;
         self.rpc_seq = self.rpc_seq.wrapping_add(1);
+        let (d0, d1) = fw::rpc_debug_data(function, &buf[..tx_len]);
+        self.last_tx = (function, seq, d0, d1);
         let elem = unsafe { core::slice::from_raw_parts_mut(self.elem, fw::MAX_ELEMENT_BYTES) };
         let msg = &mut elem[ELEM_PAYLOAD..ELEM_PAYLOAD + max];
         fw::zero(msg);
@@ -2606,10 +2681,13 @@ impl Ga10xGsp {
                     0,
                 );
                 self.dump_gmc();
+                // the 615 queue's read side is in GSP registers: only stock's back-to-back count applies
+                self.rpc_timed_out(function, seq, RPC_TIMEOUT_MS, 0, 0);
                 return Err((ETIMEDOUT, true));
             }
             sleep_us(20);
         }
+        self.rpc_health.replied();
         let elem = unsafe { core::slice::from_raw_parts(self.elem, fw::MAX_ELEMENT_BYTES) };
         // the reply is read from its own record only: a length past the record is a malformed reply
         let payload = status_payload(elem);
@@ -3597,6 +3675,8 @@ impl Ga10xGsp {
             }
         }
         self.running = true;
+        self.rpc_health = fw::RpcHealth::default();
+        self.refused = 0;
         if self.gmc {
             return self.init_gmc(t0);
         }

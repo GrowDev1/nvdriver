@@ -1087,6 +1087,125 @@ fn mig_gi_slots() -> &'static mut [nv_rs_core::rmapi::status::MigGi; 8] {
     unsafe { &mut *core::ptr::addr_of_mut!(MIG_GI) }
 }
 
+// ponytail: GI runlist buffers (pa, bytes) by swizzId, one GPU as MIG_GI. Stock carves them from the GI's own
+// memory (its ctx buf pool); this side does not reserve GI memory yet, so they come from the non-partitionable
+// kernel pool. Move them into the GI once its FB extent is reserved.
+static mut MIG_RL: [(u64, u64); 15] = [(0, 0); 15];
+
+fn mig_rl_slot(swizz: u32) -> Option<&'static mut (u64, u64)> {
+    unsafe { (*core::ptr::addr_of_mut!(MIG_RL)).get_mut(swizz as usize) }
+}
+
+/// An internal control whose reply must come back: 0 with `params` filled, else the RM status.
+fn mig_query(
+    g: &mut Ga10xGpu,
+    ic: u32,
+    isub: u32,
+    cmd: u32,
+    params: &mut [u8],
+) -> Result<u32, (i32, bool)> {
+    let reply = g.rm_control_with_copyback_staged(ic, isub, cmd, params)?;
+    Ok(match reply {
+        (0, true) => 0,
+        (0, false) => nv_rs_core::rmapi::status::INVALID_STATE.0,
+        (st, _) => st,
+    })
+}
+
+fn mig_release_runlists(g: &mut Ga10xGpu, swizz: u32) {
+    let Some((pa, bytes)) = mig_rl_slot(swizz).map(core::mem::take) else {
+        return;
+    };
+    if bytes != 0 {
+        g.mem.free(pa, bytes);
+        hw_note(
+            b"mig gi runlists released (swizz, pa lo, pa hi, bytes)\0",
+            swizz,
+            pa as u32,
+            (pa >> 32) as u32,
+            bytes as u32,
+        );
+    }
+}
+
+/// `kmigmgrCreateGPUInstanceRunlists_FWCLIENT` (kernel_mig_manager.c:2473-2625) for a GI that needs memory
+/// partitioning: GSP-RM skips the runlist buffers of the GI's engines at schedInit and waits for CPU-RM to
+/// promote them. `Ok(RM status)`. A transport error keeps the buffers: GSP-RM may hold them.
+#[inline(never)]
+fn mig_promote_runlists(
+    g: &mut Ga10xGpu,
+    ic: u32,
+    isub: u32,
+    swizz: u32,
+) -> Result<u32, (i32, bool)> {
+    use nv_rs_core::gpu::gsp_rpc::{
+        encode_mig_runlist_promotion, MIG_RUNLIST_PROMOTE_BYTES, MIG_RUNLIST_PROMOTE_CMD,
+    };
+    use nv_rs_core::rmapi::mig_gi::{
+        gi_runlist_mask, RunlistPlan, FIFO_NUM_CHANNELS_CMD, MIG_EXPORT_BYTES, MIG_EXPORT_CMD,
+    };
+    use nv_rs_core::rmapi::status::{INVALID_ARGUMENT, INVALID_STATE, NO_MEMORY};
+    if mig_rl_slot(swizz).is_none() {
+        return Ok(INVALID_ARGUMENT.0);
+    }
+    let mut export = [0u8; MIG_EXPORT_BYTES];
+    let _ = fw::wr32(&mut export, 0, swizz);
+    match mig_query(g, ic, isub, MIG_EXPORT_CMD, &mut export)? {
+        0 => {}
+        st => return Ok(st),
+    }
+    let Some(mask) = gi_runlist_mask(&export, &g.runlist, &g.runlist_valid) else {
+        return Ok(INVALID_STATE.0);
+    };
+    // runlistId 0: without per-runlist channel RAM there is one channel manager
+    let mut chans = [0u8; 8];
+    match mig_query(g, ic, isub, FIFO_NUM_CHANNELS_CMD, &mut chans)? {
+        0 => {}
+        st => return Ok(st),
+    }
+    let channels = fw::rd32(&chans, 4).unwrap_or(0);
+    let id = g.boot_id();
+    let Some(plan) = RunlistPlan::new(mask, channels, id.boot42_arch(), id.implementation) else {
+        return Ok(INVALID_STATE.0);
+    };
+    // GSP-RM accepted this create, so a block left by an earlier unconfirmed promotion is no longer its
+    mig_release_runlists(g, swizz);
+    let bytes = plan.bytes();
+    let pa = match bytes {
+        0 => 0,
+        _ => match g.mem.alloc(bytes, plan.align) {
+            Some(pa) => pa,
+            None => return Ok(NO_MEMORY.0),
+        },
+    };
+    if let Some(slot) = mig_rl_slot(swizz) {
+        *slot = (pa, bytes);
+    }
+    hw_note(
+        b"mig gi runlists (mask lo, mask hi, channels, bytes)\0",
+        mask as u32,
+        (mask >> 32) as u32,
+        channels,
+        bytes as u32,
+    );
+    let st = g
+        .rm_control_in_scratch(
+            ic,
+            isub,
+            MIG_RUNLIST_PROMOTE_CMD,
+            MIG_RUNLIST_PROMOTE_BYTES,
+            |b| {
+                encode_mig_runlist_promotion(swizz, plan.mask, |rl, i| plan.buffer(pa, rl, i), b)
+                    .map_err(|_| INVALID_ARGUMENT.0)
+            },
+        )?
+        .0;
+    if st != 0 {
+        mig_release_runlists(g, swizz);
+    }
+    Ok(st)
+}
+
 /// One `0xc637` so a later CI create knows which GI access file to extend.
 /// ponytail: 32 subscriptions. The GI table above is still one GPU.
 #[derive(Clone, Copy)]
@@ -1452,6 +1571,28 @@ fn mig_partitions_on_kernel_client(
                     fb_bytes as u32,
                     (fb_bytes >> 32) as u32,
                 );
+            }
+            // kmigmgrIsMemoryPartitioningNeeded_GA100 (GA100, GH100, GB20x): every swizzId but 0
+            let mig = nv_rs_core::rmapi::mig_gi::mig_capable(id.boot42_arch(), id.implementation);
+            if mig && n.valid == 0 {
+                mig_release_runlists(g, n.swizz);
+            } else if mig && n.swizz != 0 {
+                let p = mig_promote_runlists(g, ic, isub, n.swizz);
+                let pst = match p {
+                    Ok(st) => st,
+                    Err((e, _)) => 0x8000_0000 | e as u32,
+                };
+                hw_note(
+                    b"mig gi runlists promoted (swizz, st)\0",
+                    n.swizz,
+                    pst,
+                    0,
+                    0,
+                );
+                if pst != 0 {
+                    // stock fails the create here; the GI stays in GSP-RM for a later delete
+                    return p.map(|st| (st, false));
+                }
             }
             // RM GPU IDs encode the PCI address. The proc tree uses Linux GPU minors.
             if let Some(gpu_minor) = gpus.minor_of(gpu) {

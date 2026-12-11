@@ -1849,6 +1849,46 @@ pub mod function {
     pub const EVENT_GSP_POST_NOCAT_RECORD: u32 = 0x1020;
 }
 
+/// `_kgspGetActiveRpcDebugData` (`kernel_gsp.c:192`): the two numbers stock logs with a request —
+/// `GSP_RM_CONTROL` cmd and paramsSize, `GSP_RM_ALLOC` hClass and paramsSize, `FREE` hObjectOld and hObjectParent.
+pub fn rpc_debug_data(f: u32, payload: &[u8]) -> (u64, u64) {
+    let (a, b) = match f {
+        function::GSP_RM_CONTROL => (8, 16),
+        function::GSP_RM_ALLOC => (12, 20),
+        function::FREE => (8, 4),
+        _ => return (0, 0),
+    };
+    let r = |o| u64::from(rd32(payload, o).unwrap_or(0));
+    (r(a), r(b))
+}
+
+/// `RPC_TIMEOUT_GPU_RESET_THRESHOLD` (`objrpc.h:53`): RPC timeouts in a row after which stock takes GSP-RM as dead.
+pub const RPC_TIMEOUT_RESET_THRESHOLD: u32 = 3;
+
+/// Whether GSP-RM still serves RPCs. Stock (`_kgspRpcRecvPoll`, `kernel_gsp.c:2473-2511`) sets `bFatalError` after
+/// [`RPC_TIMEOUT_RESET_THRESHOLD`] timeouts in a row, and `_kgspRpcSanityCheck` then refuses every RPC until the GPU
+/// is reset. A timeout that leaves the request unread in the command queue proves GSP-RM stopped reading it, so that
+/// one stalls at once: each later request would only wait out its own timeout.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RpcHealth {
+    pub timeouts: u32,
+    pub stalled: bool,
+}
+
+impl RpcHealth {
+    pub fn replied(&mut self) {
+        self.timeouts = 0;
+    }
+
+    /// One timeout, with the command queue pointers read at that moment. True when it is the one that stalls.
+    pub fn timed_out(&mut self, cmdq_read: u32, cmdq_write: u32) -> bool {
+        self.timeouts = self.timeouts.saturating_add(1);
+        let was = self.stalled;
+        self.stalled |= cmdq_read != cmdq_write || self.timeouts >= RPC_TIMEOUT_RESET_THRESHOLD;
+        self.stalled && !was
+    }
+}
+
 /// Converts a client `NV2080_ENGINE_TYPE_*` value (`cl2080_notification.h`) into GSP-RM's
 /// internal `RM_ENGINE_TYPE_*` enum (`gpu_engine_type.h` / `gpuGetRmEngineType_IMPL`, 580.126.09)
 /// used to index `GspStaticConfigInfo.engineCaps` / `runlist[]`.
@@ -2578,6 +2618,66 @@ mod tests {
     use super::*;
     use std::vec;
     use std::vec::Vec;
+
+    #[test]
+    fn rpc_health_stalls_once_gsp_leaves_a_command_unread() {
+        // HW-MIG14.log 1822: CI create (seq 5f2) read by GSP-RM (cmdq 3c|3c) but never answered: not yet stalled.
+        let mut h = RpcHealth::default();
+        assert!(!h.timed_out(0x3c, 0x3c));
+        assert!(!h.stalled);
+        // 1826: the FREE after it (seq 5f3) is still unread at its timeout (cmdq 3c|3d): stalled from here on.
+        assert!(h.timed_out(0x3c, 0x3d));
+        assert!(h.stalled);
+        // reported once; a reply never clears it (stock `bFatalError` holds until the GPU is reset)
+        assert!(!h.timed_out(0x3c, 0x3e));
+        h.replied();
+        assert!(h.stalled);
+    }
+
+    #[test]
+    fn rpc_health_stalls_on_stock_back_to_back_threshold() {
+        // `RPC_TIMEOUT_GPU_RESET_THRESHOLD` (objrpc.h:53): three timeouts in a row, every command read
+        let mut h = RpcHealth::default();
+        assert!(!h.timed_out(1, 1));
+        assert!(!h.timed_out(2, 2));
+        assert!(h.timed_out(3, 3));
+        assert!(h.stalled);
+        // a reply in between restarts the count
+        let mut h = RpcHealth::default();
+        assert!(!h.timed_out(1, 1));
+        assert!(!h.timed_out(2, 2));
+        h.replied();
+        assert!(!h.timed_out(3, 3));
+        assert!(!h.stalled);
+    }
+
+    #[test]
+    fn rpc_debug_data_matches_stock_active_rpc_data() {
+        let mut p = [0u8; 0x20];
+        for (o, v) in [
+            (4usize, 0xc1d0_0024u32),
+            (8, 0xc637_0101),
+            (12, 0xc637),
+            (16, 0x58),
+            (20, 0x30),
+        ] {
+            wr32(&mut p, o, v).unwrap();
+        }
+        assert_eq!(
+            rpc_debug_data(function::GSP_RM_CONTROL, &p),
+            (0xc637_0101, 0x58)
+        );
+        assert_eq!(rpc_debug_data(function::GSP_RM_ALLOC, &p), (0xc637, 0x30));
+        assert_eq!(
+            rpc_debug_data(function::FREE, &p),
+            (0xc637_0101, 0xc1d0_0024)
+        );
+        assert_eq!(rpc_debug_data(function::UNLOADING_GUEST_DRIVER, &p), (0, 0));
+        assert_eq!(
+            rpc_debug_data(function::GSP_RM_CONTROL, &p[..12]),
+            (0xc637_0101, 0)
+        );
+    }
 
     #[test]
     fn ga100_uses_the_turing_falcon_path() {
