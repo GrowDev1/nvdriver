@@ -1032,10 +1032,11 @@ pub fn prepare_dropped_boot<A: RmAlloc>(
 }
 
 /// Zeros every free frame of `gpu`'s client heap once per load, and again after the gpu
-/// is removed and bound again, before the first Clean grant. A new table has no record
-/// of what an earlier load, another driver, or a never-armed gpu left in VRAM, and a
-/// rebound card may have been written by another driver while unbound. Stock does not
-/// zero at load; this does, so a reload or a rebind cannot hand that data out as Clean.
+/// is removed and bound again or suspended and resumed, before the first Clean grant. A
+/// new table has no record of what an earlier load, another driver, or a never-armed gpu
+/// left in VRAM, and a rebound or resumed card may have been written while away. Stock
+/// does not zero at load; this does, so a reload, a rebind or a resume cannot hand that
+/// data out as Clean.
 ///
 /// Each free gap goes to `submit`, which queues it on the copy engine and passes each
 /// chunk to `note`. A noted chunk is a SCRUBBING span, so an alloc waits only for the

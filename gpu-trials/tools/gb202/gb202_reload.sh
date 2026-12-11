@@ -161,12 +161,15 @@ sysfs_write() {
     echo "$1" >"$2"
 }
 
-# loaded WHEN: the srcversion of the module in the kernel. The verdict compares the after_insmod
-# one with the .ko's.
+# loaded WHEN: the srcversion of the module in the kernel. The verdict compares the start and
+# after_insmod ones with the .ko's.
 loaded() {
     src=$(cat "$SYS/module/nvidia_rs/srcversion" 2>/dev/null)
     log "loaded $1 srcversion=${src:-unknown}"
-    [ "$1" != after_insmod ] || LOADED_SRC=$src
+    case $1 in
+        start) START_SRC=$src ;;
+        after_insmod) LOADED_SRC=$src ;;
+    esac
 }
 
 # The line a first arm logs when it queues the zero of the free client heap (ga10x.rs
@@ -313,7 +316,7 @@ if [ -n "$MOUNTED" ] && ! umount "$MOUNTED" 2>/dev/null; then
     log "umount $MOUNTED failed"
 fi
 # shellcheck disable=SC2086
-LINE=$("$PY" "$HELPER" verdict $STEPS "inload_hits=$INLOAD_HITS" "rmmod_hits=$RMMOD_HITS" "unbind_hits=$UNBIND_HITS"     "ko_srcversion=$KO_SRC" "loaded_srcversion=$LOADED_SRC" 2>/dev/null | tail -n 1)
+LINE=$("$PY" "$HELPER" verdict $STEPS "inload_hits=$INLOAD_HITS" "rmmod_hits=$RMMOD_HITS" "unbind_hits=$UNBIND_HITS"     "ko_srcversion=$KO_SRC" "start_srcversion=$START_SRC" "loaded_srcversion=$LOADED_SRC" 2>/dev/null | tail -n 1)
 case "$LINE" in
     '{"check":"vram_reload"'*) printf '%s\n' "$LINE" ;;
     *) printf '{"check":"vram_reload","rmmod_hits":null,"unbind_hits":null,"inload_hits":null,"passed":false,"failed_step":"verdict","steps":"%s"}\n' "$STEPS" ;;

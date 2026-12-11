@@ -1096,7 +1096,8 @@ fn rev10_heap_zero_skips_live_allocations() {
     assert_eq!(engine.submitted, [(3 * PAGE_64K, PAGE_64K, 1)]);
 }
 
-/// Once per load. A drop and the next boot in the same load do not zero the heap again.
+/// A drop that is not a suspend or a remove (a failed boot's teardown) and the next boot
+/// in the same load do not zero the heap again.
 #[test]
 fn rev10_heap_zero_runs_once_per_load() {
     let mut table = memory::Table::new();
@@ -1133,6 +1134,42 @@ fn rev11_rebind_zeroes_the_heap_again() {
     assert!(
         matches!(g, memory::ScrubGrant::Fallback(_)),
         "rebound card granted {g:?} before its heap zero"
+    );
+    assert!(heap_zero(&mut table, &mut engine));
+    assert_eq!(engine.submitted, [(0, 4 * PAGE_64K, 1)]);
+    let g = grant(&mut table, &mut engine).unwrap();
+    assert_clean_at(g, 0);
+    assert_eq!(engine.waits, [1]);
+    rev7_assert_no_dirty_clean(&mut table, &mut engine, &[PAGE_64K, 3 * PAGE_64K]);
+}
+
+/// MED-A: hibernate, another OS writes VRAM, resume. `nv_rs_gpu_pm_suspend_cleanup` ends
+/// the `Ga10xGpu` (a waited stop, the card stays bound) and forgets the heap zero. The
+/// resume boot must queue the heap zero again; before that, a grant is Fallback.
+#[test]
+fn rev12_resume_zeroes_the_heap_again() {
+    let mut table = memory::Table::new();
+    let mut engine = Scripted::live();
+    assert!(rev10_boot(&mut table, &mut engine));
+    engine.sem = 1;
+    channel::apply_scrub_release_table(&mut table, 7, true, true, Some(1), &mut |b, l| {
+        engine.video_scrub_sync_zero(7, b, l) == status::OK
+    });
+    table.forget_heap_zeroed(7);
+    assert!(!table.heap_zeroed(7));
+    assert!(!table.scrub_closed(7));
+    let mut engine = Scripted::live();
+    if table.scrub_armed(7) {
+        table.disarm_scrub(7);
+    }
+    assert!(channel::prepare_dropped_boot(&mut table, 7, &mut |b, l| {
+        engine.video_scrub_sync_zero(7, b, l) == status::OK
+    }));
+    assert!(table.arm_scrub(7));
+    let g = grant(&mut table, &mut engine).unwrap();
+    assert!(
+        matches!(g, memory::ScrubGrant::Fallback(_)),
+        "resumed card granted {g:?} before its heap zero"
     );
     assert!(heap_zero(&mut table, &mut engine));
     assert_eq!(engine.submitted, [(0, 4 * PAGE_64K, 1)]);

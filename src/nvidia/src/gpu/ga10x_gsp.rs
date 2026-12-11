@@ -4657,30 +4657,67 @@ mod tests {
         assert!(tail.contains("ga10x_disarm_scrub(gpu_id)"));
     }
 
+    /// The body after `open` (`"fn name("`) in `src`, up to the first top-level `}`.
+    fn glue_fn<'a>(src: &'a str, open: &str) -> &'a str {
+        let body = src.split_once(open).unwrap().1;
+        body.split_once("\n}\n").unwrap().0
+    }
+
+    /// The needles appear in order and the one at `live` is not commented out.
+    fn assert_glue_order<const N: usize>(body: &str, needles: [&str; N], live: usize) {
+        let at = glue_offsets(body, needles);
+        assert!(at.windows(2).all(|w| w[0] < w[1]), "{at:?}");
+        let line = body[..at[live]].rsplit_once('\n').unwrap().1;
+        assert!(!line.contains("//"), "{} is commented out", needles[live]);
+    }
+
     /// PCI remove ends the `Ga10xGpu`, then forgets this load's heap zero before the
     /// gpu leaves the node, so a card bound again at the BDF zeros its heap again.
     #[test]
     fn gpu_remove_forgets_heap_zero() {
-        let src = include_str!("../../kernel/rmapi_node.rs");
-        let body = src
-            .split_once("fn nv_rs_rmapi_gpu_remove(")
-            .unwrap()
-            .1
-            .split_once("\n}\n")
-            .unwrap()
-            .0;
-        let at = glue_offsets(
+        let body = glue_fn(
+            include_str!("../../kernel/rmapi_node.rs"),
+            "fn nv_rs_rmapi_gpu_remove(",
+        );
+        assert_glue_order(
             body,
             [
                 "ga10x::end(gpu_id, true)",
                 "memory.forget_heap_zeroed(gpu_id)",
                 "gpus.remove(gpu_id)",
             ],
+            1,
         );
-        assert!(at.windows(2).all(|w| w[0] < w[1]), "{at:?}");
-        let forget = &body[..at[1]];
-        let line = forget.rsplit_once('\n').unwrap().1;
-        assert!(!line.contains("//"), "the forget is commented out");
+    }
+
+    /// PM suspend (system, hibernate, runtime) ends the `Ga10xGpu`, then forgets the heap
+    /// zero under the same node lock, so the resume boot zeros the heap again. Another OS
+    /// or a D3cold may have changed VRAM in between.
+    #[test]
+    fn pm_suspend_forgets_heap_zero() {
+        let body = glue_fn(
+            include_str!("../../kernel/gsp_bringup.rs"),
+            "fn nv_rs_gpu_pm_suspend_cleanup(",
+        );
+        assert_glue_order(
+            body,
+            [
+                "NodeLockGuard::acquire()",
+                "ga10x::end(gpu_id, removing)",
+                "rmapi_node::ga10x_forget_heap_zeroed(gpu_id)",
+                "teardown_gsp_rm(gpu_id)",
+            ],
+            2,
+        );
+        let helper = glue_fn(
+            include_str!("../../kernel/rmapi_node.rs"),
+            "fn ga10x_forget_heap_zeroed(",
+        );
+        assert_glue_order(
+            helper,
+            ["node_ptr.is_null()", "memory.forget_heap_zeroed(gpu_id)"],
+            1,
+        );
     }
 
     /// The poll itself drains. A drain only above `poll_sleep` does not count.

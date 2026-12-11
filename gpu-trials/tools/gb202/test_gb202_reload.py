@@ -110,7 +110,7 @@ ALL_OK = ["params=0", "fill_inload=0", "scan_inload=0", "fill_rmmod=0", "rmmod=0
           "nodes_rmmod=0", "params_after=0", "scan_rmmod=0", "fill_unbind=0", "unbind=0",
           "foreign_write=0", "bind=0", "nodes_unbind=0", "scan_unbind=0", "heap_zero_again=0",
           "rmmod_big=0", "insmod_big=0", "nodes_big=0", "big=0"]
-SAME_SRC = ["ko_srcversion=5C0FFEE", "loaded_srcversion=5C0FFEE"]
+SAME_SRC = ["ko_srcversion=5C0FFEE", "start_srcversion=5C0FFEE", "loaded_srcversion=5C0FFEE"]
 CLEAN = ["inload_hits=0", "rmmod_hits=0", "unbind_hits=0"] + SAME_SRC
 
 
@@ -169,6 +169,15 @@ class VerdictTests(unittest.TestCase):
         self.assertIs(self.v(ALL_OK + hits)["passed"], False)
         self.assertIs(self.v(ALL_OK + CLEAN)["srcversion_match"], True)
 
+    def test_the_module_loaded_at_start_must_be_the_ko(self):
+        hits = CLEAN[:3]
+        after = ["ko_srcversion=5C0FFEE", "loaded_srcversion=5C0FFEE"]
+        for start in (["start_srcversion=OLD0001"], ["start_srcversion=unknown"], ["start_srcversion="], []):
+            out = self.v(ALL_OK + hits + after + start)
+            self.assertIs(out["passed"], False, start)
+            self.assertIs(out["srcversion_match"], False, start)
+            self.assertEqual(out["failed_step"], "srcversion", start)
+
     def test_a_failed_step_is_named_before_srcversion(self):
         steps = ["bind=1" if s == "bind=0" else s for s in ALL_OK]
         self.assertEqual(self.v(steps + CLEAN[:3])["failed_step"], "bind")
@@ -222,7 +231,7 @@ STUB_TOOL = '''#!/bin/sh
 echo "$(basename "$0") $*" >> "$STUB_LOG"
 case "$(basename "$0")" in
   rmmod) [ -n "$STUB_RMMOD_SLEEP" ] && sleep "$STUB_RMMOD_SLEEP"; exit ${STUB_RMMOD_RC:-0} ;;
-  insmod) exit ${STUB_INSMOD_RC:-0} ;;
+  insmod) [ -n "$STUB_INSMOD_SRC" ] && echo "$STUB_INSMOD_SRC" > "$STUB_SRCFILE"; exit ${STUB_INSMOD_RC:-0} ;;
 esac
 '''
 
@@ -282,7 +291,7 @@ class ShellTests(unittest.TestCase):
             "RELOAD_MODINFO": p(self.tmp / "bin/modinfo"), "RELOAD_DMESG": p(self.tmp / "bin/dmesg"),
             "RELOAD_UPTIME": p(self.tmp / "uptime"), "RELOAD_PCIDEV": p(self.pcidev),
             "REAL_HELPER_DIR": str(HERE), "STUB_LOG": str(self.log), "STUB_DMESG": str(self.dmesg),
-            "STUB_HZ_LINE": HZ_LINE,
+            "STUB_HZ_LINE": HZ_LINE, "STUB_SRCFILE": str(self.tmp / "sys/module/nvidia_rs/srcversion"),
         })
         env.update(env_extra)
         t0 = time.monotonic()
@@ -358,6 +367,14 @@ class ShellTests(unittest.TestCase):
         out, text, _ = self.run_script()
         self.assertIs(out["passed"], False)
         self.assertEqual(out["failed_step"], "srcversion")
+        self.assertIn("RELOAD_LOG loaded after_insmod srcversion=5C0FFEE", text)
+
+    def test_a_different_module_loaded_at_start_fails(self):
+        (self.tmp / "sys/module/nvidia_rs/srcversion").write_text("OLD0001\n")
+        out, text, _ = self.run_script(STUB_INSMOD_SRC="5C0FFEE")
+        self.assertIs(out["passed"], False, text)
+        self.assertEqual(out["failed_step"], "srcversion")
+        self.assertIn("RELOAD_LOG loaded start srcversion=OLD0001", text)
         self.assertIn("RELOAD_LOG loaded after_insmod srcversion=5C0FFEE", text)
 
     def test_stale_words_after_each_reload_kind_fail(self):

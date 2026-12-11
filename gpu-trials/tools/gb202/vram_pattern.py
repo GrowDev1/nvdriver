@@ -12,7 +12,7 @@
     vram_pattern.py big PCT SINCE  one cuMemAlloc of PCT% of free VRAM right after a load; SINCE is
                                    /proc/uptime at the load. Records the time, not a pass/fail
     vram_pattern.py verdict STEP=RC ... inload_hits=H rmmod_hits=H unbind_hits=H
-                                   ko_srcversion=S loaded_srcversion=S
+                                   ko_srcversion=S start_srcversion=S loaded_srcversion=S
                                    the check's one JSON line
 """
 import ctypes
@@ -25,7 +25,7 @@ import time
 MIB = 1 << 20
 M64 = (1 << 64) - 1
 HIT_KEYS = ("inload", "rmmod", "unbind")
-SRC_KEYS = ("ko_srcversion", "loaded_srcversion")
+SRC_KEYS = ("ko_srcversion", "start_srcversion", "loaded_srcversion")
 # NV_XAL_EP_BAR0_WINDOW (Hopper and later, gb202/pri_nv_xal_ep.h): BASE = VRAM offset >> 16,
 # TARGET 0 = video memory. NV_PRAMIN is the 1 MiB window at BAR0 0x700000 (gb202/dev_ram.h).
 BAR0_WINDOW = 0x10FD40
@@ -74,8 +74,9 @@ def verdict(args):
             src[key] = val
         else:
             steps[key] = int(val) if val.lstrip("-").isdigit() else val
-    # The module the rmmod phase loaded must be the .ko under test.
-    same = src["ko_srcversion"] not in ("", "unknown") and src["ko_srcversion"] == src["loaded_srcversion"]
+    # The module phase (a) ran on and the one the rmmod phase loaded must both be the .ko under test.
+    ko = src["ko_srcversion"]
+    same = ko not in ("", "unknown") and ko == src["start_srcversion"] == src["loaded_srcversion"]
     failed = next((k for k, rc in steps.items() if rc != 0), None)
     if failed is None and not same:
         failed = "srcversion"

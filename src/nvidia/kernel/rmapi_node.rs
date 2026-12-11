@@ -244,6 +244,18 @@ pub(crate) unsafe fn ga10x_disarm_scrub(gpu_id: u32) {
     }
 }
 
+/// The caller holds the RM API node's lock. The next arm queues the heap zero again.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn ga10x_forget_heap_zeroed(gpu_id: u32) {
+    unsafe {
+        let node_ptr = RMAPI_NODE_PTR;
+        if node_ptr.is_null() {
+            return;
+        }
+        (*node_ptr).classes.memory.forget_heap_zeroed(gpu_id);
+    }
+}
+
 /// The caller holds the RM API node's lock. Applies the destruct decision to the
 /// span table. A null node has nothing to release.
 #[cfg(not(nv_rs_edu_guest))]
