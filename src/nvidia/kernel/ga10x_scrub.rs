@@ -315,8 +315,9 @@ fn drain_for(g: &mut Ga10xGpu, chunks: u32) -> Result<(), i32> {
 #[inline(never)]
 fn init_inner(g: &mut Ga10xGpu) -> Result<(), i32> {
     let (chan_class, copy_class) = g.ce_classes().ok_or(EINVAL)?;
+    let exposed = g.mem.exposed_engines();
     let (engine, runlist) =
-        ce::select_async_ce_engine(&g.runlist, &g.runlist_valid, |e| g.mem.engine_exposed(e))
+        ce::select_async_ce_engine(&g.runlist, &g.runlist_valid, |e| exposed.contains(e))
             .ok_or(ENOSPC)?;
 
     let mut mthd_sz_b = [0u8; 4];
