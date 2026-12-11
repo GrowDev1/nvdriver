@@ -307,10 +307,11 @@ impl SysmemPageTree {
             coherent: false,
             vid_gen: 0,
         };
+        let mut vid = None;
         if let Some((pa, generation, window)) = vid_pt_alloc(self.gpu_id) {
             page.phys = pa;
             page.vid_gen = generation;
-            self.vid = Some(VidArea { generation, window });
+            vid = Some(VidArea { generation, window });
         } else if unsafe {
             nv_rs_uvm_alloc_pt_page_for_dev(
                 self.dev,
@@ -328,6 +329,9 @@ impl SysmemPageTree {
             free_children(children);
             return None;
         };
+        if vid.is_some() {
+            self.vid = vid;
+        }
         Some(idx)
     }
 
@@ -856,9 +860,10 @@ fn gpu_dma_retained(_gpu_id: u32) -> bool {
 }
 
 /// A tree that a mapping made for every GPU VA space of `owner` at once goes into, and its rollback comes out of: not a
-/// kept one, which the GPU may still walk as it was kept (`TreeHold::takes_new_mappings`).
+/// kept one, which the GPU may still walk as it was kept (`TreeHold::takes_new_mappings`), and not one that lost its
+/// video memory, which maps nothing more and would fail the mapping for the owner's other GPUs.
 fn takes_owner_mappings(tree: &SysmemPageTree, owner: usize) -> bool {
-    tree.active && tree.owner == owner && tree.hold.takes_new_mappings()
+    tree.active && tree.owner == owner && tree.hold.takes_new_mappings() && !tree.vid_lost
 }
 
 fn find_tree_mut(token: u64) -> Option<&'static mut SysmemPageTree> {
@@ -2079,6 +2084,21 @@ fn free_managed_backing_pages(pages: usize, ptr_array: *mut *mut c_void) {
     }
 }
 
+/// Flushes `tree`'s TLB before managed backing goes back to Linux. False: not confirmed (`nv_rs_rmapi_lock` busy, or
+/// a GA10x flush timed out), so the backing stays `pending_free` for the next drain.
+fn managed_tlb_flushed(tree: &SysmemPageTree, rmapi_lock_held: bool) -> bool {
+    #[cfg(test)]
+    return tests::managed_tlb_flush(tree.gpu_id, rmapi_lock_held);
+    #[cfg(not(test))]
+    unsafe {
+        if rmapi_lock_held {
+            rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys)
+        } else {
+            rmapi_node::flush_gpu_tlb_trylock(tree.gpu_id, tree.root_phys)
+        }
+    }
+}
+
 fn drain_deferred_tlb_and_frees(rmapi_lock_held: bool) {
     let ranges = unsafe { &mut *ptr::addr_of_mut!(MANAGED_RANGES) };
     let has_pending_free = ranges.iter().any(|s| s.pending_free);
@@ -2090,12 +2110,8 @@ fn drain_deferred_tlb_and_frees(rmapi_lock_held: bool) {
     let trees = unsafe { &*ptr::addr_of!(PAGE_TREES) };
     let mut all_flushed = true;
     for tree in trees.iter() {
-        if tree.active {
-            if rmapi_lock_held {
-                unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys) };
-            } else if !unsafe { rmapi_node::flush_gpu_tlb_trylock(tree.gpu_id, tree.root_phys) } {
-                all_flushed = false;
-            }
+        if tree.active && !managed_tlb_flushed(tree, rmapi_lock_held) {
+            all_flushed = false;
         }
     }
     if !all_flushed {
@@ -2130,17 +2146,13 @@ fn free_managed_range_slot(slot: &mut ManagedRange, rmapi_lock_held: bool) {
     // 2. Flush GPU TLBs before returning backing host pages to Linux.
     let mut all_flushed = true;
     for tree in trees.iter() {
-        if tree.active && tree.owner == owner {
-            if rmapi_lock_held {
-                unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys) };
-            } else if !unsafe { rmapi_node::flush_gpu_tlb_trylock(tree.gpu_id, tree.root_phys) } {
-                all_flushed = false;
-            }
+        if tree.active && tree.owner == owner && !managed_tlb_flushed(tree, rmapi_lock_held) {
+            all_flushed = false;
         }
     }
     // 3. Free backing host pages only after GPU TLB invalidation has completed.
-    //    If trylock contended under mmap_lock, keep ownership in-place in this
-    //    slot (allocation-free) marked `pending_free` until the next TLB flush.
+    //    If trylock contended under mmap_lock or the flush timed out, keep ownership
+    //    in-place in this slot (allocation-free) marked `pending_free` until the next TLB flush.
     if all_flushed || ptr_array.is_null() {
         free_managed_backing_pages(pages, ptr_array);
         *slot = ManagedRange::empty();
@@ -3770,5 +3782,97 @@ mod tests {
         assert_eq!(retry(&mut tree, &mut pools), Ok(()));
         assert!(!tree.active);
         fake_vid_mem::with(|fake| assert_eq!(fake.frees, [root.address]));
+    }
+
+    #[test]
+    fn a_video_table_the_tree_could_not_keep_leaves_it_without_video_memory() {
+        const GPU: u32 = 7;
+        let mut pools = SemaphorePoolTable::new();
+        // Made with no allocator: every table in system memory.
+        let mut tree = tree_with_root(GPU);
+        while tree.pages.len() < tree.pages.cap() {
+            assert!(tree.alloc_page(4).is_some());
+        }
+        assert!(tree.vid.is_none());
+        let _vid = fake_vid_mem::install(GPU, 1, 8);
+        {
+            let _oom = crate::kernel_vec::test_oom::FailAfterGuard::fail_after(0);
+            assert_eq!(unsafe { with_rmapi_lock(|| tree.alloc_page(4)) }, None);
+        }
+        fake_vid_mem::with(|fake| assert_eq!(fake.frees, [fake_vid_mem::BASE]));
+        assert!(tree.vid.is_none());
+        unsafe { with_rmapi_lock(|| lose_vid_area(slice::from_mut(&mut tree), GPU)) };
+        assert!(!tree.vid_lost);
+        assert!(tree.map_page_4k(0x2_0000_0000, 0x1234_5000, false, Protection::ReadWriteAtomic, false));
+        unsafe { with_rmapi_lock(|| tree.destroy(&mut pools)) };
+    }
+
+    #[test]
+    fn a_tree_that_lost_its_video_memory_is_left_out_of_owner_wide_mappings() {
+        const GPU: u32 = 7;
+        let mut pools = SemaphorePoolTable::new();
+        let mut trees = {
+            let _vid = fake_vid_mem::install(GPU, 1, 8);
+            [tree_with_root(GPU), tree_with_root(GPU + 1)]
+        };
+        unsafe { with_rmapi_lock(|| lose_vid_area(&mut trees, GPU)) };
+        assert!(trees[0].vid_lost && !trees[1].vid_lost);
+        assert!(!takes_owner_mappings(&trees[0], 1));
+        assert!(takes_owner_mappings(&trees[1], 1));
+        // A request for the lost tree itself still fails.
+        assert!(!trees[0].map_page_4k(0x2_0000_0000, 0x1234_5000, false, Protection::ReadWriteAtomic, false));
+        for tree in &mut trees {
+            unsafe { with_rmapi_lock(|| tree.destroy(&mut pools)) };
+        }
+    }
+
+    std::thread_local! {
+        static TLB_FLUSHES: core::cell::RefCell<std::vec::Vec<(u32, bool)>> =
+            const { core::cell::RefCell::new(std::vec::Vec::new()) };
+        static TLB_FLUSH_OK: core::cell::Cell<bool> = const { core::cell::Cell::new(true) };
+    }
+
+    /// [`managed_tlb_flushed`]: records the flush and returns what the test set.
+    pub(super) fn managed_tlb_flush(gpu_id: u32, rmapi_lock_held: bool) -> bool {
+        TLB_FLUSHES.with(|flushes| flushes.borrow_mut().push((gpu_id, rmapi_lock_held)));
+        TLB_FLUSH_OK.with(core::cell::Cell::get)
+    }
+
+    #[test]
+    fn managed_backing_stays_pending_until_a_tlb_flush_is_confirmed() {
+        let trees = unsafe { &mut *ptr::addr_of_mut!(PAGE_TREES) };
+        let ranges = unsafe { &mut *ptr::addr_of_mut!(MANAGED_RANGES) };
+        let mut tree = SysmemPageTree::new();
+        tree.active = true;
+        tree.owner = 1;
+        tree.gpu_id = 3;
+        assert_eq!(tree.alloc_page(0), Some(0));
+        assert_eq!(trees.push(tree), Some(0));
+        let cpu_pages = unsafe { nv_rs_uvm_kvzalloc(mem::size_of::<*mut c_void>()) }.cast::<*mut c_void>();
+        let (mut phys, mut cpu) = (0, ptr::null_mut());
+        assert_eq!(unsafe { nv_rs_uvm_alloc_pt_page(&mut phys, &mut cpu) }, 0);
+        unsafe { cpu_pages.write(cpu) };
+        let range = ManagedRange { active: true, pending_free: false, owner: 1, base: 0x2_0000_0000, pages: 1, cpu_pages };
+        let slot = ranges.push(range).unwrap();
+
+        // The FB flush or TLB invalidate timed out: the GPU may still reach the page.
+        TLB_FLUSH_OK.with(|ok| ok.set(false));
+        free_managed_range_slot(&mut ranges.as_mut_slice()[slot], true);
+        drain_deferred_tlb_and_frees(true);
+        let kept = ranges.as_slice()[slot];
+        assert!(kept.pending_free && kept.cpu_pages == cpu_pages);
+        assert!(TLB_FLUSH_PENDING.load(core::sync::atomic::Ordering::Acquire));
+
+        TLB_FLUSH_OK.with(|ok| ok.set(true));
+        drain_deferred_tlb_and_frees(true);
+        let freed = ranges.as_slice()[slot];
+        assert!(!freed.pending_free && freed.cpu_pages.is_null());
+        assert!(!TLB_FLUSH_PENDING.load(core::sync::atomic::Ordering::Acquire));
+        assert_eq!(TLB_FLUSHES.with(|flushes| flushes.take()), [(3, true); 3]);
+
+        ranges.clear_and_free();
+        let mut pools = SemaphorePoolTable::new();
+        trees.as_mut_slice()[0].destroy(&mut pools);
+        trees.clear_and_free();
     }
 }

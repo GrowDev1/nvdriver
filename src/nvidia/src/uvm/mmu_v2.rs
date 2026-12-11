@@ -640,6 +640,11 @@ mod tests {
             let drain = flush.find("fb_flush()").unwrap();
             assert!(drain < flush.find("tlb_invalidate(0)").unwrap(), "{f}");
         }
+        // a timed out flush keeps managed backing pending (uvm_node::managed_tlb_flushed)
+        let rmapi = include_str!("../../kernel/rmapi_node.rs");
+        assert!(body(rmapi, "pub(crate) unsafe fn flush_gpu_tlb(").contains("Some(ok) => ok,"));
+        assert!(body(rmapi, "pub(crate) unsafe fn flush_gpu_tlb_trylock(")
+            .ends_with("        flushed\n    }"));
         assert!(body(route, "pub(crate) fn uvm_pt_alloc(").contains("uvm_pt_in_vidmem("));
 
         let adapter = include_str!("../../../../kernel-open/nvidia/uvm_node.c");
