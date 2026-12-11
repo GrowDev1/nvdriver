@@ -122,12 +122,12 @@ pub const CMD_GPU_CONFIGURE_PARTITION: u32 = 0x2080_0176;
 /// [`CMD_GPU_CONFIGURE_PARTITION`].
 pub const CMD_INTERNAL_MIGMGR_CONFIGURE_GPU_INSTANCE: u32 = 0x2080_0aa4;
 
-const MIG_GI_SLOTS: usize = 8;
-const MIG_SET_BYTES: usize = 392;
-const MIG_SET_INFO: usize = 8;
-const MIG_SET_ENTRY: usize = 48;
-const MIG_SET_FLAG: usize = 20;
-const MIG_SET_VALID: usize = 24;
+pub(super) const MIG_GI_SLOTS: usize = 8;
+pub(super) const MIG_SET_BYTES: usize = 392;
+pub(super) const MIG_SET_INFO: usize = 8;
+pub(super) const MIG_SET_ENTRY: usize = 48;
+pub(super) const MIG_SET_FLAG: usize = 20;
+pub(super) const MIG_SET_VALID: usize = 24;
 const MIG_GET_BYTES: usize = 1864;
 const MIG_GET_ENTRY: usize = 232;
 const MIG_GET_FLAG: usize = 4;

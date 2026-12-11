@@ -1,0 +1,395 @@
+extern crate std;
+
+use super::memory::Extent;
+use super::mig_gi::{swizz_extent, Entry, Failure, Host, Lifecycle};
+use super::status;
+use crate::le::idx;
+use nv_rs_abi::NvStatus;
+use std::vec;
+use std::vec::Vec;
+
+const MIG_SET_BYTES: usize = 0x188;
+
+#[test]
+fn mig_gi_swizz_extent_uses_absolute_inclusive_segments() {
+    let programmed = Extent {
+        base: 0x20_0000, // A nonzero aligned start consumes another segment.
+        last: 0xbf_ffff, // An aligned exclusive end consumes one at the top.
+    };
+    let segment = 0x20_0000;
+    let mut ranges = [0; 240];
+    idx::put_u64(&mut ranges, 3 * 16, 2);
+    idx::put_u64(&mut ranges, 3 * 16 + 8, 4);
+    assert_eq!(
+        swizz_extent(3, &ranges, segment, programmed),
+        Some(Extent {
+            base: 0x40_0000,
+            last: 0x9f_ffff,
+        })
+    );
+    idx::put_u64(&mut ranges, 3 * 16 + 8, 5);
+    assert_eq!(swizz_extent(3, &ranges, segment, programmed), None);
+    // Swizz 0 is exempt from the segment-count check (AMAP may include an extra segment).
+    idx::put_u64(&mut ranges, 8, 4);
+    assert_eq!(
+        swizz_extent(0, &ranges, segment, programmed),
+        Some(Extent {
+            base: 0,
+            last: 0x9f_ffff,
+        })
+    );
+    idx::put_u64(&mut ranges, 8, u64::MAX);
+    assert_eq!(swizz_extent(0, &ranges, segment, programmed), None);
+    idx::put_u64(&mut ranges, 3 * 16 + 8, 1);
+    assert_eq!(swizz_extent(3, &ranges, segment, programmed), None);
+    idx::put_u64(&mut ranges, 3 * 16 + 8, 4);
+    assert_eq!(swizz_extent(3, &ranges[..239], segment, programmed), None);
+    assert_eq!(swizz_extent(3, &ranges, 0, programmed), None);
+    assert_eq!(swizz_extent(15, &ranges, segment, programmed), None);
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Call {
+    Enable(u32),
+    Set(u32, bool),
+    ClaimAndAllocate(u32, bool),
+    Promote(u32),
+    FinishAndPublish(u32),
+    Invalidate(u32),
+    Retire(u32),
+    Disable,
+}
+
+use Call::*;
+
+#[derive(Default)]
+struct Record {
+    calls: Vec<Call>,
+    instances: Vec<u32>,
+    blocked: Option<(u32, NvStatus)>,
+    set_failure: Option<(u32, Failure)>,
+    promote_failure: Option<Failure>,
+}
+
+impl Host for Record {
+    fn has_instances(&self) -> bool {
+        !self.instances.is_empty()
+    }
+
+    fn enable(&mut self, flag: u32) -> Result<(), Failure> {
+        self.calls.push(Enable(flag));
+        Ok(())
+    }
+
+    fn set(&mut self, packet: &mut [u8]) -> Result<(), Failure> {
+        assert_eq!(packet.len(), 392);
+        assert_eq!(idx::u32(packet, 0), 1);
+        assert!(packet[56..].iter().all(|&b| b == 0));
+        let swizz = idx::u32(packet, 8);
+        let create = packet[32] != 0;
+        self.calls.push(Set(swizz, create));
+        if let Some((id, failure)) = self.set_failure
+            && id == swizz
+        {
+            return Err(failure);
+        }
+        if create {
+            idx::put_u32(packet, 8, swizz - 100);
+            packet[12..28].fill(swizz as u8);
+        } else {
+            assert_eq!(packet[12..28], [swizz as u8 + 100; 16]);
+        }
+        Ok(())
+    }
+
+    fn claim_and_allocate(&mut self, entry: Entry<'_>, first: bool) -> Result<(), Failure> {
+        let swizz = entry.swizz();
+        assert_eq!(entry.flag(), 3);
+        self.calls.push(ClaimAndAllocate(swizz, first));
+        Ok(())
+    }
+
+    fn promote(&mut self, swizz: u32) -> Result<(), Failure> {
+        self.calls.push(Promote(swizz));
+        self.promote_failure.map_or(Ok(()), Err)
+    }
+
+    fn finish_and_publish(&mut self, swizz: u32) -> Result<(), Failure> {
+        self.calls.push(FinishAndPublish(swizz));
+        self.instances.push(swizz);
+        Ok(())
+    }
+
+    fn invalidate(&mut self, swizz: u32) -> Result<(), Failure> {
+        self.calls.push(Invalidate(swizz));
+        if let Some((id, status)) = self.blocked
+            && id == swizz
+        {
+            return Err(Failure::Rejected(status));
+        }
+        self.instances.retain(|&id| id != swizz);
+        Ok(())
+    }
+
+    fn retire(&mut self, swizz: u32) {
+        self.calls.push(Retire(swizz));
+    }
+
+    fn disable(&mut self) -> Result<(), Failure> {
+        self.calls.push(Disable);
+        Ok(())
+    }
+}
+
+fn batch(entries: &[(u32, bool)]) -> [u8; MIG_SET_BYTES] {
+    let mut params = [0; MIG_SET_BYTES];
+    idx::put_u32(&mut params, 0, entries.len() as u32);
+    for (i, &(swizz, create)) in entries.iter().enumerate() {
+        let off = 8 + i * 48;
+        idx::put_u32(&mut params, off, swizz);
+        params[off + 4..off + 20].fill(if create { 0 } else { swizz as u8 + 100 });
+        idx::put_u32(&mut params, off + 20, 3);
+        params[off + 24] = u8::from(create);
+    }
+    params
+}
+
+fn run(lifecycle: &mut Lifecycle, host: &mut Record, params: &mut [u8]) -> Result<(), Failure> {
+    lifecycle.dispatch(host, params, &mut [0xff; MIG_SET_BYTES])
+}
+
+#[test]
+fn mig_gi_first_and_subsequent_create_promote_before_publishing() {
+    let mut host = Record::default();
+    let mut params = batch(&[(103, true), (104, true)]);
+    run(&mut Lifecycle::default(), &mut host, &mut params).unwrap();
+    assert_eq!(
+        host.calls,
+        [
+            Enable(3),
+            Set(103, true),
+            ClaimAndAllocate(3, true),
+            Promote(3),
+            FinishAndPublish(3),
+            Set(104, true),
+            ClaimAndAllocate(4, false),
+            Promote(4),
+            FinishAndPublish(4),
+        ]
+    );
+    assert_eq!(idx::u32(&params, 8), 3);
+    assert_eq!(&params[12..28], &[103; 16]);
+    assert_eq!(idx::u32(&params, 56), 4);
+    assert_eq!(&params[60..76], &[104; 16]);
+}
+
+#[test]
+fn mig_gi_nonlast_and_last_delete() {
+    let mut host = Record {
+        instances: vec![3, 4],
+        ..Record::default()
+    };
+    run(
+        &mut Lifecycle::default(),
+        &mut host,
+        &mut batch(&[(3, false), (4, false)]),
+    )
+    .unwrap();
+    assert_eq!(
+        host.calls,
+        [
+            Invalidate(3),
+            Set(3, false),
+            Retire(3),
+            Invalidate(4),
+            Set(4, false),
+            Retire(4),
+            Disable,
+        ]
+    );
+}
+
+#[test]
+fn mig_gi_live_reference_refuses_before_firmware_delete() {
+    let mut host = Record {
+        instances: vec![3],
+        blocked: Some((3, status::STATE_IN_USE)),
+        ..Record::default()
+    };
+    assert_eq!(
+        run(
+            &mut Lifecycle::default(),
+            &mut host,
+            &mut batch(&[(3, false)])
+        ),
+        Err(Failure::Rejected(status::STATE_IN_USE))
+    );
+    assert_eq!(host.calls, [Invalidate(3)]);
+    assert_eq!(host.instances, [3]);
+}
+
+#[test]
+fn mig_gi_confirmed_create_failure_deletes_with_reply_identity() {
+    let failure = Failure::Rejected(status::NO_MEMORY);
+    let mut host = Record {
+        promote_failure: Some(failure),
+        ..Record::default()
+    };
+    assert_eq!(
+        run(
+            &mut Lifecycle::default(),
+            &mut host,
+            &mut batch(&[(103, true)])
+        ),
+        Err(failure)
+    );
+    assert_eq!(
+        host.calls,
+        [
+            Enable(3),
+            Set(103, true),
+            ClaimAndAllocate(3, true),
+            Promote(3),
+            Invalidate(3),
+            Set(3, false),
+            Retire(3),
+            Disable,
+        ]
+    );
+}
+
+#[test]
+fn mig_gi_published_timeout_quarantines_without_retry_or_compensation() {
+    let timeout = Failure::Unknown(status::TIMEOUT);
+    let mut host = Record {
+        set_failure: Some((104, timeout)),
+        ..Record::default()
+    };
+    let mut lifecycle = Lifecycle::default();
+    assert_eq!(
+        run(
+            &mut lifecycle,
+            &mut host,
+            &mut batch(&[(103, true), (104, true)])
+        ),
+        Err(timeout)
+    );
+    assert_eq!(
+        host.calls,
+        [
+            Enable(3),
+            Set(103, true),
+            ClaimAndAllocate(3, true),
+            Promote(3),
+            FinishAndPublish(3),
+            Set(104, true),
+        ]
+    );
+    host.calls.clear();
+    assert_eq!(
+        run(&mut lifecycle, &mut host, &mut batch(&[(3, false)])),
+        Err(Failure::Unknown(status::INVALID_STATE))
+    );
+    assert!(host.calls.is_empty());
+}
+
+#[test]
+fn mig_gi_delete_rejection_does_not_release_or_restore_legacy() {
+    let mut lifecycle = Lifecycle::default();
+    let status = status::INVALID_ARGUMENT;
+    let mut host = Record {
+        instances: vec![3],
+        set_failure: Some((3, Failure::Rejected(status))),
+        ..Record::default()
+    };
+    assert_eq!(
+        run(&mut lifecycle, &mut host, &mut batch(&[(3, false)])),
+        Err(Failure::Desynchronized(status))
+    );
+    assert_eq!(
+        run(&mut lifecycle, &mut host, &mut batch(&[(104, true)])),
+        Err(Failure::Desynchronized(status::INVALID_STATE))
+    );
+    assert_eq!(host.calls, [Invalidate(3), Set(3, false)]);
+}
+
+#[test]
+fn mig_gi_rejected_first_create_restores_without_deleting() {
+    let failure = Failure::Rejected(status::INVALID_ARGUMENT);
+    let mut host = Record {
+        set_failure: Some((103, failure)),
+        ..Record::default()
+    };
+    assert_eq!(
+        run(
+            &mut Lifecycle::default(),
+            &mut host,
+            &mut batch(&[(103, true)])
+        ),
+        Err(failure)
+    );
+    assert_eq!(host.calls, [Enable(3), Set(103, true), Disable]);
+}
+
+#[test]
+fn mig_gi_published_promotion_timeout_does_not_invalidate_backing() {
+    let timeout = Failure::Unknown(status::TIMEOUT);
+    let mut host = Record {
+        promote_failure: Some(timeout),
+        ..Record::default()
+    };
+    assert_eq!(
+        run(
+            &mut Lifecycle::default(),
+            &mut host,
+            &mut batch(&[(103, true)])
+        ),
+        Err(timeout)
+    );
+    assert_eq!(
+        host.calls,
+        [
+            Enable(3),
+            Set(103, true),
+            ClaimAndAllocate(3, true),
+            Promote(3)
+        ]
+    );
+}
+
+#[test]
+fn mig_gi_batch_compensates_completed_entries_in_forward_order() {
+    let failure = Failure::Rejected(status::OUT_OF_RANGE);
+    let mut host = Record {
+        set_failure: Some((105, failure)),
+        ..Record::default()
+    };
+    let mut params = batch(&[(103, true), (104, true), (105, true)]);
+    assert_eq!(
+        run(&mut Lifecycle::default(), &mut host, &mut params),
+        Err(failure)
+    );
+    assert_eq!(
+        host.calls,
+        [
+            Enable(3),
+            Set(103, true),
+            ClaimAndAllocate(3, true),
+            Promote(3),
+            FinishAndPublish(3),
+            Set(104, true),
+            ClaimAndAllocate(4, false),
+            Promote(4),
+            FinishAndPublish(4),
+            Set(105, true),
+            Invalidate(3),
+            Set(3, false),
+            Retire(3),
+            Invalidate(4),
+            Set(4, false),
+            Retire(4),
+            Disable,
+        ]
+    );
+    assert_eq!([params[32], params[80], params[128]], [1, 1, 1]);
+}

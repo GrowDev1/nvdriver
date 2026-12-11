@@ -2595,6 +2595,8 @@ pub struct Table<A: RmAlloc = DefaultAlloc> {
     /// Backings currently pinned by in-flight FD export slots (prevents premature release
     /// when the exporting handle is freed before the peer imports the FD).
     export_pins: Slab<(u32, Backing), 0, A>,
+    /// Fixed framebuffer claims owned by the GPU, independent of user handles.
+    video_reservations: Slab<(u32, Extent), 0, A>,
     /// Physical segment chains for non-contiguous video allocations (`scatter_id != 0`).
     scatter_segments: Slab<ScatterSegment, 0, A>,
     scratch: DynVec<Extent, A>,
@@ -2678,6 +2680,7 @@ impl<A: RmAlloc> Table<A> {
             dma_index: HandleIndex::new(),
             last_unmap_dma_size: 0,
             export_pins: Slab::new(),
+            video_reservations: Slab::new(),
             scatter_segments: Slab::new(),
             scratch: DynVec::new(),
             scatter_id_scratch: DynVec::new(),
@@ -2879,6 +2882,43 @@ impl<A: RmAlloc> Table<A> {
         self.export_pins.iter().flatten().count()
     }
 
+    /// Claim a fixed physical interval against existing allocations and export pins.
+    /// The caller also owns any reservation required outside this table's allocator.
+    pub fn claim_video_range(&mut self, gpu: u32, extent: Extent) -> Result<(), NvStatus> {
+        if extent.base > extent.last || extent.last == u64::MAX {
+            return Err(status::INVALID_ARGUMENT);
+        }
+        self.ensure_video_cache(gpu)?;
+        let occupied = &self.video_cache.as_slice()[..self.video_cache_len];
+        let next = occupied.partition_point(|used| used.last < extent.base);
+        if occupied
+            .get(next)
+            .is_some_and(|used| used.base <= extent.last)
+        {
+            return Err(status::STATE_IN_USE);
+        }
+        let slot = self
+            .video_reservations
+            .alloc_slot()
+            .ok_or(status::INSUFFICIENT_RESOURCES)?;
+        self.video_reservations[slot] = Some((gpu, extent));
+        self.video_cache_add_extent(extent);
+        Ok(())
+    }
+
+    pub fn release_video_range(&mut self, gpu: u32, extent: Extent) {
+        if let Some(slot) = self.video_reservations.iter_mut().find(|slot| {
+            slot.is_some_and(|(owner, used)| {
+                owner == gpu && used.base == extent.base && used.last == extent.last
+            })
+        }) {
+            *slot = None;
+            if self.video_cache_gpu == gpu {
+                self.video_cache_remove_one(extent);
+            }
+        }
+    }
+
     fn video_cache_add_extent(&mut self, ext: Extent) {
         if !self.video_cache_valid {
             return;
@@ -3054,6 +3094,11 @@ impl<A: RmAlloc> Table<A> {
                     &mut self.scratch,
                     &mut self.scatter_id_scratch,
                 )?;
+            }
+        }
+        for &(owner, extent) in self.video_reservations.iter().flatten() {
+            if owner == gpu && !self.scratch.try_push(extent) {
+                return Err(status::INSUFFICIENT_RESOURCES);
             }
         }
         sort_u32(self.scatter_id_scratch.as_mut_slice());
@@ -5108,6 +5153,84 @@ mod tests {
         put_quad(&mut block, 64, size);
         put_quad(&mut block, 72, align);
         block
+    }
+
+    #[test]
+    fn mig_gi_video_reservation_survives_cache_rebuild_and_blocks_allocation() {
+        let mut table: Table = Table::new();
+        let gi = Extent {
+            base: 0x0040_0000,
+            last: 0x007f_ffff,
+        };
+        let region = VideoRegion {
+            base: 0,
+            last: 0x00ff_ffff,
+        };
+        let fixed_request = || {
+            let mut p = make_video_block(0x0040_0000, 2, FLAG_FIXED, 0);
+            put_quad(&mut p, 80, gi.base);
+            p
+        };
+
+        assert_eq!(
+            table
+                .video_alloc(7, &mut fixed_request(), &region)
+                .unwrap()
+                .offset,
+            gi.base
+        );
+        table.claim_video_range(7, gi).unwrap();
+        assert_eq!(table.claim_video_range(7, gi), Err(status::STATE_IN_USE));
+        assert_eq!(table.video_allocated_bytes(8), Ok(0));
+        assert_eq!(
+            table
+                .video_alloc(8, &mut fixed_request(), &region)
+                .unwrap()
+                .offset,
+            gi.base
+        );
+        assert!(table.video_alloc(7, &mut fixed_request(), &region).is_err());
+        assert_eq!(table.video_allocated_bytes(7), Ok(0x0040_0000));
+        let large = table
+            .video_alloc(7, &mut make_video_block(0x0060_0000, 2, 0, 0), &region)
+            .unwrap();
+        assert_eq!(large.offset, gi.last + 1);
+        table.release_video_range(7, gi);
+        assert_eq!(
+            table
+                .video_alloc(7, &mut fixed_request(), &region)
+                .unwrap()
+                .offset,
+            gi.base
+        );
+    }
+
+    #[test]
+    fn mig_gi_video_claim_rejects_an_existing_video_object() {
+        let gi = Extent {
+            base: 0x0040_0000,
+            last: 0x007f_ffff,
+        };
+        let mut table: Table = Table::new();
+        table
+            .insert(Object {
+                client: 1,
+                handle: 1,
+                gpu: 7,
+                size: 0x0020_0000,
+                backing: Backing::Video {
+                    offset: 0x0060_0000,
+                    bytes: 0x0020_0000,
+                    page: PAGE_2M,
+                    pte_kind: 0,
+                    scatter_id: 0,
+                },
+                p2p: 0,
+                duped: false,
+            })
+            .unwrap();
+        assert_eq!(table.claim_video_range(7, gi), Err(status::STATE_IN_USE));
+        assert_eq!(table.video_allocated_bytes(7), Ok(0x0020_0000));
     }
 
     #[test]
