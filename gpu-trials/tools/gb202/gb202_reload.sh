@@ -1,7 +1,7 @@
 #!/bin/sh
 # GB202 VRAM persistence across a driver reload (REVIEW-SCRUB-8 condition 1). Runs inside the VFIO
 # guest as /repo/target/gb202_reload.sh, with nvidia_rs loaded by tools/vm/run_vfio_guest.py.
-# Fill N buffers, free, then rescan fresh buffers (a) in the same load, (b) after unbind + rmmod +
+# Fill N buffers, free, then rescan fresh buffers (a) in the same load (all free VRAM), (b) after unbind + rmmod +
 # insmod with the same params, (c) after a PCI unbind + bind of the GPU. In (c), while no driver is bound,
 # a foreign word is written over the client heap through BAR0's PRAMIN window (d); the rebound GPU
 # must queue its heap zero again. (e) times one allocation of most of VRAM right after a reload.
@@ -42,7 +42,7 @@ log() {
 
 # The helper is the first candidate whose usage lists every subcommand used here: an older
 # vram_pattern.py in the tree answers pramin with its usage and rc 64.
-NEEDS="pramin buildid"
+NEEDS="pramin buildid inload"
 has_subcommands() {
     u=$("$PY" "$1" 2>&1)
     for s in $NEEDS; do
@@ -130,7 +130,7 @@ skip() {
     done
 }
 
-# cuda fill|scan N MIB, in the namespace launcher's private /dev. It is built from the
+# cuda fill|scan|inload N MIB, in the namespace launcher's private /dev. It is built from the
 # nvidia-rs-* nodes on every call, so it survives a reload; $name is the calling step's.
 cuda() {
     if [ "${RELOAD_LAUNCH:-1}" = 0 ]; then
@@ -275,9 +275,10 @@ elif [ -z "$KO_ID" ]; then
     STOP=1
 fi
 
-# (a) Same load. Scrub-on-free must already make this clean.
-if step fill_inload "$T_CUDA" cuda fill "$N" "$MIB" && step scan_inload "$T_CUDA" cuda scan "$N" "$MIB"; then
-    INLOAD_HITS=$(scan_hits scan_inload)
+# (a) Same load. Scrub-on-free must already make this clean. inload sweeps all free VRAM after
+# a child's fill, so the frames that fill freed are scanned whatever order they come back in.
+if step inload "$T_CUDA" cuda inload "$N" "$MIB"; then
+    INLOAD_HITS=$(scan_hits inload)
 fi
 
 # (b) Unbind, rmmod, insmod with the params the live module has, then bind if the probe did not.

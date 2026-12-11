@@ -671,8 +671,9 @@ pub trait Engine {
         (0, 0, 0)
     }
 
-    /// Waits until `seq` has completed. `INSUFFICIENT_RESOURCES` when the wait fails and
-    /// the scrubber is no longer valid (PMA spec 5.1 step 17, line 691).
+    /// Waits until `seq` has completed. `INSUFFICIENT_RESOURCES` when the wait fails
+    /// (PMA spec 5.1 step 17, line 691). A timeout leaves the scrubber running, as stock
+    /// `_waitForPayload` does; a fault is left for [`Self::video_scrub_take_fault`].
     fn video_scrub_wait(&mut self, _gpu: u32, _seq: u32) -> NvStatus {
         status::OK
     }
@@ -1038,7 +1039,8 @@ pub fn apply_scrub_release_table<A: RmAlloc>(
             }
         }
         ScrubRelease::Close => {
-            let zeroed = memory.sync_zero_pending(gpu, zero);
+            // Teardown: no later call on this channel would finish a partial zero.
+            let zeroed = memory.sync_zero_pending(gpu, u64::MAX, zero);
             memory.disarm_scrub(gpu);
             if !zeroed {
                 let _ = memory.hold_video(gpu);
@@ -1165,16 +1167,24 @@ fn release_held_or_parked<A: RmAlloc>(
     ScrubSettle::Clear
 }
 
-/// CPU-zero every pending span, then bring the copy channel back. A failed zero
-/// leaves the span and holds the gpu. A failed re-arm drops the gpu onto the
-/// synchronous path and does not hold a stopped client.
+/// CPU-zero work [`finish_stopped_scrubber`] does per call, under the RM node lock.
+/// Right after a load the pending spans can be the whole client heap.
+// ponytail: a fixed byte budget, not a time budget. 256 MiB is about a second through
+// the PRAMIN window; a dead CE then fails allocs for heap/256 MiB calls before re-arm.
+// Upgrade path: re-arm first and resubmit the spans to the new channel.
+pub const RECOVERY_ZERO_BYTES: u64 = 256 << 20;
+
+/// CPU-zero the pending spans, then bring the copy channel back. Each call zeros at
+/// most [`RECOVERY_ZERO_BYTES`] and holds the gpu until every span is zeroed; the next
+/// alloc or free goes on. A failed zero leaves the span and holds the gpu. A failed
+/// re-arm drops the gpu onto the synchronous path and does not hold a stopped client.
 #[inline(never)]
 fn finish_stopped_scrubber<A: RmAlloc>(
     memory: &mut memory::Table<A>,
     engine: &mut dyn Engine,
     gpu: u32,
 ) -> ScrubSettle {
-    let zeroed = memory.sync_zero_pending(gpu, &mut |base, len| {
+    let zeroed = memory.sync_zero_pending(gpu, RECOVERY_ZERO_BYTES, &mut |base, len| {
         engine.video_scrub_sync_zero(gpu, base, len) == status::OK
     });
     if !zeroed {
@@ -1370,6 +1380,41 @@ pub fn release_video_final<A: RmAlloc>(
     };
     scrub_freed_video(memory, engine, gpu, offset, bytes, scatter_id);
     memory.release_video_scatter(backing);
+}
+
+/// [`release_video_final`] once no live memory handle or export pin still holds
+/// `(gpu, backing)`. True when nothing held it.
+pub fn release_video_if_unreferenced<A: RmAlloc>(
+    memory: &mut memory::Table<A>,
+    engine: &mut dyn Engine,
+    gpu: u32,
+    backing: Backing,
+) -> bool {
+    if memory.has_backing_ref(gpu, backing) {
+        return false;
+    }
+    release_video_final(memory, engine, gpu, backing);
+    true
+}
+
+/// Synchronous zero of every physical piece of a granted video range for `pte_kind`.
+pub fn zero_granted_video<A: RmAlloc>(
+    memory: &memory::Table<A>,
+    engine: &mut dyn Engine,
+    runlists: &dyn RunlistOwner,
+    gpu: u32,
+    video: &memory::Video,
+    pte_kind: u8,
+) -> Result<(), NvStatus> {
+    memory.visit_video_extents(video.offset, video.size, video.scatter_id, |ext| {
+        let len = ext.last.saturating_sub(ext.base).saturating_add(1);
+        let st = engine.scrub_video_memory_for_kind(gpu, ext.base, len, pte_kind, runlists);
+        if st == status::OK {
+            Ok(())
+        } else {
+            Err(st)
+        }
+    })
 }
 
 /// No FIFO side: what the kernel node passes. Every channel-class constructor answers

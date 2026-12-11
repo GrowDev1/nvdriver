@@ -3405,16 +3405,22 @@ impl<A: RmAlloc> Table<A> {
         Self::without_gpu(&mut self.scrub_hold, gpu);
     }
 
-    /// Sync-zero every pending span of `gpu`, then drop the ones `zero` accepted.
-    /// False: a span is still there. The caller must not treat those frames as clean.
-    pub fn sync_zero_pending(&mut self, gpu: u32, zero: &mut dyn FnMut(u64, u64) -> bool) -> bool {
-        self.zero_spans(gpu, SpanSelect::All, zero)
+    /// Sync-zero pending spans of `gpu`, at most `budget` bytes, then drop what `zero`
+    /// accepted. A span cut by the budget keeps its tail. False: a span is still there.
+    /// The caller must not treat those frames as clean.
+    pub fn sync_zero_pending(
+        &mut self,
+        gpu: u32,
+        budget: u64,
+        zero: &mut dyn FnMut(u64, u64) -> bool,
+    ) -> bool {
+        self.zero_spans(gpu, SpanSelect::All, budget, zero)
     }
 
     /// Sync-zero spans parked while the copy channel was not the one sampling.
     /// A live scrub push is left alone. False: a parked span is still there.
     pub fn sync_zero_parked(&mut self, gpu: u32, zero: &mut dyn FnMut(u64, u64) -> bool) -> bool {
-        self.zero_spans(gpu, SpanSelect::Parked, zero)
+        self.zero_spans(gpu, SpanSelect::Parked, u64::MAX, zero)
     }
 
     /// Sync-zero every span `done` has not reached, and every parked span.
@@ -3425,13 +3431,14 @@ impl<A: RmAlloc> Table<A> {
         done: Option<u32>,
         zero: &mut dyn FnMut(u64, u64) -> bool,
     ) -> bool {
-        self.zero_spans(gpu, SpanSelect::Unreached(done), zero)
+        self.zero_spans(gpu, SpanSelect::Unreached(done), u64::MAX, zero)
     }
 
     fn zero_spans(
         &mut self,
         gpu: u32,
         which: SpanSelect,
+        mut budget: u64,
         zero: &mut dyn FnMut(u64, u64) -> bool,
     ) -> bool {
         let mut i = 0;
@@ -3439,10 +3446,18 @@ impl<A: RmAlloc> Table<A> {
             let copied = self.scrub_spans[i].filter(|span| span_needs_zero(span, gpu, which));
             if let Some(span) = copied {
                 let len = span.last.saturating_sub(span.base).saturating_add(1);
-                if len == 0 || !zero(span.base, len) {
+                let n = len.min(budget);
+                if n == 0 || !zero(span.base, n) {
+                    return false;
+                }
+                if n < len {
+                    if let Some(left) = self.scrub_spans[i].as_mut() {
+                        left.base = span.base + n;
+                    }
                     return false;
                 }
                 self.scrub_spans.clear_slot(i);
+                budget -= n;
             }
             i += 1;
         }
@@ -3539,7 +3554,7 @@ impl<A: RmAlloc> Table<A> {
         let Some(done) = fence(None) else {
             return Err(status::INSUFFICIENT_RESOURCES);
         };
-        self.collect_finished(gpu, done);
+        self.collect_scrubbed(gpu, done);
         if let Some(video) = self.try_video(gpu, block, region, turing_plus)? {
             return Ok(ScrubGrant::Clean(video));
         }
@@ -3549,7 +3564,7 @@ impl<A: RmAlloc> Table<A> {
         let Some(done) = fence(Some(seq)) else {
             return Err(status::INSUFFICIENT_RESOURCES);
         };
-        self.collect_finished(gpu, done);
+        self.collect_scrubbed(gpu, done);
         match self.video_alloc_for_arch(gpu, block, region, turing_plus) {
             Ok(video) => Ok(ScrubGrant::Clean(video)),
             Err(st) => Err(st),
@@ -3615,15 +3630,21 @@ impl<A: RmAlloc> Table<A> {
     ) -> Result<Option<Video>, NvStatus> {
         match self.video_alloc_for_arch(gpu, block, region, turing_plus) {
             Ok(video) => Ok(Some(video)),
-            Err(st) if st == status::NO_MEMORY => Ok(None),
-            // A span, not the request, is what made contiguous fail. Wait it out.
-            // The same status with no visible span is a real align error.
-            Err(st) if st == status::INVALID_ARGUMENT && self.visible_span(gpu) => Ok(None),
+            Err(st) if self.no_fit_yet(gpu, st) => Ok(None),
             Err(st) => Err(st),
         }
     }
 
-    fn collect_finished(&mut self, gpu: u32, done: u32) {
+    /// The place failed for lack of room, not for the request. `INVALID_ARGUMENT` is a
+    /// span fragmenting the heap only while one is visible; with none it is a real
+    /// align error.
+    fn no_fit_yet(&self, gpu: u32, st: NvStatus) -> bool {
+        st == status::NO_MEMORY || (st == status::INVALID_ARGUMENT && self.visible_span(gpu))
+    }
+
+    /// Drops spans whose seq `done` has reached. A free calls this before it adds
+    /// another span, so a finished scrub does not sit in the table until the next alloc.
+    pub fn collect_scrubbed(&mut self, gpu: u32, done: u32) {
         let mut i = 0;
         while i < self.scrub_spans.len() {
             let drop = self.scrub_spans[i].is_some_and(|span| {
@@ -3634,12 +3655,6 @@ impl<A: RmAlloc> Table<A> {
             }
             i += 1;
         }
-    }
-
-    /// Drops spans whose seq `done` has reached. A free calls this before it adds
-    /// another span, so a finished scrub does not sit in the table until the next alloc.
-    pub fn collect_scrubbed(&mut self, gpu: u32, done: u32) {
-        self.collect_finished(gpu, done);
     }
 
     pub fn scrub_pending(&self, gpu: u32) -> usize {
@@ -3729,10 +3744,8 @@ impl<A: RmAlloc> Table<A> {
                 self.free_scatter_id(video.scatter_id);
                 Ok(true)
             }
-            Err(st) if st == status::NO_MEMORY => Ok(false),
-            // Still fragmented by a span this seq has not reached. Try the next seq.
-            // Once every span is hidden, the same status is a real align error.
-            Err(st) if st == status::INVALID_ARGUMENT && self.visible_span(gpu) => Ok(false),
+            // Still blocked by a span this seq has not reached. Try the next seq.
+            Err(st) if self.no_fit_yet(gpu, st) => Ok(false),
             Err(st) => Err(st),
         }
     }

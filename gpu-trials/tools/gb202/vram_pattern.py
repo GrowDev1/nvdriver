@@ -5,6 +5,11 @@
                                    read back in full (the positive control), freed
     vram_pattern.py scan N MIB     N fresh buffers of MIB MiB, never written; counts words of any
                                    fill pattern or the foreign word: {"hits":..,"words":..}
+    vram_pattern.py inload N MIB   fill N MIB in a child process, then hold all free VRAM (MIB MiB
+                                   chunks, halved down to 2 MiB until none fits) and count pattern
+                                   words in one 8-byte sample per 64 KiB page:
+                                   {"hits":..,"words":..,"bytes":..,"free":..,"covered":..}; exit 3
+                                   when the sweep held less than N * MIB MiB
     vram_pattern.py pramin RES BASE MIB N
                                    with no driver bound, writes the foreign word (patterns(N + 1)[N])
                                    every 64 KiB of VRAM [BASE, BASE + MIB MiB) through BAR0's PRAMIN
@@ -23,6 +28,7 @@ import mmap
 import os
 import string
 import struct
+import subprocess
 import sys
 import time
 
@@ -39,6 +45,9 @@ BAR0_WINDOW = 0x10FD40
 PRAMIN = 0x700000
 FOREIGN_STRIDE = 64 << 10
 TIMEOUT_MS = 2000  # SCRUB_TIMEOUT_US in kernel/ga10x_scrub.rs
+SAMPLE = 64 << 10  # the scrub page: a fill word fills every page it touched
+MIN_CHUNK = 2 * MIB
+CUDA_ERROR_OUT_OF_MEMORY = 2
 
 
 def _splitmix64(x):
@@ -151,6 +160,24 @@ class Cuda:
         self.call("cuMemAlloc_v2", ctypes.byref(p), nbytes)
         return p.value
 
+    def try_alloc(self, nbytes):
+        """None when VRAM is full."""
+        p = ctypes.c_uint64()
+        rc = self.lib.cuMemAlloc_v2(ctypes.byref(p), nbytes)
+        if rc == CUDA_ERROR_OUT_OF_MEMORY:
+            return None
+        if rc:
+            raise RuntimeError("cuMemAlloc_v2 -> CUresult %d" % rc)
+        return p.value
+
+    def free(self, ptr):
+        self.call("cuMemFree_v2", ptr)
+
+    def mem_free(self):
+        free, total = ctypes.c_size_t(), ctypes.c_size_t()
+        self.call("cuMemGetInfo_v2", ctypes.byref(free), ctypes.byref(total))
+        return free.value
+
     def read(self, ptr, buf):
         self.call("cuMemcpyDtoH_v2", buf, ptr, len(buf))
         self.call("cuCtxSynchronize")
@@ -188,6 +215,53 @@ def scan(n, mib):
         cu.call("cuMemFree_v2", ptr)
     print(json.dumps({"hits": hits, "words": n * nbytes // 8}, separators=(",", ":")))
     return 0
+
+
+def fill_child(n, mib):
+    r = subprocess.run([sys.executable, os.path.abspath(__file__), "fill", str(n), str(mib)],
+                       stdout=subprocess.PIPE, stderr=subprocess.STDOUT, universal_newlines=True)
+    sys.stdout.write(r.stdout)
+    return r.returncode
+
+
+def inload(n, mib, cu=None, run_fill=fill_child):
+    """`scan` takes N fresh buffers, and nothing says the allocator hands back the frames `fill`
+    freed. This holds every free byte instead: the sweep ends only when no 2 MiB block is left,
+    so fill's frames are in it whatever order they come back in. This context is opened before
+    the fill so its own setup does not land on those frames."""
+    # ponytail: a free leftover under 2 MiB, and frames this context takes lazily after the
+    # fill, are not swept. Upgrade path: record fill's physical frames through a debug ioctl.
+    cu = cu or Cuda()
+    warm = cu.try_alloc(MIN_CHUNK)
+    if warm is not None:
+        cu.read(warm, ctypes.create_string_buffer(MIN_CHUNK))
+        cu.free(warm)
+    rc = run_fill(n, mib)
+    if rc:
+        return rc
+    free = cu.mem_free()
+    pats = patterns(n + 1)
+    ptrs, samples, swept = [], [], 0
+    chunk = mib * MIB
+    buf = ctypes.create_string_buffer(chunk)
+    try:
+        while chunk >= MIN_CHUNK:
+            ptr = cu.try_alloc(chunk)
+            if ptr is None:
+                chunk //= 2
+                buf = ctypes.create_string_buffer(chunk)
+                continue
+            ptrs.append(ptr)
+            samples.append(memoryview(cu.read(ptr, buf)).cast("Q")[::SAMPLE // 8].tobytes())
+            swept += chunk
+    finally:
+        for ptr in ptrs:
+            cu.free(ptr)
+    data = b"".join(samples)
+    covered = swept >= n * mib * MIB
+    print(json.dumps({"hits": count_hits(data, pats), "words": len(data) // 8, "bytes": swept, "free": free,
+                      "covered": covered}, separators=(",", ":")))
+    return 0 if covered else 3
 
 
 def rd32(mm, off):
@@ -275,9 +349,9 @@ def main(argv):
     except (OSError, RuntimeError, ValueError) as e:
         print(json.dumps({"error": str(e)}))
         return 2
-    if len(argv) == 3 and argv[0] in ("fill", "scan") and argv[1].isdigit() and argv[2].isdigit():
+    if len(argv) == 3 and argv[0] in ("fill", "scan", "inload") and argv[1].isdigit() and argv[2].isdigit():
         try:
-            return (fill if argv[0] == "fill" else scan)(int(argv[1]), int(argv[2]))
+            return {"fill": fill, "scan": scan, "inload": inload}[argv[0]](int(argv[1]), int(argv[2]))
         except (OSError, RuntimeError) as e:
             print(json.dumps({"error": str(e)}))
             return 2

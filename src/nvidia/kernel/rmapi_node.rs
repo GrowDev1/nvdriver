@@ -4381,39 +4381,6 @@ unsafe fn modeset_vram_window(node: &mut Node, gpu_id: u32) -> Option<(u64, u64,
     ))
 }
 
-/// `Fallback` frames were not proven zero. Scanout can be mapped by userspace, so
-/// zero them the way a client `0x40` alloc does. `Clean` frames are left alone.
-#[cfg(not(nv_rs_edu_guest))]
-#[inline(never)]
-fn modeset_zero_fallback(
-    engine: &mut LiveEnginePool,
-    memory: &nv_rs_core::rmapi::memory::Table<kernel_alloc::KernelAlloc>,
-    channels: &nv_rs_core::rmapi::channel::Table<kernel_alloc::KernelAlloc>,
-    gpu_id: u32,
-    granted: &nv_rs_core::rmapi::memory::Video,
-    pte_kind: u8,
-) -> bool {
-    use nv_rs_core::rmapi::channel::Engine;
-    memory
-        .visit_video_extents(
-            granted.offset,
-            granted.size,
-            granted.scatter_id,
-            |ext| {
-                let len = ext.last.saturating_sub(ext.base).saturating_add(1);
-                let st = engine.scrub_video_memory_for_kind(
-                    gpu_id, ext.base, len, pte_kind, channels,
-                );
-                if st == nv_rs_core::rmapi::status::OK {
-                    Ok(())
-                } else {
-                    Err(st)
-                }
-            },
-        )
-        .is_ok()
-}
-
 /// Allocates a contiguous VRAM scanout buffer for `nvidia_rs_modeset.ko` out of the
 /// authoritative `ControlNode.classes.memory` allocator so `FB_GET_INFO_V2` and CUDA/UVM
 /// share the exact same VRAM heap accounting.
@@ -4494,7 +4461,8 @@ pub(crate) unsafe fn modeset_vram_alloc(
 
         // Same fault latch and scrub wait as a client 0x40 alloc. `video_alloc` alone
         // neither skips a live SCRUBBING span nor sees an unclean CE retire.
-        // `Fallback` is not a finished scrub: zero it before scanout can map it.
+        // `Fallback` is not a finished scrub: zero it before scanout can map it,
+        // the way a client 0x40 alloc does.
         let pte_kind = if (flags & 2) != 0 {
             if is_turing_plus {
                 0x06
@@ -4516,14 +4484,16 @@ pub(crate) unsafe fn modeset_vram_alloc(
             ) {
                 Ok(nv_rs_core::rmapi::memory::ScrubGrant::Clean(video)) => video,
                 Ok(nv_rs_core::rmapi::memory::ScrubGrant::Fallback(video)) => {
-                    if !modeset_zero_fallback(
-                        engine,
+                    if nv_rs_core::rmapi::channel::zero_granted_video(
                         &node.classes.memory,
+                        engine,
                         &node.classes.channels,
                         gpu_id,
                         &video,
                         pte_kind,
-                    ) {
+                    )
+                    .is_err()
+                    {
                         node.classes.memory.free_scatter_id(video.scatter_id);
                         return -12; // -ENOMEM
                     }
@@ -4630,8 +4600,10 @@ pub(crate) unsafe fn modeset_vram_free(gpu_id: u32, token: u64) {
                     .remove(MODESET_VRAM_CLIENT, handle)
                     .is_some()
                 {
+                    // A Wayland client may still hold the scanout through an
+                    // imported duplicate or an export pin.
                     #[cfg(not(nv_rs_edu_guest))]
-                    nv_rs_core::rmapi::channel::release_video_final(
+                    nv_rs_core::rmapi::channel::release_video_if_unreferenced(
                         &mut node.classes.memory,
                         &mut *ptr::addr_of_mut!(LIVE_ENGINES),
                         gpu,
@@ -6916,15 +6888,15 @@ pub unsafe extern "C" fn nv_rs_rmapi_dmabuf_unpin(node: *mut Node, pin: *const D
         let gpu = p.gpu;
         let node = &mut *node;
         node.classes.memory.unpin_export(gpu, backing);
+        #[cfg(not(nv_rs_edu_guest))]
+        nv_rs_core::rmapi::channel::release_video_if_unreferenced(
+            &mut node.classes.memory,
+            &mut *ptr::addr_of_mut!(LIVE_ENGINES),
+            gpu,
+            backing,
+        );
+        #[cfg(nv_rs_edu_guest)]
         if !node.classes.memory.has_backing_ref(gpu, backing) {
-            #[cfg(not(nv_rs_edu_guest))]
-            nv_rs_core::rmapi::channel::release_video_final(
-                &mut node.classes.memory,
-                &mut *ptr::addr_of_mut!(LIVE_ENGINES),
-                gpu,
-                backing,
-            );
-            #[cfg(nv_rs_edu_guest)]
             node.classes.memory.release_video_scatter(backing);
         }
     }

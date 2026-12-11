@@ -19,10 +19,6 @@ use crate::ga10x_objects::{self as objs, SysPool};
 use nv_rs_core::gpu::ga10x_gsp as fw;
 use nv_rs_core::gpu::gv100_ce_scrub::{self as ce, MAX_PUSH_DWORDS};
 
-unsafe extern "C" {
-    fn nv_rs_os_tgid() -> u32;
-}
-
 const STATE_UNINIT: u8 = 0;
 const STATE_ACTIVE: u8 = 1;
 const STATE_FAILED: u8 = 2;
@@ -323,7 +319,7 @@ fn init_inner(g: &mut Ga10xGpu) -> Result<(), i32> {
     let mut mthd_sz_b = [0u8; 4];
     let (ic, is) = (g.mem.info.client, g.mem.info.subdevice);
     let st = g.rm_control(ic, is, 0x2080_2a08, &mut mthd_sz_b)?;
-    let mthd_size = u64::from(u32::from_le_bytes(mthd_sz_b));
+    let mthd_size = u64::from(nv_rs_core::le::idx::u32(&mthd_sz_b, 0));
     if st != 0 || mthd_size == 0 || mthd_size > 0x4_0000 {
         return Err(EIO);
     }
@@ -408,7 +404,7 @@ fn init_inner(g: &mut Ga10xGpu) -> Result<(), i32> {
         objs::put_memdesc(p, l.mthdbuf_mem, g.scrub.mthd_pa, mthd_size, 1, 0)?;
         fw::wr32(p, l.h_phys_channel_group, SCRUB_GROUP).map_err(e)?;
         fw::wr32(p, l.internal_flags, 0x16).map_err(e)?; // PRIVILEGE KERNEL, notifiers NONE
-        fw::wr32(p, l.process_id, unsafe { nv_rs_os_tgid() }).map_err(e)?;
+        fw::wr32(p, l.process_id, unsafe { objs::nv_rs_os_tgid() }).map_err(e)?;
         let st = g.rm_alloc(SCRUB_CLIENT, SCRUB_DEVICE, SCRUB_CHAN, chan_class, p)?;
         if st != 0 {
             return Err(EIO);
@@ -603,17 +599,22 @@ pub(crate) fn unclean(g: &Ga10xGpu) -> bool {
     g.scrub.state == STATE_FAILED && g.scrub.client_live
 }
 
-/// Waits for `seq`. On timeout, retires the channel (spec 5.1 step 17: scrubber no longer valid).
+/// Waits for `seq`. A timeout leaves the channel and its spans to the CE, as stock
+/// `_waitForPayload` returns `NV_ERR_TIMEOUT` without tearing the scrubber down. An RC
+/// or a failed semaphore read retires it.
 #[inline(never)]
 pub(crate) fn wait(g: &mut Ga10xGpu, seq: u32) -> Result<(), i32> {
     if g.scrub.state != STATE_ACTIVE || !g.scrub.ring.live {
         return Err(EINVAL);
     }
-    if wait_seq(g, seq, SCRUB_TIMEOUT_US).is_err() {
-        let _ = retire(g);
-        return Err(ETIMEDOUT);
+    match wait_seq(g, seq, SCRUB_TIMEOUT_US) {
+        Ok(()) => Ok(()),
+        Err(ETIMEDOUT) => Err(ETIMEDOUT),
+        Err(e) => {
+            let _ = retire(g);
+            Err(e)
+        }
     }
-    Ok(())
 }
 
 /// Stops the channel. Later allocs use the CPU zero path.
@@ -637,8 +638,10 @@ pub(crate) fn noted_chunk(i: usize) -> (u64, u64, u32) {
 
 /// Submits an async zero of `[base, base + bytes)` as one seq per [`ce::MAX_PUSH_BYTES`] chunk.
 /// The chunk list is visible through [`noted_len`] / [`noted_chunk`] only after every push
-/// succeeds. A range the chunk log cannot name returns `ENOMEM` and leaves the channel up.
-/// Any other failure retires the channel and leaves the list empty.
+/// succeeds. A range the chunk log cannot name returns `ENOMEM`, and a full GPFIFO that
+/// does not drain before anything is pushed returns `ETIMEDOUT`; both leave the channel up
+/// (stock `scrubSubmitPages` does not tear down on a full queue). Any other failure
+/// retires the channel and leaves the list empty.
 #[inline(never)]
 pub(crate) fn submit_range(g: &mut Ga10xGpu, base: u64, bytes: u64) -> Result<(), i32> {
     unsafe {
@@ -657,8 +660,12 @@ pub(crate) fn submit_range(g: &mut Ga10xGpu, base: u64, bytes: u64) -> Result<()
         return Err(ENOMEM);
     }
     let chunks = ((bytes + ce::MAX_PUSH_BYTES - 1) / ce::MAX_PUSH_BYTES) as u32;
+    // Nothing of this range is pushed yet, so the caller sync-zeros it and the CE
+    // keeps the earlier spans.
     if let Err(e) = drain_for(g, chunks) {
-        let _ = retire(g);
+        if e != ETIMEDOUT {
+            let _ = retire(g);
+        }
         return Err(e);
     }
     let mut cur = base;

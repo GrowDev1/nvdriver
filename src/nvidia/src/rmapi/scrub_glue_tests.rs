@@ -199,10 +199,9 @@ impl Engine for Scripted {
     }
     fn video_scrub_wait(&mut self, _: u32, seq: u32) -> NvStatus {
         self.waits.push(seq);
+        // The kernel wait does not retire on a timeout (stock `_waitForPayload`).
         if self.timeout_on_wait {
             self.timeout_on_wait = false;
-            self.active = false;
-            self.fault = Some(true);
             return status::INSUFFICIENT_RESOURCES;
         }
         self.sem = seq;
@@ -302,32 +301,68 @@ fn free_then_alloc_is_clean_only_after_seq() {
     assert!(table.scrub_armed(7));
 }
 
-/// One timeout CPU-zeros the pending span and re-arms. This ioctl is still
-/// `INSUFFICIENT_RESOURCES`. The next free is Clean only after the new seq.
+/// A wait timeout fails this alloc only. The span stays for the CE, which keeps
+/// running: no CPU zero and no re-arm under the RM node lock. Once the CE reaches
+/// the seq, the frame is Clean.
 #[test]
-fn timeout_sync_zeros_pending_span_and_rearms() {
+fn timeout_leaves_the_span_to_the_running_ce() {
     let (mut table, mut engine) = armed();
     free_frame(&mut table, &mut engine);
     engine.timeout_on_wait = true;
     let st = grant(&mut table, &mut engine).unwrap_err();
     assert_eq!(st, status::INSUFFICIENT_RESOURCES);
-    assert!(engine.zeros.contains(&(0, PAGE_64K)));
+    assert!(engine.zeros.is_empty(), "zeros={:?}", engine.zeros);
+    assert_eq!(engine.rearms, 0);
     assert!(engine.active);
     assert!(table.scrub_armed(7));
     assert!(!table.video_held(7));
-    assert!(engine.rearms >= 1);
-    let zeros_after_timeout = engine.zeros.len();
-    let waits_after_timeout = engine.waits.len();
+    assert_eq!(table.scrub_pending(7), 1);
 
-    engine.timeout_on_wait = false;
-    free_frame(&mut table, &mut engine);
+    engine.sem = 1;
     let grant = grant(&mut table, &mut engine).unwrap();
-    match grant {
-        memory::ScrubGrant::Clean(video) => assert_eq!(video.offset, 0),
-        other => panic!("expected Clean after re-arm, got {other:?}"),
+    assert_clean_at(grant, 0);
+    assert!(engine.zeros.is_empty());
+    assert_eq!(engine.rearms, 0);
+}
+
+/// After a real fault, recovery CPU-zeros at most `RECOVERY_ZERO_BYTES` per call
+/// and holds the gpu until the rest is done. Each later call zeros the next part.
+/// Every pending byte is zeroed exactly once before the first grant.
+#[test]
+fn fault_recovery_zero_is_bounded_per_call() {
+    let (mut table, mut engine) = armed();
+    let total = 2 * channel::RECOVERY_ZERO_BYTES + PAGE_64K;
+    assert!(table.mark_scrubbing(7, 0, total, 1));
+    engine.active = false;
+    engine.fault = Some(true);
+    let mut calls = 0;
+    let g = loop {
+        let before = engine.zeros.len();
+        let r = grant(&mut table, &mut engine);
+        let bytes: u64 = engine.zeros[before..].iter().map(|&(_, l)| l).sum();
+        assert!(
+            bytes <= channel::RECOVERY_ZERO_BYTES,
+            "call {calls} zeroed {bytes:#x} bytes"
+        );
+        calls += 1;
+        match r {
+            Ok(g) => break g,
+            Err(st) => {
+                assert_eq!(st, status::INSUFFICIENT_RESOURCES);
+                assert!(table.video_held(7));
+                assert!(calls < 8, "recovery does not finish");
+            }
+        }
+    };
+    assert_eq!(calls, 3);
+    assert_clean_at(g, 0);
+    let mut next = 0;
+    for &(base, len) in &engine.zeros {
+        assert_eq!(base, next, "zeros={:?}", engine.zeros);
+        next = base + len;
     }
-    assert!(engine.waits.len() > waits_after_timeout);
-    assert_eq!(engine.zeros.len(), zeros_after_timeout);
+    assert_eq!(next, total);
+    assert_eq!(engine.rearms, 1);
 }
 
 /// An unclean client fails the alloc and does not CPU-zero. Once the client
@@ -415,6 +450,82 @@ fn free_during_hold_is_zeroed_before_rearm() {
             assert_eq!(video.offset, 0);
         }
     }
+}
+
+fn frame_backing() -> memory::Backing {
+    memory::Backing::Video {
+        offset: 0,
+        bytes: PAGE_64K,
+        page: PAGE_64K,
+        pte_kind: 0,
+        scatter_id: 0,
+    }
+}
+
+fn insert_frame(table: &mut memory::Table, client: u32, duped: bool) {
+    table
+        .insert(memory::Object {
+            client,
+            handle: 1,
+            gpu: 7,
+            size: PAGE_64K,
+            backing: frame_backing(),
+            p2p: 0,
+            duped,
+        })
+        .unwrap();
+}
+
+/// KMS frees a scanout buffer while a Wayland client still holds its imported
+/// duplicate. The frames are not scrubbed under that client. The last holder's
+/// release scrubs them.
+#[test]
+fn shared_scanout_is_scrubbed_only_after_the_last_handle() {
+    let (mut table, mut engine) = armed();
+    insert_frame(&mut table, 1, false);
+    insert_frame(&mut table, 2, true);
+    assert!(table.remove(1, 1).is_some());
+    assert!(!channel::release_video_if_unreferenced(
+        &mut table,
+        &mut engine,
+        7,
+        frame_backing()
+    ));
+    assert!(engine.submitted.is_empty());
+    assert_eq!(table.scrub_pending(7), 0);
+    assert!(table.remove(2, 1).is_some());
+    assert!(channel::release_video_if_unreferenced(
+        &mut table,
+        &mut engine,
+        7,
+        frame_backing()
+    ));
+    assert_eq!(engine.submitted, [(0, PAGE_64K, 1)]);
+    assert_eq!(table.scrub_pending(7), 1);
+}
+
+/// An export pin keeps the frames alive after the last handle is freed.
+#[test]
+fn export_pin_defers_the_scrub_until_unpin() {
+    let (mut table, mut engine) = armed();
+    insert_frame(&mut table, 1, false);
+    assert!(table.pin_export(7, frame_backing()));
+    assert!(table.remove(1, 1).is_some());
+    assert!(!channel::release_video_if_unreferenced(
+        &mut table,
+        &mut engine,
+        7,
+        frame_backing()
+    ));
+    assert!(engine.submitted.is_empty());
+    table.unpin_export(7, frame_backing());
+    assert!(channel::release_video_if_unreferenced(
+        &mut table,
+        &mut engine,
+        7,
+        frame_backing()
+    ));
+    assert_eq!(engine.submitted, [(0, PAGE_64K, 1)]);
 }
 
 /// A later free drops a span whose seq has already completed.

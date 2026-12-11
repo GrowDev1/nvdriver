@@ -26,7 +26,7 @@ unsafe extern "C" {
     ) -> u32;
     fn nv_rs_pci_gpu_id(pci: *mut c_void) -> u32;
     fn nv_rs_os_capable_admin() -> bool;
-    fn nv_rs_os_tgid() -> u32;
+    pub(crate) fn nv_rs_os_tgid() -> u32;
     fn nv_rs_os_cpu_clock(which: u32) -> u64;
 }
 

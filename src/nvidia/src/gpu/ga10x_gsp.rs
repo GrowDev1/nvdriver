@@ -5605,9 +5605,10 @@ mod tests {
         let alloc = src.split_once("fn modeset_vram_alloc(").unwrap().1;
         let alloc = alloc.split_once("fn modeset_vram_free(").unwrap().0;
         assert!(alloc.contains("ScrubGrant::Fallback"));
-        assert!(alloc.contains("modeset_zero_fallback"));
-        let zero = src.split_once("fn modeset_zero_fallback(").unwrap().1;
-        let zero = zero.split_once("fn modeset_vram_alloc(").unwrap().0;
+        assert!(alloc.contains("zero_granted_video"));
+        let channel = include_str!("../rmapi/channel.rs");
+        let zero = channel.split_once("pub fn zero_granted_video").unwrap().1;
+        let zero = zero.split_once("\n}\n").unwrap().0;
         assert!(zero.contains("scrub_video_memory_for_kind"));
     }
 

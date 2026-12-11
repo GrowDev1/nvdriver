@@ -6,6 +6,7 @@ CUDA helper whose fill/scan answers come from the test; the verdict is always th
 
     python3 gpu-trials/tools/gb202/test_gb202_reload.py
 """
+import io
 import json
 import os
 import shutil
@@ -153,11 +154,108 @@ class BuildIdNoteTests(unittest.TestCase):
         r = subprocess.run([sys.executable, str(HERE / "vram_pattern.py")], capture_output=True, text=True,
                            timeout=60)
         self.assertEqual(r.returncode, 64)
-        for sub in ("pramin", "buildid"):
+        for sub in ("pramin", "buildid", "inload"):
             self.assertIn(f"vram_pattern.py {sub} ", r.stderr)
 
 
-ALL_OK = ["params=0", "fill_inload=0", "scan_inload=0", "fill_rmmod=0", "unbind_rmmod=0", "rmmod=0",
+class FakeVram:
+    """A VRAM of 2 MiB blocks. An alloc takes blocks from the front of the free list and a free
+    puts them at the back, so N fresh buffers never reach the blocks a fill just freed. A free
+    zeroes its blocks only when `scrub` is on."""
+
+    BLOCK = vp.MIN_CHUNK
+
+    def __init__(self, mib, scrub):
+        self.mem = bytearray(mib * vp.MIB)
+        self.free_list = list(range(len(self.mem) // self.BLOCK))
+        self.held = {}
+        self.scrub = scrub
+        self.quota = None
+        self.next_ptr = 0
+
+    def try_alloc(self, nbytes):
+        k = nbytes // self.BLOCK
+        if k > len(self.free_list) or (self.quota is not None and nbytes > self.quota):
+            return None
+        if self.quota is not None:
+            self.quota -= nbytes
+        self.next_ptr += 1
+        ptr = self.next_ptr
+        self.held[ptr], self.free_list = self.free_list[:k], self.free_list[k:]
+        return ptr
+
+    def free(self, ptr):
+        blocks = self.held.pop(ptr)
+        if self.scrub:
+            for b in blocks:
+                self.mem[b * self.BLOCK:(b + 1) * self.BLOCK] = bytes(self.BLOCK)
+        self.free_list += blocks
+
+    def write(self, ptr, word):
+        for b in self.held[ptr]:
+            self.mem[b * self.BLOCK:(b + 1) * self.BLOCK] = word * (self.BLOCK // 8)
+
+    def read(self, ptr, buf):
+        return b"".join(bytes(self.mem[b * self.BLOCK:(b + 1) * self.BLOCK]) for b in self.held[ptr])
+
+    def mem_free(self):
+        return len(self.free_list) * self.BLOCK
+
+    def fill(self, n, mib):
+        ptrs = [self.try_alloc(mib * vp.MIB) for _ in range(n)]
+        for ptr, p in zip(ptrs, vp.patterns(n)):
+            self.write(ptr, p)
+        for ptr in ptrs:
+            self.free(ptr)
+        return 0
+
+
+class InloadTests(unittest.TestCase):
+    N, MIB, VRAM = 2, 4, 64
+
+    def run_inload(self, vram, run_fill=None):
+        with mock.patch("sys.stdout", new_callable=io.StringIO) as out:
+            rc = vp.inload(self.N, self.MIB, cu=vram, run_fill=run_fill or vram.fill)
+        return rc, json.loads(out.getvalue().strip().splitlines()[-1])
+
+    def test_without_scrub_the_sweep_finds_the_fill_words(self):
+        """Self-test: frames freed unscrubbed are found even when fresh buffers would miss them."""
+        vram = FakeVram(self.VRAM, scrub=False)
+        rc, out = self.run_inload(vram)
+        self.assertEqual(rc, 0, out)
+        self.assertIs(out["covered"], True)
+        pages = self.N * self.MIB * vp.MIB // vp.SAMPLE
+        self.assertEqual(out["hits"], pages, out)
+        self.assertEqual(out["bytes"], self.VRAM * vp.MIB)
+        self.assertEqual(vram.mem_free(), self.VRAM * vp.MIB)
+
+    def test_n_fresh_buffers_miss_the_fill_on_this_allocator(self):
+        vram = FakeVram(self.VRAM, scrub=False)
+        vram.fill(self.N, self.MIB)
+        ptrs = [vram.try_alloc(self.MIB * vp.MIB) for _ in range(self.N)]
+        self.assertEqual(sum(vp.count_hits(vram.read(p, None), vp.patterns(self.N + 1)) for p in ptrs), 0)
+
+    def test_with_scrub_the_sweep_is_clean(self):
+        rc, out = self.run_inload(FakeVram(self.VRAM, scrub=True))
+        self.assertEqual((rc, out["hits"], out["covered"]), (0, 0, True), out)
+
+    def test_a_sweep_smaller_than_the_fill_is_not_covered(self):
+        vram = FakeVram(self.VRAM, scrub=False)
+
+        def fill_then_cap(n, mib):
+            rc = vram.fill(n, mib)
+            vram.quota = n * mib * vp.MIB - vp.MIN_CHUNK
+            return rc
+
+        rc, out = self.run_inload(vram, fill_then_cap)
+        self.assertEqual((rc, out["covered"]), (3, False), out)
+
+    def test_a_failed_fill_is_the_rc(self):
+        vram = FakeVram(self.VRAM, scrub=False)
+        self.assertEqual(vp.inload(self.N, self.MIB, cu=vram, run_fill=lambda n, mib: 3), 3)
+
+
+ALL_OK = ["params=0", "inload=0", "fill_rmmod=0", "unbind_rmmod=0", "rmmod=0",
           "insmod=0", "bind_rmmod=0", "nodes_rmmod=0", "params_after=0", "scan_rmmod=0", "fill_unbind=0",
           "unbind=0", "foreign_write=0", "bind=0", "nodes_unbind=0", "scan_unbind=0", "heap_zero_again=0",
           "unbind_big=0", "rmmod_big=0", "insmod_big=0", "bind_big=0", "nodes_big=0", "big=0"]
@@ -272,28 +370,33 @@ cmd = sys.argv[1]
 log = os.environ["STUB_LOG"]
 # An open pins nvidia_rs again (DMA ownership) until the next unbind.
 unbind = os.path.join(os.environ["STUB_DRV"], "unbind")
-if cmd in ("fill", "scan", "big") and os.path.isfile(unbind):
+if cmd in ("fill", "scan", "inload", "big") and os.path.isfile(unbind):
     open(unbind, "w").close()
+# inload is a fill and a scan in one step: it is logged and answered as both, in that order.
+parts = ["fill", "scan"] if cmd == "inload" else [cmd]
 with open(log, "a") as f:
-    f.write(" ".join(sys.argv[1:]) + "\n")
+    for c in parts:
+        f.write(" ".join([c] + sys.argv[2:]) + "\n")
 with open(log) as f:
-    n = sum(1 for line in f if line.split()[:1] == [cmd])
+    firsts = [line.split()[:1] for line in f]
 
 
-def nth(key):
+def nth(c, key):
+    n = firsts.count([c])
     answers = os.environ.get(key, "").split(",")
     return answers[n - 1] if n <= len(answers) and answers[n - 1] else None
 
 
-# The first open after a load arms the scrubber, which logs the heap zero.
-if cmd in ("scan", "big") and nth("STUB_QUEUE_" + cmd.upper()) != "0":
-    with open(os.environ["STUB_DMESG"], "a") as f:
-        f.write(os.environ["STUB_HZ_LINE"] + "\n")
-a = nth("STUB_" + cmd.upper()) or "0"
-if a == "fail":
-    print(json.dumps({"error": "stub"}))
-    sys.exit(3)
-if cmd == "scan":
+for c in parts:
+    # The first open after a load arms the scrubber, which logs the heap zero.
+    if c in ("scan", "big") and nth(c, "STUB_QUEUE_" + c.upper()) != "0":
+        with open(os.environ["STUB_DMESG"], "a") as f:
+            f.write(os.environ["STUB_HZ_LINE"] + "\n")
+    a = nth(c, "STUB_" + c.upper()) or "0"
+    if a == "fail":
+        print(json.dumps({"error": "stub"}))
+        sys.exit(3)
+if parts[-1] == "scan":
     print(json.dumps({"hits": int(a), "words": 1}, separators=(",", ":")))
 else:
     print(json.dumps({"filled": 1}))
@@ -572,7 +675,7 @@ class ShellTests(unittest.TestCase):
         out, text, _ = self.run_script(RELOAD_HELPER=old.as_posix())
         self.assertIs(out["passed"], False)
         self.assertEqual(out["failed_step"], "verdict")
-        self.assertIn(f"RELOAD_LOG {old.as_posix()} lacks a vram_pattern.py subcommand (pramin buildid)", text)
+        self.assertIn(f"RELOAD_LOG {old.as_posix()} lacks a vram_pattern.py subcommand (pramin buildid inload)", text)
         self.assertIn("helper=127", out["steps"])
         self.assertEqual(self.calls(), [])
 

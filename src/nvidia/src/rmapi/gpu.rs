@@ -5436,10 +5436,9 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
                 return;
             }
         }
-        if self.memory.has_backing_ref(gpu, backing) {
+        if !channel::release_video_if_unreferenced(&mut self.memory, engine, gpu, backing) {
             return;
         }
-        channel::release_video_final(&mut self.memory, engine, gpu, backing);
         let tmp = memory::Object {
             client: 0,
             handle: 0,
@@ -7575,9 +7574,11 @@ pub struct Bound<'a, const N: usize, A: RmAlloc = DefaultAlloc> {
 }
 
 /// Fault latch, then a scrubbed alloc. `Clean` is already zeroed. `Fallback` is the
-/// synchronous path (scrubber down). A clean stop CPU-zeros the pending spans and
-/// re-arms, but this call still returns the alloc error: stock step 17 is
-/// `INSUFFICIENT_RESOURCES`, and the next call uses the recovered channel.
+/// synchronous path (scrubber down). A wait that times out returns
+/// `INSUFFICIENT_RESOURCES` and leaves the spans to the running CE (stock
+/// `_waitForPayload`). A clean stop CPU-zeros at most
+/// [`channel::RECOVERY_ZERO_BYTES`] of pending spans per call and holds the gpu until
+/// the last one, then re-arms; this call still returns the alloc error (stock step 17).
 /// An unclean client holds the gpu and returns `INSUFFICIENT_RESOURCES`.
 #[inline(never)]
 pub fn grant_client_video<A: RmAlloc>(
@@ -8047,26 +8048,9 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         } else {
             let engine = &mut *self.engine;
             let channels = &self.classes.channels;
-            let mut scrub_res = self.classes.memory.visit_video_extents(
-                granted.offset,
-                granted.size,
-                granted.scatter_id,
-                |ext| {
-                    let len = ext.last.saturating_sub(ext.base).saturating_add(1);
-                    let st = engine.scrub_video_memory_for_kind(
-                        device.gpu_id,
-                        ext.base,
-                        len,
-                        pte_kind,
-                        channels,
-                    );
-                    if st == status::OK {
-                        Ok(())
-                    } else {
-                        Err(st)
-                    }
-                },
-            );
+            let memory = &self.classes.memory;
+            let mut scrub_res =
+                channel::zero_granted_video(memory, engine, channels, gpu_id, &granted, pte_kind);
             // Optional compression (`COMPR_ANY` / `DISABLE_PLC_ANY`, i.e. `compr_req != 1`):
             // when the engine cannot perform compression-aware scrubbing (`NOT_SUPPORTED`),
             // fall back to the matching uncompressed Turing+ kind, clear the granted compression
@@ -8079,25 +8063,8 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                 )
             {
                 pte_kind = downgrade_compressible(&mut reply);
-                scrub_res = self.classes.memory.visit_video_extents(
-                    granted.offset,
-                    granted.size,
-                    granted.scatter_id,
-                    |ext| {
-                        let len = ext.last.saturating_sub(ext.base).saturating_add(1);
-                        let st = engine.scrub_video_memory_for_kind(
-                            device.gpu_id,
-                            ext.base,
-                            len,
-                            pte_kind,
-                            channels,
-                        );
-                        if st == status::OK {
-                            Ok(())
-                        } else {
-                            Err(st)
-                        }
-                    },
+                scrub_res = channel::zero_granted_video(
+                    memory, engine, channels, gpu_id, &granted, pte_kind,
                 );
             }
             scrub_res
