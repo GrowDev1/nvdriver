@@ -290,6 +290,30 @@ pub(crate) unsafe fn ga10x_prepare_dropped_boot(
     }
 }
 
+/// The caller holds the RM API node's lock. Queues this load's zero of the free
+/// client heap `[base, last]` (`channel::zero_client_heap`). False: no node, or
+/// the zero was not queued and the gpu is closed.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn ga10x_zero_client_heap(
+    gpu_id: u32,
+    base: u64,
+    last: u64,
+    submit: &mut dyn FnMut(u64, u64, &mut dyn FnMut(u64, u64, u32) -> bool) -> bool,
+) -> bool {
+    unsafe {
+        let node_ptr = RMAPI_NODE_PTR;
+        if node_ptr.is_null() {
+            return false;
+        }
+        nv_rs_core::rmapi::channel::zero_client_heap(
+            &mut (*node_ptr).classes.memory,
+            gpu_id,
+            nv_rs_core::rmapi::memory::VideoRegion { base, last },
+            submit,
+        )
+    }
+}
+
 /// The caller holds the RM API node's lock. False when the node is missing or the hold list is full.
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn ga10x_hold_video(gpu_id: u32) -> bool {

@@ -283,6 +283,35 @@ class ShellTests(unittest.TestCase):
         self.assertEqual(out["steps"]["rmmod"], 124)
         self.assertLess(took, 40)
 
+    def test_logs_the_ko_hash_and_both_srcversions(self):
+        ko = self.tmp / "nvidia_rs.ko"
+        ko.write_bytes(b"abc")
+        (self.tmp / "sys/module/nvidia_rs/srcversion").write_text("5C0FFEE\n")
+        modinfo = self.tmp / "bin/modinfo"
+        modinfo.write_text('#!/bin/sh\n[ "$1 $2" = "-F srcversion" ] && echo 5C0FFEE\n', newline="\n")
+        modinfo.chmod(0o755)
+        out, text, _ = self.run_script(RELOAD_KO=ko.as_posix(), RELOAD_MODINFO=modinfo.as_posix())
+        self.assertIs(out["passed"], True, text)
+        sha = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        self.assertIn(f"RELOAD_LOG ko sha256={sha} srcversion=5C0FFEE", text)
+        self.assertIn("RELOAD_LOG loaded start srcversion=5C0FFEE", text)
+        self.assertIn("RELOAD_LOG loaded after_insmod srcversion=5C0FFEE", text)
+
+    def test_private_sysfs_mount_is_unmounted(self):
+        bin_ = self.tmp / "bin"
+        (bin_ / "mount").write_text('#!/bin/sh\necho "mount $*" >> "$STUB_LOG"\ncp -R "$FAKE_SYS/." "$4"\n',
+                                    newline="\n")
+        (bin_ / "umount").write_text('#!/bin/sh\necho "umount $*" >> "$STUB_LOG"\n', newline="\n")
+        for n in ("mount", "umount"):
+            (bin_ / n).chmod(0o755)
+        path = bin_.as_posix() + os.pathsep + os.environ.get("PATH", "")
+        out, text, _ = self.run_script(RELOAD_SYS="", FAKE_SYS=(self.tmp / "sys").as_posix(), PATH=path)
+        self.assertIs(out["passed"], True, text)
+        work_sys = (self.tmp / "work/sys").as_posix()
+        log = self.log.read_text()
+        self.assertIn(f"mount -t sysfs sysfs {work_sys}", log)
+        self.assertIn(f"umount {work_sys}", log)
+
 
 if __name__ == "__main__":
     unittest.main()

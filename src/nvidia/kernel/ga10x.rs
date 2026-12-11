@@ -2464,14 +2464,53 @@ fn boot_dropped_spans(gpu_id: u32, g: &mut Ga10xGpu) -> bool {
     }
 }
 
-/// Arms scrub-on-free. Does not CE-scrub the client heap. Runs under the RM node lock.
+/// Queues this load's CE zero of the free client heap. Nothing is submitted when this
+/// load already queued it. False: the gpu is closed; the caller stops the channel.
+#[inline(never)]
+fn boot_zero_heap(gpu_id: u32, g: &mut Ga10xGpu, base: u64, last: u64) -> bool {
+    let (mut bytes, mut chunks, mut seq) = (0u64, 0u64, 0u32);
+    let queued = unsafe {
+        crate::rmapi_node::ga10x_zero_client_heap(gpu_id, base, last, &mut |b, l, note| {
+            crate::ga10x_scrub::submit_noted(g, b, l, &mut |chunk_base, chunk_len, s| {
+                bytes = bytes.saturating_add(chunk_len);
+                chunks += 1;
+                seq = s;
+                note(chunk_base, chunk_len, s)
+            })
+        })
+    };
+    if !queued {
+        ga10x_gsp::error(
+            g.pci,
+            b"CE scrubber: client heap zero not queued, alloc-time zero for this load (bytes, chunks, base, last)\0",
+            bytes,
+            chunks,
+            base,
+            last,
+        );
+    } else if chunks != 0 {
+        ga10x_gsp::note(
+            g.pci,
+            b"CE scrubber: client heap zero queued, allocs wait for its chunks (bytes, chunks, last seq, base)\0",
+            bytes,
+            chunks,
+            u64::from(seq),
+            base,
+        );
+    }
+    queued
+}
+
+/// Arms scrub-on-free, then queues the zero of the free client heap once per load.
+/// Runs under the RM node lock.
 ///
 /// Open 580.178.04 registers that region with `memmgrEccScrubInProgress`, and the wired
 /// stub returns false (`g_mem_mgr_nvoc.h`). The CE scrubber is constructed afterwards
-/// and used when pages are freed (`mem_mgr_scrub_gp100.c`). Spec line 687 is the alloc
-/// wait for that flag, not a boot memset. A boot memset of this heap runs on the first
-/// async CE (COPY4, engine 0xd), which is also the H2D engine, so the first userspace
-/// copies share it. `base` and `last` only reject an empty range.
+/// and used when pages are freed (`mem_mgr_scrub_gp100.c`). Stock does not zero at load.
+/// This driver does, once per load, because a new RM node table cannot tell which free
+/// frames an earlier load or driver left dirty. The zero runs on the first async CE
+/// (COPY4, engine 0xd), which is also the H2D engine, so the first userspace copies
+/// share it until it finishes. `base` and `last` are the client heap.
 #[inline(never)]
 fn start_client_heap_scrub(gpu_id: u32, g: &mut Ga10xGpu, base: u64, last: u64) {
     if last < base || !unsafe { crate::rmapi_node::ga10x_memory_ready() } {
@@ -2517,7 +2556,9 @@ fn start_client_heap_scrub(gpu_id: u32, g: &mut Ga10xGpu, base: u64, last: u64) 
         unsafe { crate::rmapi_node::ga10x_disarm_scrub(gpu_id) };
         return;
     }
-    if !unsafe { crate::rmapi_node::ga10x_arm_scrub(gpu_id) } {
+    if !unsafe { crate::rmapi_node::ga10x_arm_scrub(gpu_id) }
+        || !boot_zero_heap(gpu_id, g, base, last)
+    {
         crate::ga10x_scrub::fail(g);
         hold_if_unclean(gpu_id, g);
         unsafe { crate::rmapi_node::ga10x_disarm_scrub(gpu_id) };

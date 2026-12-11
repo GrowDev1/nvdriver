@@ -549,8 +549,9 @@ pub(crate) fn is_active(g: &Ga10xGpu) -> bool {
     g.scrub.state == STATE_ACTIVE && g.scrub.ring.live
 }
 
-/// This `Ga10xGpu` has not started a scrub channel. A fresh boot is zeroed, so a
-/// still-armed memory table belongs to the previous channel.
+/// This `Ga10xGpu` has not started a scrub channel, so a still-armed memory table
+/// belongs to the previous channel. Fresh VRAM is not assumed zero: the first arm
+/// of a load zeros the free client heap (`channel::zero_client_heap`).
 pub(crate) fn is_fresh(g: &Ga10xGpu) -> bool {
     g.scrub.state == STATE_UNINIT && !g.scrub.client_live
 }
@@ -705,6 +706,37 @@ pub(crate) fn submit_range(g: &mut Ga10xGpu, base: u64, bytes: u64) -> Result<()
         *core::ptr::addr_of_mut!(NOTED_LEN) = n;
     }
     Ok(())
+}
+
+/// [`submit_range`] in pieces the chunk log can name, passing every chunk to `note`.
+/// False: a submit or a note failed. The caller retires the channel.
+#[inline(never)]
+pub(crate) fn submit_noted(
+    g: &mut Ga10xGpu,
+    base: u64,
+    bytes: u64,
+    note: &mut dyn FnMut(u64, u64, u32) -> bool,
+) -> bool {
+    let piece_max = (NOTED_MAX as u64).saturating_mul(ce::MAX_PUSH_BYTES);
+    let mut cur = base;
+    let mut rem = bytes;
+    while rem > 0 {
+        let piece = rem.min(piece_max);
+        if submit_range(g, cur, piece).is_err() {
+            return false;
+        }
+        let mut i = 0;
+        while i < noted_len() {
+            let (chunk_base, chunk_len, seq) = noted_chunk(i);
+            if !note(chunk_base, chunk_len, seq) {
+                return false;
+            }
+            i += 1;
+        }
+        cur = cur.wrapping_add(piece);
+        rem -= piece;
+    }
+    true
 }
 
 /// CPU-zero `[phys, phys + bytes)`. Does not start or use the copy engine: a timed-out

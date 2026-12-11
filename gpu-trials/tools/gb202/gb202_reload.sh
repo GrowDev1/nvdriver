@@ -17,6 +17,7 @@ MODPARAMS=${RELOAD_MODPARAMS:-"pci_target=$BDF runtime_engines=1 gsp_abi=580 dri
 DEV=${RELOAD_DEV:-/dev}
 INSMOD=${RELOAD_INSMOD:-insmod}
 RMMOD=${RELOAD_RMMOD:-rmmod}
+MODINFO=${RELOAD_MODINFO:-modinfo}
 PY=${RELOAD_PY:-python3}
 TMP=${RELOAD_TMP:-/tmp/reload$$}
 T_CUDA=${RELOAD_T_CUDA:-180}
@@ -39,12 +40,17 @@ if [ -z "$HELPER" ]; then
 fi
 
 # The launcher bind-mounts a stub tree over /sys/module, so the module's live parameters are read
-# from a private sysfs mount.
+# from a private sysfs mount. It is unmounted before the verdict.
 SYS=${RELOAD_SYS:-}
+MOUNTED=""
 if [ -z "$SYS" ]; then
     SYS=$TMP/sys
     mkdir -p "$SYS"
-    mount -t sysfs sysfs "$SYS" 2>/dev/null || SYS=/sys
+    if mount -t sysfs sysfs "$SYS" 2>/dev/null; then
+        MOUNTED=$SYS
+    else
+        SYS=/sys
+    fi
 fi
 
 log() {
@@ -148,8 +154,18 @@ sysfs_write() {
     echo "$1" >"$2"
 }
 
+# loaded WHEN: the srcversion of the module in the kernel, to compare with the .ko's.
+loaded() {
+    src=$(cat "$SYS/module/nvidia_rs/srcversion" 2>/dev/null)
+    log "loaded $1 srcversion=${src:-unknown}"
+}
+
 dmesg -n 1 2>/dev/null || true
 log "bdf=$BDF n=$N mib=$MIB ko=$KO helper=$HELPER sys=$SYS modparams=$MODPARAMS"
+KO_SHA=$(sha256sum "$KO" 2>/dev/null | cut -d' ' -f1)
+KO_SRC=$("$MODINFO" -F srcversion "$KO" 2>/dev/null)
+log "ko sha256=${KO_SHA:-unknown} srcversion=${KO_SRC:-unknown}"
+loaded start
 INLOAD_HITS=""
 RMMOD_HITS=""
 UNBIND_HITS=""
@@ -178,6 +194,7 @@ if step params 10 check_params; then
                 skip params_after scan_rmmod
             else
                 LOADED=1
+                loaded after_insmod
                 step params_after 10 check_params
                 if step scan_rmmod "$T_CUDA" cuda scan "$N" "$MIB"; then
                     RMMOD_HITS=$(scan_hits scan_rmmod)
@@ -213,6 +230,9 @@ else
 fi
 
 dmesg 2>/dev/null | grep -E 'nvidia_rs|Xid|Oops|BUG:' | tail -n 40 | sed 's/^/RELOAD_DMESG /'
+if [ -n "$MOUNTED" ] && ! umount "$MOUNTED" 2>/dev/null; then
+    log "umount $MOUNTED failed"
+fi
 # shellcheck disable=SC2086
 LINE=$("$PY" "$HELPER" verdict $STEPS "inload_hits=$INLOAD_HITS" "rmmod_hits=$RMMOD_HITS" "unbind_hits=$UNBIND_HITS" 2>/dev/null | tail -n 1)
 case "$LINE" in

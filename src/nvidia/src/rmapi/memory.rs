@@ -2680,6 +2680,10 @@ pub struct Table<A: RmAlloc = DefaultAlloc> {
     /// the next boot are parked here, not granted Clean. Not set for a gpu that was
     /// never armed (pre-GSP keeps the async scrub path).
     scrub_dropped: DynVec<u32, A>,
+    /// This load queued a zero of every free frame of the gpu's client heap. Until then
+    /// an armed gpu grants Fallback: a new table has no record of what an earlier load,
+    /// another driver, or a never-armed gpu left in VRAM.
+    scrub_heap_zeroed: DynVec<u32, A>,
     /// `scrub_closed` could not record another gpu. Every later arm fails closed.
     scrub_close_overflow: bool,
     /// GPUs whose scrub channel may still be writing. Every video alloc fails closed until
@@ -2778,6 +2782,7 @@ impl<A: RmAlloc> Table<A> {
             scrub_gpus: DynVec::new(),
             scrub_closed: DynVec::new(),
             scrub_dropped: DynVec::new(),
+            scrub_heap_zeroed: DynVec::new(),
             scrub_close_overflow: false,
             scrub_hold: DynVec::new(),
             scrub_hold_overflow: false,
@@ -3292,6 +3297,54 @@ impl<A: RmAlloc> Table<A> {
         Self::without_gpu(&mut self.scrub_dropped, gpu);
     }
 
+    /// This load queued the zero of `gpu`'s free client heap ([`super::channel::zero_client_heap`]).
+    pub fn heap_zeroed(&self, gpu: u32) -> bool {
+        self.scrub_heap_zeroed.iter().any(|id| *id == gpu)
+    }
+
+    /// False when the list cannot grow. The caller must not grant Clean then.
+    pub(crate) fn note_heap_zeroed(&mut self, gpu: u32) -> bool {
+        if self.heap_zeroed(gpu) {
+            return true;
+        }
+        self.scrub_heap_zeroed.len() < 32 && self.scrub_heap_zeroed.try_push(gpu)
+    }
+
+    /// The first run of `heap` at or above `from` that no `gpu` video object occupies.
+    /// SCRUBBING spans count as free. `None`: no free frame is left.
+    pub fn free_video_gap(
+        &mut self,
+        gpu: u32,
+        heap: VideoRegion,
+        from: u64,
+    ) -> Result<Option<Extent>, NvStatus> {
+        self.ensure_video_cache(gpu)?;
+        let mut cur = from.max(heap.base);
+        for ext in &self.video_cache.as_slice()[..self.video_cache_len] {
+            if cur > heap.last {
+                return Ok(None);
+            }
+            if ext.last < cur {
+                continue;
+            }
+            if ext.base > cur {
+                let last = (ext.base - 1).min(heap.last);
+                return Ok(Some(Extent { base: cur, last }));
+            }
+            let Some(next) = ext.last.checked_add(1) else {
+                return Ok(None);
+            };
+            cur = next;
+        }
+        if cur > heap.last {
+            return Ok(None);
+        }
+        Ok(Some(Extent {
+            base: cur,
+            last: heap.last,
+        }))
+    }
+
     fn note_scrub_dropped(&mut self, gpu: u32) {
         if self.scrub_dropped(gpu) || self.scrub_closed(gpu) {
             return;
@@ -3506,7 +3559,8 @@ impl<A: RmAlloc> Table<A> {
         if self.video_held(gpu) {
             return Err(status::INSUFFICIENT_RESOURCES);
         }
-        if !self.scrub_armed(gpu) {
+        // Before the heap zero is queued, a free frame may hold another load's data.
+        if !self.scrub_armed(gpu) || !self.heap_zeroed(gpu) {
             let video = self.video_alloc_for_arch(gpu, block, region, turing_plus)?;
             return Ok(ScrubGrant::Fallback(video));
         }
@@ -6707,6 +6761,7 @@ mod tests {
             last: 0x1_ffff,
         };
         assert!(table.arm_scrub(7));
+        assert!(table.note_heap_zeroed(7));
         assert!(table.mark_scrubbing(7, 0, PAGE_64K, 1));
         let mut block = scrub_block(PAGE_64K);
         let mut waited = false;
@@ -6735,6 +6790,7 @@ mod tests {
             last: 0x1_ffff,
         };
         assert!(table.arm_scrub(7));
+        assert!(table.note_heap_zeroed(7));
         assert!(table.mark_scrubbing(7, 0, PAGE_64K, 3));
         let mut block = scrub_block(PAGE_64K);
         let grant = table
@@ -6759,6 +6815,7 @@ mod tests {
             last: 0xffff,
         };
         assert!(table.arm_scrub(7));
+        assert!(table.note_heap_zeroed(7));
         assert!(table.mark_scrubbing(7, 0, PAGE_64K, 4));
         let mut block = scrub_block(PAGE_64K);
         let mut done = 0u32;
@@ -6815,6 +6872,7 @@ mod tests {
             last: PAGE_64K * 2 - 1,
         };
         assert!(table.arm_scrub(7));
+        assert!(table.note_heap_zeroed(7));
         assert!(table.mark_scrubbing(7, 0, PAGE_64K, 1));
         let mut block = scrub_block(PAGE_64K);
         let st = table
@@ -6838,6 +6896,7 @@ mod tests {
             last: size - 1,
         };
         assert!(table.arm_scrub(7));
+        assert!(table.note_heap_zeroed(7));
         assert!(table.mark_scrubbing(7, 0, size, 1));
         table.disarm_scrub(7);
         let mut block = scrub_block(size);
@@ -6903,6 +6962,7 @@ mod tests {
         };
         let mut table: Table = Table::new();
         assert!(table.arm_scrub(7));
+        assert!(table.note_heap_zeroed(7));
         assert!(table.mark_scrubbing(7, 0, 0x0040_0000, 1));
         assert!(table.mark_scrubbing(7, 0x0040_0000, 0x0040_0000, 2));
         let mut block = make_video_block(0x00a0_0000, 3, FLAG_ALIGNMENT_FORCE, 0x0040_0000);
@@ -6949,6 +7009,7 @@ mod tests {
             })
             .unwrap();
         assert!(table.arm_scrub(7));
+        assert!(table.note_heap_zeroed(7));
         let mut block = make_video_block(0x00a0_0000, 3, FLAG_ALIGNMENT_FORCE, 0x0040_0000);
         let st = table
             .alloc_video_scrubbed(7, &mut block, &region, false, &mut |_| Some(0))

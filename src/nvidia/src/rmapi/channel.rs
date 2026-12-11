@@ -1031,6 +1031,50 @@ pub fn prepare_dropped_boot<A: RmAlloc>(
     true
 }
 
+/// Zeros every free frame of `gpu`'s client heap once per load, before the first Clean
+/// grant. A new table has no record of what an earlier load, another driver, or a
+/// never-armed gpu left in VRAM. Stock does not zero at load; this does, so a reload
+/// cannot hand that data out as Clean.
+///
+/// Each free gap goes to `submit`, which queues it on the copy engine and passes each
+/// chunk to `note`. A noted chunk is a SCRUBBING span, so an alloc waits only for the
+/// seq that zeros its frames. Live objects are skipped. False: the gpu is closed and
+/// stays on the Fallback path for this load. The caller stops the copy engine.
+#[inline(never)]
+pub fn zero_client_heap<A: RmAlloc>(
+    memory: &mut memory::Table<A>,
+    gpu: u32,
+    heap: memory::VideoRegion,
+    submit: &mut dyn FnMut(u64, u64, &mut dyn FnMut(u64, u64, u32) -> bool) -> bool,
+) -> bool {
+    if memory.heap_zeroed(gpu) {
+        return true;
+    }
+    let mut from = heap.base;
+    let queued = loop {
+        let gap = match memory.free_video_gap(gpu, heap, from) {
+            Ok(Some(gap)) => gap,
+            Ok(None) => break true,
+            Err(_) => break false,
+        };
+        let len = gap.last - gap.base + 1;
+        if !submit(gap.base, len, &mut |base, len, seq| {
+            memory.mark_scrubbing(gpu, base, len, seq)
+        }) {
+            break false;
+        }
+        match gap.last.checked_add(1) {
+            Some(next) if gap.last < heap.last => from = next,
+            _ => break true,
+        }
+    };
+    if queued && memory.note_heap_zeroed(gpu) {
+        return true;
+    }
+    memory.disarm_scrub(gpu);
+    false
+}
+
 /// What [`settle_scrub_fault`] did with a stopped scrubber.
 pub(crate) enum ScrubSettle {
     /// No fault. The caller keeps the current scrub state.
@@ -1149,9 +1193,9 @@ pub fn release_video_scrub(
     true
 }
 
-/// A free while the client is still live. Record the frames so recovery zeros
-/// them after the client stops. Do not CPU-zero now: the client may still be
-/// writing. A record that does not land closes the gpu, so a later arm cannot
+/// A free that cannot be zeroed now: the client may still be writing, or a zero
+/// failed. Hold the gpu and park every piece, so recovery zeros them before the
+/// next grant. A record that does not land closes the gpu, so a later arm cannot
 /// grant those frames Clean.
 #[inline(never)]
 fn note_blocked_free<A: RmAlloc>(
@@ -1161,6 +1205,7 @@ fn note_blocked_free<A: RmAlloc>(
     bytes: u64,
     scatter_id: u32,
 ) {
+    let _ = memory.hold_video(gpu);
     let Ok(n) = memory.stage_video_extents(offset, bytes, scatter_id) else {
         memory.disarm_scrub(gpu);
         return;
@@ -1233,7 +1278,6 @@ pub fn scrub_freed_video<A: RmAlloc>(
                 if engine.video_scrub_sync_zero(gpu, ext.base, len) != status::OK {
                     // One piece failed. Park the whole free. A mark that does not
                     // land closes the gpu, so a later piece cannot come back Clean.
-                    let _ = memory.hold_video(gpu);
                     note_blocked_free(memory, gpu, offset, bytes, scatter_id);
                     return;
                 }
@@ -1247,7 +1291,6 @@ pub fn scrub_freed_video<A: RmAlloc>(
             // every piece. A mark that does not land closes the gpu.
             if len != 0 && engine.video_scrub_sync_zero(gpu, ext.base, len) != status::OK {
                 if memory.scrub_armed(gpu) {
-                    let _ = memory.hold_video(gpu);
                     note_blocked_free(memory, gpu, offset, bytes, scatter_id);
                 }
                 return;

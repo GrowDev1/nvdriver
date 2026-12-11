@@ -30,6 +30,8 @@ struct Scripted {
     /// Submit fails and the channel retires: inactive, fault `Some(true)`.
     fail_submit_retire: bool,
     async_scrubs: Vec<(u64, u64)>,
+    /// Every chunk this engine accepted. `chunks` holds only the last submit.
+    submitted: Vec<(u64, u64, u32)>,
 }
 
 impl Scripted {
@@ -50,6 +52,7 @@ impl Scripted {
             fail_zeros: 0,
             fail_submit_retire: false,
             async_scrubs: Vec::new(),
+            submitted: Vec::new(),
         }
     }
 }
@@ -185,6 +188,7 @@ impl Engine for Scripted {
         self.next_seq = seq.wrapping_add(1);
         self.chunks.clear();
         self.chunks.push((offset, bytes, seq));
+        self.submitted.push((offset, bytes, seq));
         true
     }
     fn video_scrub_chunks(&mut self, _: u32) -> usize {
@@ -263,9 +267,11 @@ fn region() -> VideoRegion {
     }
 }
 
+/// Armed, in a load whose heap zero has already finished.
 fn armed() -> (memory::Table, Scripted) {
     let mut table = memory::Table::new();
     assert!(table.arm_scrub(7));
+    assert!(table.note_heap_zeroed(7));
     (table, Scripted::live())
 }
 
@@ -627,6 +633,7 @@ fn rev6_fresh_boot(table: &mut memory::Table, engine: &mut Scripted) {
         return;
     }
     assert!(table.arm_scrub(7));
+    assert!(heap_zero(table, engine));
 }
 
 /// Suspend / RTD3 / AER: the destruct wait finished, so the gpu is dropped, not closed.
@@ -901,20 +908,23 @@ fn rev7_frees(table: &mut memory::Table, engine: &mut Scripted, v: &memory::Vide
     );
 }
 
+/// Every grant succeeds. A Clean frame is covered by a CPU zero or by a CE chunk
+/// the semaphore has reached, both issued by this engine (this load).
 fn rev7_assert_no_dirty_clean(table: &mut memory::Table, engine: &mut Scripted, frames: &[u64]) {
     for &frame in frames {
         let mut block = video_block();
-        let g = gpu::grant_client_video(table, engine, 7, &mut block, &frame_region(frame), false);
-        if let Ok(memory::ScrubGrant::Clean(v)) = g {
+        let g = gpu::grant_client_video(table, engine, 7, &mut block, &frame_region(frame), false)
+            .unwrap_or_else(|st| panic!("frame {frame}: grant failed {st:?}"));
+        if let memory::ScrubGrant::Clean(v) = g {
             let ce = engine
-                .chunks
+                .submitted
                 .iter()
                 .any(|&(b, l, s)| b <= frame && frame < b + l && s <= engine.sem);
             assert!(
                 covers(&engine.zeros, v.offset) || ce,
-                "frame {frame} granted Clean with no zero; zeros={:?} chunks={:?}",
+                "frame {frame} granted Clean with no zero; zeros={:?} submitted={:?}",
                 engine.zeros,
-                engine.chunks
+                engine.submitted
             );
         }
     }
@@ -944,4 +954,175 @@ fn rev7_scattered_free_skips_pieces_after_failed_zero_active() {
     rev7_frees(&mut table, &mut engine, &v);
     assert!(table.video_held(7));
     rev7_assert_no_dirty_clean(&mut table, &mut engine, &[0, 2 * PAGE_64K]);
+}
+
+/// Four frames of client heap.
+fn rev10_heap() -> VideoRegion {
+    VideoRegion {
+        base: 0,
+        last: 4 * PAGE_64K - 1,
+    }
+}
+
+/// The kernel's submit: one CE submit per free gap, then each noted chunk.
+fn heap_zero(table: &mut memory::Table, engine: &mut Scripted) -> bool {
+    channel::zero_client_heap(table, 7, rev10_heap(), &mut |b, l, note| {
+        if !engine.video_scrub_submit(7, b, l) {
+            return false;
+        }
+        let n = engine.video_scrub_chunks(7);
+        (0..n).all(|i| {
+            let (cb, cl, seq) = engine.video_scrub_chunk(7, i);
+            note(cb, cl, seq)
+        })
+    })
+}
+
+/// `start_client_heap_scrub` on a fresh `Ga10xGpu`: arm, then queue the heap zero.
+fn rev10_boot(table: &mut memory::Table, engine: &mut Scripted) -> bool {
+    table.arm_scrub(7) && heap_zero(table, engine)
+}
+
+/// (i) A new table arms over VRAM it has no record of. Before this load's heap zero
+/// is queued, a grant is Fallback, which the caller zeros.
+#[test]
+fn rev10_fresh_arm_before_heap_zero_is_not_clean() {
+    let mut table = memory::Table::new();
+    let mut engine = Scripted::live();
+    assert!(table.arm_scrub(7));
+    assert!(!table.heap_zeroed(7));
+    let g = grant(&mut table, &mut engine).unwrap();
+    assert!(
+        matches!(g, memory::ScrubGrant::Fallback(_)),
+        "fresh arm granted {g:?} before the heap zero"
+    );
+}
+
+/// (ii) The heap zero is queued as SCRUBBING spans. The first grant waits for its
+/// seq, then Clean grants resume with no wait and no CPU zero.
+#[test]
+fn rev10_heap_zero_then_clean_after_its_seq() {
+    let mut table = memory::Table::new();
+    let mut engine = Scripted::live();
+    assert!(rev10_boot(&mut table, &mut engine));
+    assert!(table.heap_zeroed(7));
+    assert_eq!(engine.submitted, [(0, 4 * PAGE_64K, 1)]);
+    let g = grant(&mut table, &mut engine).unwrap();
+    assert_clean_at(g, 0);
+    assert_eq!(engine.waits, [1]);
+    let mut block = video_block();
+    let g = gpu::grant_client_video(
+        &mut table,
+        &mut engine,
+        7,
+        &mut block,
+        &frame_region(PAGE_64K),
+        false,
+    )
+    .unwrap();
+    assert_clean_at(g, PAGE_64K);
+    assert_eq!(engine.waits, [1]);
+    assert!(engine.zeros.is_empty());
+}
+
+/// (iii) Load 1 closes the gpu. A free then fails its CPU zero (`ga10x::get` is
+/// None) and is not recorded. Load 2's table is new, and that frame is still dirty.
+#[test]
+fn rev10_free_after_close_is_zeroed_by_the_next_load() {
+    let (mut table, mut engine) = armed();
+    table.disarm_scrub(7);
+    engine.active = false;
+    engine.fail_zeros = 1;
+    channel::scrub_freed_video(&mut table, &mut engine, 7, PAGE_64K, PAGE_64K, 0);
+    assert!(engine.zeros.is_empty());
+    assert_eq!(table.scrub_pending(7), 0);
+    let mut table = memory::Table::new();
+    let mut engine = Scripted::live();
+    assert!(rev10_boot(&mut table, &mut engine));
+    rev7_assert_no_dirty_clean(&mut table, &mut engine, &[PAGE_64K]);
+}
+
+/// (iv) A never-armed gpu keeps the async free path, a no-op in the kernel. The
+/// next load arms and must zero that frame before a Clean grant.
+#[test]
+fn rev10_never_armed_free_is_zeroed_by_the_next_load() {
+    let mut table: memory::Table = memory::Table::new();
+    let mut engine = Scripted::live();
+    engine.active = false;
+    channel::scrub_freed_video(&mut table, &mut engine, 7, PAGE_64K, PAGE_64K, 0);
+    assert_eq!(engine.async_scrubs, [(PAGE_64K, PAGE_64K)]);
+    let mut table = memory::Table::new();
+    let mut engine = Scripted::live();
+    assert!(rev10_boot(&mut table, &mut engine));
+    rev7_assert_no_dirty_clean(&mut table, &mut engine, &[PAGE_64K]);
+}
+
+/// (iv) Same load: the first boot did not arm, then a later boot does.
+#[test]
+fn rev10_never_armed_free_is_zeroed_by_a_later_first_arm() {
+    let mut table: memory::Table = memory::Table::new();
+    let mut engine = Scripted::live();
+    engine.active = false;
+    channel::scrub_freed_video(&mut table, &mut engine, 7, PAGE_64K, PAGE_64K, 0);
+    engine.active = true;
+    assert!(rev10_boot(&mut table, &mut engine));
+    rev7_assert_no_dirty_clean(&mut table, &mut engine, &[PAGE_64K]);
+}
+
+/// A live object is not zeroed under its owner. Only the gaps are submitted.
+#[test]
+fn rev10_heap_zero_skips_live_allocations() {
+    let mut table = memory::Table::new();
+    let mut engine = Scripted::live();
+    let v = rev7_scattered_two_frames(&mut table);
+    table
+        .insert(memory::Object {
+            client: 1,
+            handle: 2,
+            gpu: 7,
+            size: 2 * PAGE_64K,
+            backing: memory::Backing::Video {
+                offset: v.offset,
+                bytes: 2 * PAGE_64K,
+                page: PAGE_64K,
+                pte_kind: 0,
+                scatter_id: v.scatter_id,
+            },
+            p2p: 0,
+            duped: false,
+        })
+        .unwrap();
+    assert!(rev10_boot(&mut table, &mut engine));
+    assert_eq!(engine.submitted, [(3 * PAGE_64K, PAGE_64K, 1)]);
+}
+
+/// Once per load. A drop and the next boot in the same load do not zero the heap again.
+#[test]
+fn rev10_heap_zero_runs_once_per_load() {
+    let mut table = memory::Table::new();
+    let mut engine = Scripted::live();
+    assert!(rev10_boot(&mut table, &mut engine));
+    assert_eq!(engine.submitted.len(), 1);
+    engine.sem = 1;
+    rev6_rearm_teardown(&mut table, &mut engine, Some(1));
+    rev6_fresh_boot(&mut table, &mut engine);
+    assert!(table.scrub_armed(7));
+    assert_eq!(engine.submitted.len(), 1);
+}
+
+/// A submit that fails closes the gpu. Grants stay Fallback for the load.
+#[test]
+fn rev10_failed_heap_zero_closes_and_falls_back() {
+    let mut table = memory::Table::new();
+    let mut engine = Scripted::live();
+    engine.fail_submit_retire = true;
+    assert!(!rev10_boot(&mut table, &mut engine));
+    assert!(table.scrub_closed(7));
+    assert!(!table.scrub_armed(7));
+    assert!(!table.heap_zeroed(7));
+    assert_eq!(table.scrub_pending(7), 0);
+    engine.active = true;
+    engine.fault = None;
+    let g = grant(&mut table, &mut engine).unwrap();
+    assert!(matches!(g, memory::ScrubGrant::Fallback(_)));
 }
