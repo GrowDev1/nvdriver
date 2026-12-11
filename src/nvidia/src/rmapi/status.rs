@@ -109,6 +109,410 @@ pub fn mig_subscription_refused(cmd: u32, admin: bool, mig_config: bool) -> bool
     mig_subscription_privileged(cmd) && !admin && !mig_config
 }
 
+/// `NV2080_CTRL_CMD_GPU_GET_PARTITIONS`. Same bytes as the internal get below.
+pub const CMD_GPU_GET_PARTITIONS: u32 = 0x2080_0175;
+
+/// `NV2080_CTRL_CMD_INTERNAL_MIGMGR_GET_GPU_INSTANCES`.
+pub const CMD_INTERNAL_MIGMGR_GET_GPU_INSTANCES: u32 = 0x2080_0aa6;
+
+/// `NV2080_CTRL_CMD_GPU_CONFIGURE_PARTITION`.
+pub const CMD_GPU_CONFIGURE_PARTITION: u32 = 0x2080_0176;
+
+/// `NV2080_CTRL_CMD_INTERNAL_MIGMGR_CONFIGURE_GPU_INSTANCE`. Same bytes as
+/// [`CMD_GPU_CONFIGURE_PARTITION`].
+pub const CMD_INTERNAL_MIGMGR_CONFIGURE_GPU_INSTANCE: u32 = 0x2080_0aa4;
+
+const MIG_GI_SLOTS: usize = 8;
+const MIG_SET_BYTES: usize = 392;
+const MIG_SET_INFO: usize = 8;
+const MIG_SET_ENTRY: usize = 48;
+const MIG_SET_FLAG: usize = 20;
+const MIG_SET_VALID: usize = 24;
+const MIG_GET_BYTES: usize = 1864;
+const MIG_GET_ENTRY: usize = 232;
+const MIG_GET_FLAG: usize = 4;
+const MIG_GET_MEM: usize = 184;
+const MIG_GET_SPAN_LO: usize = 192;
+const MIG_GET_SPAN_HI: usize = 200;
+const MIG_GET_VALID: usize = 208;
+const MIG_GET_COUNT: usize = 1856;
+const MIG_GET_ALL: usize = 1860;
+
+/// One GPU instance recorded from a successful internal set.
+///
+/// `mem_bytes` is the span length stock writes into GET `memSize`
+/// (`rangeLength` of the swizzId range: total/8 is one slice; swizzId 0 is 8
+/// slices, 1..=2 is 4, 3..=6 is 2, 7..=14 is 1).
+#[derive(Clone, Copy)]
+pub struct MigGi {
+    pub used: bool,
+    pub swizz: u32,
+    pub flag: u32,
+    pub mem_bytes: u64,
+    pub span_lo: u64,
+    pub span_hi: u64,
+}
+
+pub const MIG_GI_EMPTY: MigGi = MigGi {
+    used: false,
+    swizz: 0,
+    flag: 0,
+    mem_bytes: 0,
+    span_lo: 0,
+    span_hi: 0,
+};
+
+/// One SET_PARTITIONS entry after it has been applied to the GI table.
+#[derive(Clone, Copy)]
+pub struct MigGiNote {
+    pub present: bool,
+    pub swizz: u32,
+    pub flag: u32,
+    pub valid: u32,
+    pub mem_mib: u32,
+}
+
+const MIG_GI_NOTE_NONE: MigGiNote = MigGiNote {
+    present: false,
+    swizz: 0,
+    flag: 0,
+    valid: 0,
+    mem_mib: 0,
+};
+
+/// What userspace should see after the internal GET reply is filtered.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MigGetView {
+    pub status: u32,
+    pub count: u32,
+    pub swizz: u32,
+    pub mem: u64,
+}
+
+/// Public MIG command to reissue on the kernel client after GSP answers the
+/// userspace client with [`INSUFFICIENT_PERMISSIONS`].
+///
+/// SET and CONFIGURE stay behind admin or a live MIG config session, same as
+/// [`mig_set_partitions_kernel_cmd`]. GET is not privileged before the RPC;
+/// the global-list check happens on the reply.
+pub fn mig_kernel_reissue_cmd(cmd: u32, status: u32, admin: bool, mig_config: bool) -> Option<u32> {
+    if let Some(kcmd) = mig_set_partitions_kernel_cmd(cmd, status, admin, mig_config) {
+        return Some(kcmd);
+    }
+    if cmd == CMD_GPU_GET_PARTITIONS && status == INSUFFICIENT_PERMISSIONS.0 {
+        return Some(CMD_INTERNAL_MIGMGR_GET_GPU_INSTANCES);
+    }
+    if cmd == CMD_GPU_CONFIGURE_PARTITION
+        && status == INSUFFICIENT_PERMISSIONS.0
+        && (admin || mig_config)
+    {
+        return Some(CMD_INTERNAL_MIGMGR_CONFIGURE_GPU_INSTANCE);
+    }
+    None
+}
+
+/// Byte length of one swizzId, and its `[lo, hi]` span inside `total_lo`..`total_lo+total_bytes`.
+///
+/// SwizzId 0 is the whole range. 1..=2 are halves, 3..=6 quarters, 7..=14 eighths.
+/// A swizzId above 14 is `None`. A range shorter than one slice yields a zero
+/// length; the caller leaves `memSize` unset rather than inventing a size.
+pub fn mig_swizz_mem(swizz: u32, total_lo: u64, total_bytes: u64) -> Option<(u64, u64, u64)> {
+    let (slices, min_swizz) = match swizz {
+        0 => (8u64, 0u32),
+        1 | 2 => (4, 1),
+        3..=6 => (2, 3),
+        7..=14 => (1, 7),
+        _ => return None,
+    };
+    let bytes = total_bytes / 8 * slices;
+    if bytes == 0 {
+        return Some((0, 0, 0));
+    }
+    let start = total_lo + bytes * u64::from(swizz - min_swizz);
+    Some((bytes, start, start + bytes - 1))
+}
+
+fn flag_memory_class(flag: u32) -> u32 {
+    flag & 3
+}
+
+fn swizz_matches_flag(swizz: u32, flag: u32) -> bool {
+    match flag_memory_class(flag) {
+        0 => swizz == 0,
+        1 => swizz == 1 || swizz == 2,
+        2 => (3..=6).contains(&swizz),
+        _ => (7..=14).contains(&swizz),
+    }
+}
+
+fn canonical_swizz(flag: u32) -> u32 {
+    match flag_memory_class(flag) {
+        0 => 0,
+        1 => 1,
+        2 => 3,
+        _ => 7,
+    }
+}
+
+fn find_swizz(slots: &[MigGi], swizz: u32) -> Option<usize> {
+    let mut i = 0;
+    while i < slots.len() {
+        if slots[i].used && slots[i].swizz == swizz {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+fn free_slot(slots: &[MigGi]) -> Option<usize> {
+    let mut i = 0;
+    while i < slots.len() {
+        if !slots[i].used {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+fn any_gi(slots: &[MigGi]) -> bool {
+    let mut i = 0;
+    while i < slots.len() {
+        if slots[i].used {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn only_gi(slots: &[MigGi]) -> Option<usize> {
+    let mut found = None;
+    let mut i = 0;
+    while i < slots.len() {
+        if slots[i].used {
+            if found.is_some() {
+                return None;
+            }
+            found = Some(i);
+        }
+        i += 1;
+    }
+    found
+}
+
+/// Apply one internal SET_GPU_INSTANCES reply to `slots`.
+///
+/// `bValid` records the swizzId GSP wrote back (or the first id of that
+/// memory class when the reply id is outside 0..=14). `bValid == 0` drops
+/// that swizzId. The returned note is the last request entry, for the kernel
+/// log. One note, not an array: a stack array of these is lowered to `memset`.
+pub fn mig_record_set_partitions(
+    params: &[u8],
+    slots: &mut [MigGi],
+    total_lo: u64,
+    total_bytes: u64,
+) -> MigGiNote {
+    if params.len() < MIG_SET_BYTES || slots.len() < MIG_GI_SLOTS {
+        return MIG_GI_NOTE_NONE;
+    }
+    let count = (crate::le::idx::u32(params, 0) as usize).min(MIG_GI_SLOTS);
+    if params.len() < MIG_SET_INFO + count * MIG_SET_ENTRY {
+        return MIG_GI_NOTE_NONE;
+    }
+    let mut last = MIG_GI_NOTE_NONE;
+    let mut i = 0;
+    while i < count {
+        let base = MIG_SET_INFO + i * MIG_SET_ENTRY;
+        let swizz = crate::le::idx::u32(params, base);
+        let flag = crate::le::idx::u32(params, base + MIG_SET_FLAG);
+        let valid = params[base + MIG_SET_VALID] != 0;
+        if valid {
+            let swizz_out = if swizz <= 14 {
+                swizz
+            } else {
+                canonical_swizz(flag)
+            };
+            let size_swizz = if swizz_matches_flag(swizz_out, flag) {
+                swizz_out
+            } else {
+                canonical_swizz(flag)
+            };
+            let (bytes, span_lo, span_hi) =
+                mig_swizz_mem(size_swizz, total_lo, total_bytes).unwrap_or((0, 0, 0));
+            if let Some(idx) = find_swizz(slots, swizz_out).or_else(|| free_slot(slots)) {
+                slots[idx] = MigGi {
+                    used: true,
+                    swizz: swizz_out,
+                    flag,
+                    mem_bytes: bytes,
+                    span_lo,
+                    span_hi,
+                };
+            }
+            last = MigGiNote {
+                present: true,
+                swizz: swizz_out,
+                flag,
+                valid: 1,
+                mem_mib: (bytes >> 20) as u32,
+            };
+        } else {
+            let mut s = 0;
+            while s < slots.len() {
+                if slots[s].used && slots[s].swizz == swizz {
+                    slots[s] = MIG_GI_EMPTY;
+                }
+                s += 1;
+            }
+            last = MigGiNote {
+                present: true,
+                swizz,
+                flag,
+                valid: 0,
+                mem_mib: 0,
+            };
+        }
+        i += 1;
+    }
+    last
+}
+
+fn put_span(params: &mut [u8], base: usize, bytes: u64, span_lo: u64, span_hi: u64) {
+    if bytes == 0 {
+        return;
+    }
+    crate::le::idx::put_u64(params, base + MIG_GET_MEM, bytes);
+    crate::le::idx::put_u64(params, base + MIG_GET_SPAN_LO, span_lo);
+    crate::le::idx::put_u64(params, base + MIG_GET_SPAN_HI, span_hi);
+}
+
+fn get_view(params: &[u8], status: u32) -> MigGetView {
+    let count = if params.len() >= MIG_GET_BYTES {
+        crate::le::idx::u32(params, MIG_GET_COUNT)
+    } else {
+        0
+    };
+    let (swizz, mem) = if count > 0 && params.len() >= MIG_GET_ENTRY {
+        (
+            crate::le::idx::u32(params, 0),
+            crate::le::idx::u64(params, MIG_GET_MEM),
+        )
+    } else {
+        (0, 0)
+    };
+    MigGetView {
+        status,
+        count,
+        swizz,
+        mem,
+    }
+}
+
+fn write_slot_entry(params: &mut [u8], index: usize, slot: MigGi) {
+    let base = index * MIG_GET_ENTRY;
+    crate::le::idx::put_u32(params, base, slot.swizz);
+    crate::le::idx::put_u32(params, base + MIG_GET_FLAG, slot.flag);
+    put_span(params, base, slot.mem_bytes, slot.span_lo, slot.span_hi);
+    params[base + MIG_GET_VALID] = 1;
+}
+
+/// Filter an internal GET_GPU_INSTANCES reply the way stock's CPU-RM does.
+///
+/// No recorded swizzId: `validPartitionCount` is 0 and the status is OK.
+/// `bGetAll` without admin or a live MIG config session: status
+/// [`INSUFFICIENT_PERMISSIONS`] and the reply is wiped. A caller who is
+/// neither, and did not set `bGetAll`, also gets a wiped count of 0. There is
+/// no per-device subscription ref here, so that caller is the stock path
+/// where the device has no GI. A privileged caller keeps the reply. A zero
+/// `memSize` is filled from the recorded span, or from the swizzId rule when
+/// the reply id does not match a slot. One slot adopts the reply's swizzId
+/// so a later delete clears the same id GET showed.
+pub fn mig_finish_get_partitions(
+    params: &mut [u8],
+    slots: &mut [MigGi],
+    admin: bool,
+    config: bool,
+    total_lo: u64,
+    total_bytes: u64,
+) -> MigGetView {
+    if params.len() < MIG_GET_BYTES {
+        return MigGetView {
+            status: 0,
+            count: 0,
+            swizz: 0,
+            mem: 0,
+        };
+    }
+    let count = crate::le::idx::u32(params, MIG_GET_COUNT) as usize;
+    let all = params[MIG_GET_ALL] != 0;
+    let privileged = admin || config;
+    if !privileged && all {
+        crate::le::idx::zero(&mut params[..MIG_GET_BYTES]);
+        return get_view(params, INSUFFICIENT_PERMISSIONS.0);
+    }
+    if !privileged || !any_gi(slots) {
+        crate::le::idx::zero(&mut params[..MIG_GET_BYTES]);
+        return get_view(params, OK.0);
+    }
+    if count == 0 {
+        crate::le::idx::zero(&mut params[..MIG_GET_BYTES]);
+        let mut n = 0usize;
+        let mut i = 0;
+        while i < slots.len() && n < MIG_GI_SLOTS {
+            if slots[i].used {
+                write_slot_entry(params, n, slots[i]);
+                n += 1;
+            }
+            i += 1;
+        }
+        crate::le::idx::put_u32(params, MIG_GET_COUNT, n as u32);
+        return get_view(params, OK.0);
+    }
+    if count == 1 {
+        let reply_swizz = crate::le::idx::u32(params, 0);
+        if reply_swizz <= 14
+            && let Some(idx) = only_gi(slots)
+            && slots[idx].swizz != reply_swizz
+            && find_swizz(slots, reply_swizz).is_none()
+        {
+            slots[idx].swizz = reply_swizz;
+            if let Some((bytes, span_lo, span_hi)) =
+                mig_swizz_mem(reply_swizz, total_lo, total_bytes)
+                && bytes != 0
+            {
+                slots[idx].mem_bytes = bytes;
+                slots[idx].span_lo = span_lo;
+                slots[idx].span_hi = span_hi;
+            }
+        }
+    }
+    let n = count.min(MIG_GI_SLOTS);
+    let mut i = 0;
+    while i < n {
+        let base = i * MIG_GET_ENTRY;
+        if crate::le::idx::u64(params, base + MIG_GET_MEM) == 0 {
+            let swizz = crate::le::idx::u32(params, base);
+            if let Some(idx) = find_swizz(slots, swizz) {
+                put_span(
+                    params,
+                    base,
+                    slots[idx].mem_bytes,
+                    slots[idx].span_lo,
+                    slots[idx].span_hi,
+                );
+            } else if let Some((bytes, span_lo, span_hi)) =
+                mig_swizz_mem(swizz, total_lo, total_bytes)
+            {
+                put_span(params, base, bytes, span_lo, span_hi);
+            }
+        }
+        i += 1;
+    }
+    get_view(params, OK.0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -198,7 +602,11 @@ mod tests {
     #[test]
     fn mig_kernel_reissue_is_wired_to_the_internal_command() {
         let src = include_str!("../../kernel/gsp_route.rs");
-        assert!(src.contains("mig_set_partitions_kernel_cmd"));
+        assert!(src.contains("mig_kernel_reissue_cmd"));
+        assert!(include_str!("status.rs").contains("mig_set_partitions_kernel_cmd"));
+        assert!(src.contains("mig_record_set_partitions"));
+        assert!(src.contains("mig_finish_get_partitions"));
+        assert!(src.contains("mig get-partitions kernel"));
         assert!(src.contains("rm_control_with_copyback_staged(ic, isub, kcmd, params)"));
         assert!(src.contains("gsp_smc_subscription_class"));
         assert!(src.contains("nvdec_caps_v2_from_v1"));
@@ -248,5 +656,161 @@ mod tests {
         assert!(!mig_subscription_refused(0xc637_0101, false, true));
         assert!(mig_subscription_refused(0xc637_0102, false, false));
         assert!(!mig_subscription_refused(0xc637_0103, false, false));
+    }
+
+    fn put_set_entry(buf: &mut [u8], index: usize, swizz: u32, flag: u32, valid: u8) {
+        let base = 8 + index * 48;
+        crate::le::idx::put_u32(buf, base, swizz);
+        crate::le::idx::put_u32(buf, base + 20, flag);
+        buf[base + 24] = valid;
+    }
+
+    #[test]
+    fn mig_kernel_reissue_maps_get_and_configure() {
+        let denied = INSUFFICIENT_PERMISSIONS.0;
+        assert_eq!(
+            mig_kernel_reissue_cmd(CMD_GPU_GET_PARTITIONS, denied, false, false),
+            Some(CMD_INTERNAL_MIGMGR_GET_GPU_INSTANCES)
+        );
+        assert_eq!(
+            mig_kernel_reissue_cmd(CMD_GPU_GET_PARTITIONS, OK.0, true, true),
+            None
+        );
+        assert_eq!(
+            mig_kernel_reissue_cmd(CMD_GPU_CONFIGURE_PARTITION, denied, true, false),
+            Some(CMD_INTERNAL_MIGMGR_CONFIGURE_GPU_INSTANCE)
+        );
+        assert_eq!(
+            mig_kernel_reissue_cmd(CMD_GPU_CONFIGURE_PARTITION, denied, false, true),
+            Some(0x2080_0aa4)
+        );
+        assert_eq!(
+            mig_kernel_reissue_cmd(CMD_GPU_CONFIGURE_PARTITION, denied, false, false),
+            None
+        );
+        assert_eq!(
+            mig_kernel_reissue_cmd(CMD_GPU_SET_PARTITIONS, denied, false, false),
+            None
+        );
+        assert_eq!(
+            mig_kernel_reissue_cmd(CMD_GPU_SET_PARTITIONS, denied, true, false),
+            Some(CMD_INTERNAL_MIGMGR_SET_GPU_INSTANCES)
+        );
+    }
+
+    #[test]
+    fn mig_swizz_memory_is_slices_of_an_eighth() {
+        let total = 8u64 << 30;
+        let lo = 0x20_0000u64;
+        let (b, s, e) = mig_swizz_mem(0, lo, total).unwrap();
+        assert_eq!(b, total);
+        assert_eq!(s, lo);
+        assert_eq!(e, lo + total - 1);
+        let (b, s, _) = mig_swizz_mem(1, lo, total).unwrap();
+        assert_eq!(b, 4 << 30);
+        assert_eq!(s, lo);
+        let (b, s, _) = mig_swizz_mem(2, lo, total).unwrap();
+        assert_eq!(b, 4 << 30);
+        assert_eq!(s, lo + (4 << 30));
+        let (b, _, _) = mig_swizz_mem(3, lo, total).unwrap();
+        assert_eq!(b, 2 << 30);
+        let (b, s, _) = mig_swizz_mem(7, lo, total).unwrap();
+        assert_eq!(b, 1 << 30);
+        assert_eq!(s, lo);
+        let (b, s, _) = mig_swizz_mem(14, lo, total).unwrap();
+        assert_eq!(b, 1 << 30);
+        assert_eq!(s, lo + 7 * (1 << 30));
+        assert_eq!(mig_swizz_mem(15, lo, total), None);
+        assert_eq!(mig_swizz_mem(7, lo, 0), Some((0, 0, 0)));
+    }
+
+    #[test]
+    fn mig_set_records_swizz_and_delete_clears_it() {
+        let mut params = [0u8; 392];
+        crate::le::idx::put_u32(&mut params, 0, 1);
+        // eighth memory class is flag bits 1:0 == 3. Request swizz 0 is not that class.
+        put_set_entry(&mut params, 0, 0, 3, 1);
+        let mut slots = [MIG_GI_EMPTY; 8];
+        let total = 8u64 << 30;
+        let note = mig_record_set_partitions(&params, &mut slots, 0, total);
+        assert!(note.present);
+        assert_eq!(note.valid, 1);
+        assert_eq!(note.mem_mib, (1u64 << 30 >> 20) as u32);
+        assert!(slots[0].used);
+        assert_eq!(slots[0].mem_bytes, 1 << 30);
+        assert_eq!(slots[0].swizz, 0);
+
+        put_set_entry(&mut params, 0, slots[0].swizz, 3, 0);
+        let note = mig_record_set_partitions(&params, &mut slots, 0, total);
+        assert_eq!(note.valid, 0);
+        assert!(!slots.iter().any(|s| s.used));
+    }
+
+    #[test]
+    fn mig_get_all_refuses_non_admin() {
+        let mut params = [0u8; 1864];
+        crate::le::idx::put_u32(&mut params, 1856, 1);
+        params[1860] = 1;
+        params[208] = 1;
+        crate::le::idx::put_u64(&mut params, 184, 0x1000);
+        let mut slots = [MIG_GI_EMPTY; 8];
+        slots[0].used = true;
+        slots[0].swizz = 7;
+        slots[0].mem_bytes = 1 << 30;
+        let view = mig_finish_get_partitions(&mut params, &mut slots, false, false, 0, 8 << 30);
+        assert_eq!(view.status, INSUFFICIENT_PERMISSIONS.0);
+        assert_eq!(view.count, 0);
+        assert_eq!(params[208], 0);
+        assert_eq!(crate::le::idx::u64(&params, 184), 0);
+    }
+
+    #[test]
+    fn mig_get_fills_zero_mem_size_for_admin() {
+        let mut params = [0u8; 1864];
+        crate::le::idx::put_u32(&mut params, 0, 7);
+        crate::le::idx::put_u32(&mut params, 1856, 1);
+        params[1860] = 1;
+        params[208] = 1;
+        let mut slots = [MIG_GI_EMPTY; 8];
+        slots[0] = MigGi {
+            used: true,
+            swizz: 7,
+            flag: 3,
+            mem_bytes: 1 << 30,
+            span_lo: 0x20_0000,
+            span_hi: 0x20_0000 + (1 << 30) - 1,
+        };
+        let view = mig_finish_get_partitions(&mut params, &mut slots, true, false, 0, 8 << 30);
+        assert_eq!(view.status, OK.0);
+        assert_eq!(view.count, 1);
+        assert_eq!(view.swizz, 7);
+        assert_eq!(view.mem, 1 << 30);
+        assert_eq!(crate::le::idx::u64(&params, 192), 0x20_0000);
+    }
+
+    #[test]
+    fn mig_get_adopts_reply_swizz_and_empty_mask_clears_count() {
+        let mut setp = [0u8; 392];
+        crate::le::idx::put_u32(&mut setp, 0, 1);
+        put_set_entry(&mut setp, 0, 0, 3, 1);
+        let mut slots = [MIG_GI_EMPTY; 8];
+        mig_record_set_partitions(&setp, &mut slots, 0, 8 << 30);
+        let mut params = [0u8; 1864];
+        crate::le::idx::put_u32(&mut params, 0, 14);
+        crate::le::idx::put_u32(&mut params, 1856, 1);
+        params[1860] = 1;
+        let view = mig_finish_get_partitions(&mut params, &mut slots, true, false, 0, 8 << 30);
+        assert_eq!(view.status, OK.0);
+        assert_eq!(view.mem, 1 << 30);
+        assert_eq!(slots[0].swizz, 14);
+
+        put_set_entry(&mut setp, 0, 14, 3, 0);
+        mig_record_set_partitions(&setp, &mut slots, 0, 8 << 30);
+        crate::le::idx::put_u32(&mut params, 1856, 1);
+        crate::le::idx::put_u64(&mut params, 184, 99);
+        let view = mig_finish_get_partitions(&mut params, &mut slots, true, false, 0, 8 << 30);
+        assert_eq!(view.status, OK.0);
+        assert_eq!(view.count, 0);
+        assert_eq!(crate::le::idx::u64(&params, 184), 0);
     }
 }

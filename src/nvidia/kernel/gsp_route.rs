@@ -1042,6 +1042,174 @@ fn bind_mig_config_session(
     wr(top, st_off, fail);
 }
 
+fn pma_bytes(g: &Ga10xGpu) -> u64 {
+    match g.mem.vram_limit_bytes {
+        0 => g.mem.info.pma_total,
+        limit => g.mem.info.pma_total.min(limit),
+    }
+}
+
+/// Heap the swizzId span is cut from. Prefer the stock PMA total. If that was
+/// not decoded, use the client heap already on this GPU. Never a made-up size.
+fn mig_fb(g: &Ga10xGpu) -> (u64, u64) {
+    let pma = pma_bytes(g);
+    if pma != 0 {
+        return (g.mem.info.heap_base, pma);
+    }
+    let base = g.mem.info.heap_base;
+    let last = g.mem.client_last;
+    if last >= base {
+        (base, last - base + 1)
+    } else {
+        (0, 0)
+    }
+}
+
+// ponytail: one GI table for the GPU this route is serving. A second live GPU
+// would share these 8 slots; key the table by gpu id before that.
+static mut MIG_GI: [nv_rs_core::rmapi::status::MigGi; 8] =
+    [nv_rs_core::rmapi::status::MIG_GI_EMPTY; 8];
+
+fn mig_gi_slots() -> &'static mut [nv_rs_core::rmapi::status::MigGi; 8] {
+    unsafe { &mut *core::ptr::addr_of_mut!(MIG_GI) }
+}
+
+/// Reissue SET / GET / CONFIGURE as the internal MIGMGR command on the kernel
+/// client. SET records swizzId and the memory span. GET fills a zero memSize
+/// and applies the bGetAll admin check to the reply.
+#[inline(never)]
+fn mig_partitions_on_kernel_client(
+    g: &mut Ga10xGpu,
+    client: u32,
+    cmd: u32,
+    params: &mut [u8],
+    mut r: Result<(u32, bool), (i32, bool)>,
+) -> Result<(u32, bool), (i32, bool)> {
+    use nv_rs_core::rmapi::status::{
+        CMD_GPU_CONFIGURE_PARTITION, CMD_GPU_GET_PARTITIONS, CMD_GPU_SET_PARTITIONS,
+    };
+    let Ok((st, _)) = r else {
+        return r;
+    };
+    if st != ST_INSUFFICIENT_PERMISSIONS {
+        return r;
+    }
+    let admin = unsafe { nv_rs_os_capable_admin() };
+    let config = mig_config_live(client);
+    let Some(kcmd) = nv_rs_core::rmapi::status::mig_kernel_reissue_cmd(cmd, st, admin, config)
+    else {
+        if cmd == CMD_GPU_CONFIGURE_PARTITION {
+            hw_note(
+                b"mig configure refused (admin, config, user st)\0",
+                u32::from(admin),
+                u32::from(config),
+                st,
+                0,
+            );
+        } else if cmd == CMD_GPU_SET_PARTITIONS {
+            hw_note(
+                b"mig set-partitions refused (admin, config, user st)\0",
+                u32::from(admin),
+                u32::from(config),
+                st,
+                0,
+            );
+        }
+        return r;
+    };
+    let (user_msg, kern_msg, miss_msg): (&'static [u8], &'static [u8], &'static [u8]) =
+        if cmd == CMD_GPU_GET_PARTITIONS {
+        (
+            b"mig get-partitions (admin, config, user st, kcmd)\0",
+            b"mig get-partitions kernel (ic, isub, kst, bytes)\0",
+            b"mig get-partitions kernel missing (ic, isub)\0",
+        )
+    } else if cmd == CMD_GPU_CONFIGURE_PARTITION {
+        (
+            b"mig configure (admin, config, user st, kcmd)\0",
+            b"mig configure kernel (ic, isub, kst, bytes)\0",
+            b"mig configure kernel missing (ic, isub)\0",
+        )
+    } else {
+        (
+            b"mig set-partitions (admin, config, user st, kcmd)\0",
+            b"mig set-partitions kernel (ic, isub, kst, bytes)\0",
+            b"mig set-partitions kernel missing (ic, isub)\0",
+        )
+    };
+    let (ic, isub) = (g.mem.info.client, g.mem.info.subdevice);
+    hw_note(user_msg, u32::from(admin), u32::from(config), st, kcmd);
+    if ic == 0 || isub == 0 {
+        hw_note(miss_msg, ic, isub, 0, 0);
+        return r;
+    }
+    r = g.rm_control_with_copyback_staged(ic, isub, kcmd, params);
+    let kst = match r {
+        Ok((s, _)) => s,
+        Err((e, _)) => 0x8000_0000 | e as u32,
+    };
+    hw_note(kern_msg, ic, isub, kst, params.len() as u32);
+    if kst != 0 {
+        return r;
+    }
+    let (fb_lo, fb_bytes) = mig_fb(g);
+    if cmd == CMD_GPU_SET_PARTITIONS {
+        let n = nv_rs_core::rmapi::status::mig_record_set_partitions(
+            params,
+            mig_gi_slots(),
+            fb_lo,
+            fb_bytes,
+        );
+        if n.present {
+            hw_note(
+                b"mig gi (swizz, flag, valid, mem_mib)\0",
+                n.swizz,
+                n.flag,
+                n.valid,
+                n.mem_mib,
+            );
+            if n.valid == 1 && n.mem_mib == 0 {
+                hw_note(
+                    b"mig gi fb (swizz, flag, bytes_lo, bytes_hi)\0",
+                    n.swizz,
+                    n.flag,
+                    fb_bytes as u32,
+                    (fb_bytes >> 32) as u32,
+                );
+            }
+        }
+    } else if cmd == CMD_GPU_GET_PARTITIONS {
+        let fin = nv_rs_core::rmapi::status::mig_finish_get_partitions(
+            params,
+            mig_gi_slots(),
+            admin,
+            config,
+            fb_lo,
+            fb_bytes,
+        );
+        if fin.status == 0 {
+            hw_note(
+                b"mig get-partitions reply (count, swizz, mem_lo, mem_hi)\0",
+                fin.count,
+                fin.swizz,
+                fin.mem as u32,
+                (fin.mem >> 32) as u32,
+            );
+            r = Ok((0, true));
+        } else {
+            hw_note(
+                b"mig get-partitions refused (admin, config, all, st)\0",
+                u32::from(admin),
+                u32::from(config),
+                1,
+                fin.status,
+            );
+            r = Ok((fin.status, true));
+        }
+    }
+    r
+}
+
 /// Before native execution: a control aimed at a mirrored object goes to GSP-RM, or is answered here when it is the
 /// kernel side's own. `Some(ioctl result)` when handled.
 #[inline(never)]
@@ -2196,61 +2364,11 @@ pub(crate) fn pre(
         }
     }
     let mut r = g.rm_control_with_copyback_staged(client, object, cmd, params);
-    // SET_PARTITIONS is NON_PRIVILEGED in the table, but GSP-RM still returns 0x1b for the
-    // userspace client. Stock CPU-RM checks admin (`capable(CAP_SYS_ADMIN)`, init user ns)
-    // or a live MIG config session, then sends INTERNAL_MIGMGR_SET_GPU_INSTANCES
-    // (`0x20800aa5`) on the kernel client. Resending the public command on that client
-    // is still 0x1b. The cap fd is checked here, at this call. A caller who is neither
-    // admin nor holding that live session keeps 0x1b.
-    if let Ok((st, _)) = r {
-        if cmd == nv_rs_core::rmapi::status::CMD_GPU_SET_PARTITIONS && st == ST_INSUFFICIENT_PERMISSIONS
-        {
-            let admin = unsafe { nv_rs_os_capable_admin() };
-            let config = mig_config_live(client);
-            if let Some(kcmd) = nv_rs_core::rmapi::status::mig_set_partitions_kernel_cmd(
-                cmd, st, admin, config,
-            ) {
-                let (ic, isub) = (g.mem.info.client, g.mem.info.subdevice);
-                hw_note(
-                    b"mig set-partitions (admin, config, user st, kcmd)\0",
-                    u32::from(admin),
-                    u32::from(config),
-                    st,
-                    kcmd,
-                );
-                if ic != 0 && isub != 0 {
-                    r = g.rm_control_with_copyback_staged(ic, isub, kcmd, params);
-                    let kst = match r {
-                        Ok((s, _)) => s,
-                        Err((e, _)) => 0x8000_0000 | e as u32,
-                    };
-                    hw_note(
-                        b"mig set-partitions kernel (ic, isub, kst, bytes)\0",
-                        ic,
-                        isub,
-                        kst,
-                        params.len() as u32,
-                    );
-                } else {
-                    hw_note(
-                        b"mig set-partitions kernel missing (ic, isub)\0",
-                        ic,
-                        isub,
-                        0,
-                        0,
-                    );
-                }
-            } else {
-                hw_note(
-                    b"mig set-partitions refused (admin, config, user st)\0",
-                    u32::from(admin),
-                    u32::from(config),
-                    st,
-                    0,
-                );
-            }
-        }
-    }
+    // Public MIG commands come back 0x1b from GSP on the userspace client. Stock sends the
+    // internal MIGMGR command on the kernel client instead. SET and CONFIGURE still require
+    // admin or a live MIG config session at this call. GET does not; the global-list check
+    // is applied to the reply. Resending the public command is still 0x1b.
+    r = mig_partitions_on_kernel_client(g, client, cmd, params, r);
     if nv_rs_core::rmapi::status::mig_subscription_privileged(cmd) {
         let st = match r {
             Ok((s, _)) => s,
@@ -2999,10 +3117,7 @@ fn patch_fb_info_v2_heap(
     // one (615: `fb_heap_gmc::pma_total`; 0 otherwise). The kernel-side pool counts as in use, as the stock RM's own
     // PMA allocations do: HEAP_FREE stays what the client allocator can still hand out. A VRAM limit (`vram_limit_mb`)
     // caps it as it caps RAM_SIZE and the client region.
-    let pma_total = match g.mem.vram_limit_bytes {
-        0 => g.mem.info.pma_total,
-        limit => g.mem.info.pma_total.min(limit),
-    };
+    let pma_total = pma_bytes(g);
     nv_rs_core::rmapi::gpu::patch_fb_info_v2_gsp_reply(
         params,
         g.mem.vram_limit_bytes,
