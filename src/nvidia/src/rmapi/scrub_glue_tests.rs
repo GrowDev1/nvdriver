@@ -27,6 +27,9 @@ struct Scripted {
     unclean: bool,
     refuse_keep_active: bool,
     fail_zeros: u32,
+    /// Submit fails and the channel retires: inactive, fault `Some(true)`.
+    fail_submit_retire: bool,
+    async_scrubs: Vec<(u64, u64)>,
 }
 
 impl Scripted {
@@ -45,6 +48,8 @@ impl Scripted {
             unclean: false,
             refuse_keep_active: false,
             fail_zeros: 0,
+            fail_submit_retire: false,
+            async_scrubs: Vec::new(),
         }
     }
 }
@@ -163,6 +168,12 @@ impl Engine for Scripted {
         self.active
     }
     fn video_scrub_submit(&mut self, _: u32, offset: u64, bytes: u64) -> bool {
+        if self.fail_submit_retire {
+            self.fail_submit_retire = false;
+            self.active = false;
+            self.fault = Some(true);
+            return false;
+        }
         if self.refuse_keep_active {
             self.refuse_keep_active = false;
             return false;
@@ -230,6 +241,9 @@ impl Engine for Scripted {
         }
         self.zeros.push((offset, bytes));
         status::OK
+    }
+    fn async_scrub_video_memory(&mut self, _: u32, offset: u64, bytes: u64) {
+        self.async_scrubs.push((offset, bytes));
     }
 }
 
@@ -537,4 +551,287 @@ fn drop_scrub_channel_can_arm_again() {
     assert!(!table.scrub_armed(7));
     assert_eq!(table.scrub_pending(7), 0);
     assert!(table.arm_scrub(7));
+}
+
+fn covers(zeros: &[(u64, u64)], frame: u64) -> bool {
+    zeros.iter().any(|&(b, l)| b <= frame && frame < b + l)
+}
+
+fn frame_region(frame: u64) -> VideoRegion {
+    VideoRegion {
+        base: frame,
+        last: frame + PAGE_64K - 1,
+    }
+}
+
+fn assert_clean_at(grant: memory::ScrubGrant, frame: u64) {
+    match grant {
+        memory::ScrubGrant::Clean(video) => assert_eq!(video.offset, frame),
+        other => panic!("expected Clean at {frame}, got {other:?}"),
+    }
+}
+
+/// `Ga10xGpu::apply_scrub_release` on a waited stop, then the remove path's
+/// disarm-if-still-armed check.
+fn rev6_rearm_teardown(table: &mut memory::Table, engine: &mut Scripted, reached: Option<u32>) {
+    assert_eq!(
+        channel::scrub_release(true, true),
+        channel::ScrubRelease::Rearm
+    );
+    channel::apply_scrub_release_table(table, 7, true, true, reached, &mut |b, l| {
+        engine.video_scrub_sync_zero(7, b, l) == status::OK
+    });
+    if table.scrub_armed(7) {
+        table.disarm_scrub(7);
+    }
+}
+
+/// `start_client_heap_scrub` on a fresh `Ga10xGpu`: zero parked window frees, then arm.
+fn rev6_fresh_boot(table: &mut memory::Table, engine: &mut Scripted) {
+    if table.scrub_closed(7) {
+        table.clear_video_hold(7);
+        engine.active = true;
+        engine.fault = None;
+        return;
+    }
+    if table.scrub_armed(7) {
+        table.disarm_scrub(7);
+    }
+    table.clear_video_hold(7);
+    let ready = channel::prepare_dropped_boot(table, 7, &mut |b, l| {
+        engine.video_scrub_sync_zero(7, b, l) == status::OK
+    });
+    engine.active = true;
+    engine.fault = None;
+    engine.unclean = false;
+    engine.sem = 0;
+    engine.next_seq = 1;
+    if !ready || table.scrub_closed(7) {
+        return;
+    }
+    assert!(table.arm_scrub(7));
+}
+
+/// Suspend / RTD3 / AER: the destruct wait finished, so the gpu is dropped, not closed.
+/// `ga10x::get` is now `None` (inactive, no sample, no fault). A client that kept its
+/// handle across the stop frees its frame before the next open boots GSP-RM again.
+/// The next boot must zero that frame before it can grant Clean.
+#[test]
+fn rev6_free_between_waited_teardown_and_next_boot_is_granted_clean() {
+    let (mut table, mut engine) = armed();
+    rev6_rearm_teardown(&mut table, &mut engine, None);
+    engine.active = false;
+    // Process B frees frame 1 while no Ga10xGpu exists.
+    channel::scrub_freed_video(&mut table, &mut engine, 7, PAGE_64K, PAGE_64K, 0);
+    rev6_fresh_boot(&mut table, &mut engine);
+    let mut block = video_block();
+    let g = gpu::grant_client_video(
+        &mut table,
+        &mut engine,
+        7,
+        &mut block,
+        &frame_region(PAGE_64K),
+        false,
+    )
+    .unwrap();
+    match g {
+        memory::ScrubGrant::Clean(v) => {
+            assert_eq!(v.offset, PAGE_64K);
+            assert!(
+                covers(&engine.zeros, PAGE_64K),
+                "frame 1 freed in the teardown window granted Clean with no zero; zeros={:?}",
+                engine.zeros
+            );
+        }
+        other => panic!(
+            "frame 1 freed in the teardown window granted {other:?}; zeros={:?}",
+            engine.zeros
+        ),
+    }
+}
+
+/// remove → free → next arm through `apply_scrub_release_table` and `prepare_dropped_boot`.
+/// The window free cannot zero: the GPU object is gone. The next boot zeros, then arms.
+#[test]
+fn remove_free_next_arm_zeros_before_clean() {
+    let (mut table, mut engine) = armed();
+    channel::apply_scrub_release_table(&mut table, 7, true, true, None, &mut |b, l| {
+        engine.video_scrub_sync_zero(7, b, l) == status::OK
+    });
+    if table.scrub_armed(7) {
+        table.disarm_scrub(7);
+    }
+    assert!(!table.scrub_closed(7));
+    assert!(table.scrub_dropped(7));
+    engine.active = false;
+    let zeros_before = engine.zeros.len();
+    channel::scrub_freed_video(&mut table, &mut engine, 7, PAGE_64K, PAGE_64K, 0);
+    assert_eq!(
+        engine.zeros.len(),
+        zeros_before,
+        "window free must not zero"
+    );
+    assert!(table.has_parked(7));
+    assert!(table.scrub_dropped(7));
+    assert!(!table.scrub_closed(7));
+    let ready = channel::prepare_dropped_boot(&mut table, 7, &mut |b, l| {
+        engine.video_scrub_sync_zero(7, b, l) == status::OK
+    });
+    assert!(ready);
+    assert!(covers(&engine.zeros, PAGE_64K));
+    assert!(!table.scrub_dropped(7));
+    assert!(!table.scrub_closed(7));
+    assert!(!table.has_parked(7));
+    engine.active = true;
+    engine.fault = None;
+    engine.sem = 0;
+    engine.next_seq = 1;
+    assert!(table.arm_scrub(7));
+    let mut block = video_block();
+    let g = gpu::grant_client_video(
+        &mut table,
+        &mut engine,
+        7,
+        &mut block,
+        &frame_region(PAGE_64K),
+        false,
+    )
+    .unwrap();
+    assert_clean_at(g, PAGE_64K);
+}
+
+/// A blocked free is parked, including one taken while the semaphore is live.
+/// A later collect must not retire it, and Rearm must zero it.
+#[test]
+fn rev6_live_seq_blocked_free_dropped_by_rearm() {
+    let (mut table, mut engine) = armed();
+    engine.refuse_keep_active = true;
+    engine.fail_zeros = 2;
+    channel::scrub_freed_video(&mut table, &mut engine, 7, 0, PAGE_64K, 0);
+    assert!(table.video_held(7));
+    assert!(engine.active);
+    engine.fail_zeros = 1;
+    // A gap, so two parked frees stay two spans. Adjacent parked spans coalesce.
+    channel::scrub_freed_video(&mut table, &mut engine, 7, 2 * PAGE_64K, PAGE_64K, 0);
+    assert_eq!(table.scrub_pending(7), 2);
+    // Seq 1, not u32::MAX: the wrap-safe check treats MAX as not having reached 1.
+    table.collect_scrubbed(7, 1);
+    assert_eq!(
+        table.scrub_pending(7),
+        2,
+        "live-seq frame was not parked; pending after collect"
+    );
+    let reached = engine.video_scrub_sample(7);
+    rev6_rearm_teardown(&mut table, &mut engine, reached);
+    rev6_fresh_boot(&mut table, &mut engine);
+    let mut block = video_block();
+    let g = gpu::grant_client_video(
+        &mut table,
+        &mut engine,
+        7,
+        &mut block,
+        &frame_region(2 * PAGE_64K),
+        false,
+    )
+    .unwrap();
+    match g {
+        memory::ScrubGrant::Clean(v) => {
+            assert_eq!(v.offset, 2 * PAGE_64K);
+            assert!(
+                covers(&engine.zeros, 2 * PAGE_64K),
+                "live-seq frame granted Clean with no zero; zeros={:?}",
+                engine.zeros
+            );
+        }
+        other => panic!("live-seq frame granted {other:?}; zeros={:?}", engine.zeros),
+    }
+}
+
+/// A submit that retires the channel is not a finished wait. The push that never
+/// ran is still unreached, so a later Rearm has to zero it.
+#[test]
+fn rev6_unconsumed_retire_then_teardown_reports_waited() {
+    let (mut table, mut engine) = armed();
+    channel::scrub_freed_video(&mut table, &mut engine, 7, 0, PAGE_64K, 0);
+    assert!(engine.active);
+    engine.fail_submit_retire = true;
+    engine.fail_zeros = 1;
+    channel::scrub_freed_video(&mut table, &mut engine, 7, PAGE_64K, PAGE_64K, 0);
+    assert!(!engine.active);
+    assert_eq!(engine.fault, Some(true));
+    rev6_rearm_teardown(&mut table, &mut engine, None);
+    rev6_fresh_boot(&mut table, &mut engine);
+    let g = grant(&mut table, &mut engine).unwrap();
+    match g {
+        memory::ScrubGrant::Clean(v) => {
+            assert_eq!(v.offset, 0);
+            assert!(
+                covers(&engine.zeros, 0),
+                "frame 0 (push never ran) granted Clean with no zero; zeros={:?}",
+                engine.zeros
+            );
+        }
+        other => panic!(
+            "frame 0 (push never ran) granted {other:?}; zeros={:?}",
+            engine.zeros
+        ),
+    }
+}
+
+/// A completed push is not CPU-zeroed again. The next boot still arms.
+#[test]
+fn rev6_control_clean_rearm_cycle() {
+    let (mut table, mut engine) = armed();
+    free_frame(&mut table, &mut engine);
+    engine.sem = 1;
+    rev6_rearm_teardown(&mut table, &mut engine, Some(1));
+    assert!(engine.zeros.is_empty());
+    assert!(!table.scrub_closed(7));
+    rev6_fresh_boot(&mut table, &mut engine);
+    let g = grant(&mut table, &mut engine).unwrap();
+    assert_clean_at(g, 0);
+    assert!(engine.zeros.is_empty());
+}
+
+/// Never armed: the free stays on the async path. It is not closed and not dropped.
+#[test]
+fn never_armed_free_stays_on_the_async_path() {
+    let mut table: memory::Table = memory::Table::new();
+    let mut engine = Scripted::live();
+    engine.active = false;
+    channel::scrub_freed_video(&mut table, &mut engine, 7, 0, PAGE_64K, 0);
+    assert_eq!(engine.async_scrubs, [(0, PAGE_64K)]);
+    assert!(!table.scrub_closed(7));
+    assert!(!table.scrub_dropped(7));
+    assert!(!table.has_parked(7));
+    assert!(!table.scrub_armed(7));
+}
+
+/// A failed channel was not waited on, even when a wait would have succeeded.
+/// Nothing submitted, on a live channel, was waited in the "nothing to wait" sense.
+#[test]
+fn failed_channel_teardown_is_not_waited() {
+    assert!(!channel::scrub_destruct_waited(true, false, true));
+    assert!(!channel::scrub_destruct_waited(true, false, false));
+    assert!(channel::scrub_destruct_waited(false, true, true));
+    assert!(!channel::scrub_destruct_waited(false, true, false));
+    assert!(channel::scrub_destruct_waited(false, false, false));
+}
+
+/// The boot zero fails. The gpu stays closed, arm is refused, and the grant is Fallback.
+#[test]
+fn dropped_boot_zero_failure_stays_closed() {
+    let (mut table, mut engine) = armed();
+    channel::apply_scrub_release_table(&mut table, 7, true, true, None, &mut |_, _| true);
+    engine.active = false;
+    channel::scrub_freed_video(&mut table, &mut engine, 7, PAGE_64K, PAGE_64K, 0);
+    assert!(table.has_parked(7));
+    let ready = channel::prepare_dropped_boot(&mut table, 7, &mut |_, _| false);
+    assert!(!ready);
+    assert!(table.scrub_closed(7));
+    assert!(!table.arm_scrub(7));
+    engine.active = true;
+    engine.fault = None;
+    let g = grant(&mut table, &mut engine).unwrap();
+    assert!(matches!(g, memory::ScrubGrant::Fallback(_)));
 }

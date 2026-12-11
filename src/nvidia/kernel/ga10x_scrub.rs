@@ -738,9 +738,30 @@ pub(crate) fn rearm(g: &mut Ga10xGpu) -> bool {
 }
 
 /// Result of [`teardown`]. `waited` is the destruct wait. `client_stopped` is retire.
+/// `reached` is the semaphore after that wait and before retire. `None`: not sampled.
 pub(crate) struct ScrubDown {
     pub client_stopped: bool,
     pub waited: bool,
+    pub reached: Option<u32>,
+}
+
+/// `waited` is true only when this teardown waited out an active submit, or when
+/// nothing was submitted. A channel already in [`STATE_FAILED`] was not waited on.
+#[inline(never)]
+fn destruct_wait(g: &mut Ga10xGpu) -> (bool, Option<u32>) {
+    let failed = g.scrub.state == STATE_FAILED;
+    let can_wait = g.scrub.state == STATE_ACTIVE && g.scrub.ring.live && g.scrub.last_submit != 0;
+    let wait_ok = if can_wait {
+        wait_seq(g, g.scrub.last_submit, SCRUB_TIMEOUT_US).is_ok()
+    } else {
+        false
+    };
+    // After the wait, before retire. Retire would make [`sample`] return None.
+    let reached = sample(g);
+    (
+        nv_rs_core::rmapi::channel::scrub_destruct_waited(failed, can_wait, wait_ok),
+        reached,
+    )
 }
 
 /// Tears down the CE scrubber channel and frees its GSP-RM client, VA space, VRAM, and DMA pages.
@@ -748,10 +769,7 @@ pub(crate) struct ScrubDown {
 /// A failed wait still retires. The caller closes only when that wait did not finish.
 #[inline(never)]
 pub(crate) fn teardown(g: &mut Ga10xGpu) -> ScrubDown {
-    let mut waited = true;
-    if g.scrub.state == STATE_ACTIVE && g.scrub.ring.live && g.scrub.last_submit != 0 {
-        waited = wait_seq(g, g.scrub.last_submit, SCRUB_TIMEOUT_US).is_ok();
-    }
+    let (waited, reached) = destruct_wait(g);
     let client_stopped = if g.scrub.state != STATE_UNINIT || g.scrub.client_live || g.scrub.ring.live
     {
         retire(g)
@@ -761,5 +779,6 @@ pub(crate) fn teardown(g: &mut Ga10xGpu) -> ScrubDown {
     ScrubDown {
         client_stopped,
         waited,
+        reached,
     }
 }

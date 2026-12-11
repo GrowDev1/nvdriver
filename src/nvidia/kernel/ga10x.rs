@@ -2092,41 +2092,14 @@ impl Ga10xGpu {
     #[inline(never)]
     fn apply_scrub_release(&mut self, down: crate::ga10x_scrub::ScrubDown) {
         let gpu_id = self.gpu_id;
-        let release = nv_rs_core::rmapi::channel::scrub_release(down.waited, down.client_stopped);
         unsafe {
-            match release {
-                nv_rs_core::rmapi::channel::ScrubRelease::Hold => {
-                    let _ = crate::rmapi_node::ga10x_hold_video(gpu_id);
-                }
-                nv_rs_core::rmapi::channel::ScrubRelease::Rearm => {
-                    // Submitted work finished. A free parked on the dead channel did not.
-                    let parked = crate::rmapi_node::ga10x_zero_pending(
-                        gpu_id,
-                        true,
-                        &mut |base, len| {
-                            crate::ga10x_scrub::sync_zero_vram(self, base, len).is_ok()
-                        },
-                    );
-                    if parked {
-                        crate::rmapi_node::ga10x_drop_scrub_channel(gpu_id);
-                    } else {
-                        let _ = crate::rmapi_node::ga10x_hold_video(gpu_id);
-                    }
-                }
-                nv_rs_core::rmapi::channel::ScrubRelease::Close => {
-                    let zeroed = crate::rmapi_node::ga10x_zero_pending(
-                        gpu_id,
-                        false,
-                        &mut |base, len| {
-                            crate::ga10x_scrub::sync_zero_vram(self, base, len).is_ok()
-                        },
-                    );
-                    crate::rmapi_node::ga10x_disarm_scrub(gpu_id);
-                    if !zeroed {
-                        let _ = crate::rmapi_node::ga10x_hold_video(gpu_id);
-                    }
-                }
-            }
+            crate::rmapi_node::ga10x_apply_scrub_release(
+                gpu_id,
+                down.waited,
+                down.client_stopped,
+                down.reached,
+                &mut |base, len| crate::ga10x_scrub::sync_zero_vram(self, base, len).is_ok(),
+            );
         }
     }
 
@@ -2480,6 +2453,17 @@ fn hold_if_unclean(gpu_id: u32, g: &Ga10xGpu) {
     }
 }
 
+/// Zeros frees parked after this load dropped the scrub channel. False: the zero
+/// failed and the gpu is closed, so this boot must not arm.
+#[inline(never)]
+fn boot_dropped_spans(gpu_id: u32, g: &mut Ga10xGpu) -> bool {
+    unsafe {
+        crate::rmapi_node::ga10x_prepare_dropped_boot(gpu_id, &mut |base, len| {
+            crate::ga10x_scrub::sync_zero_vram(g, base, len).is_ok()
+        })
+    }
+}
+
 /// Arms scrub-on-free. Does not CE-scrub the client heap. Runs under the RM node lock.
 ///
 /// Open 580.178.04 registers that region with `memmgrEccScrubInProgress`, and the wired
@@ -2520,6 +2504,11 @@ fn start_client_heap_scrub(gpu_id: u32, g: &mut Ga10xGpu, base: u64, last: u64) 
     // Armed from a previous boot whose CE is gone: drop the stale spans.
     if unsafe { crate::rmapi_node::ga10x_scrub_armed(gpu_id) } {
         unsafe { crate::rmapi_node::ga10x_disarm_scrub(gpu_id) };
+    }
+    // Frames freed after the drop, while no `Ga10xGpu` existed, are parked on the
+    // RM node. Zero them before arm. A failed zero has already closed the gpu.
+    if !boot_dropped_spans(gpu_id, g) {
+        return;
     }
     if !crate::ga10x_scrub::activate(g) {
         hold_if_unclean(gpu_id, g);

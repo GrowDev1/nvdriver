@@ -1255,6 +1255,27 @@ struct ScrubSpan {
     parked: bool,
 }
 
+#[derive(Clone, Copy)]
+enum SpanSelect {
+    All,
+    Parked,
+    /// `None`: the channel was not sampled, so no span has been reached.
+    Unreached(Option<u32>),
+}
+
+fn span_needs_zero(span: &ScrubSpan, gpu: u32, which: SpanSelect) -> bool {
+    if span.gpu != gpu {
+        return false;
+    }
+    match which {
+        SpanSelect::All => true,
+        SpanSelect::Parked => span.parked,
+        SpanSelect::Unreached(done) => {
+            span.parked || done.is_none_or(|d| !scrub_seq_reached(d, span.seq))
+        }
+    }
+}
+
 /// A video grant. `Clean` is a run whose frames are already scrubbed: the caller must not
 /// write VRAM. `Fallback` is the synchronous alloc-time zero (scrubber not valid, spec 5.3
 /// step 3 line 760).
@@ -2655,6 +2676,10 @@ pub struct Table<A: RmAlloc = DefaultAlloc> {
     /// A disarm closed this gpu. A later boot must not arm it: frames freed while the
     /// CE was down are not in the span list.
     scrub_closed: DynVec<u32, A>,
+    /// A waited teardown dropped this gpu's channel without closing it. Frees until
+    /// the next boot are parked here, not granted Clean. Not set for a gpu that was
+    /// never armed (pre-GSP keeps the async scrub path).
+    scrub_dropped: DynVec<u32, A>,
     /// `scrub_closed` could not record another gpu. Every later arm fails closed.
     scrub_close_overflow: bool,
     /// GPUs whose scrub channel may still be writing. Every video alloc fails closed until
@@ -2752,6 +2777,7 @@ impl<A: RmAlloc> Table<A> {
             virt_cache_tick: 0,
             scrub_gpus: DynVec::new(),
             scrub_closed: DynVec::new(),
+            scrub_dropped: DynVec::new(),
             scrub_close_overflow: false,
             scrub_hold: DynVec::new(),
             scrub_hold_overflow: false,
@@ -3238,6 +3264,10 @@ impl<A: RmAlloc> Table<A> {
         if self.scrub_armed(gpu) {
             return true;
         }
+        // Parked frames from a drop are not zeroed yet. Arming would grant them Clean.
+        if self.has_parked(gpu) {
+            return false;
+        }
         if self.scrub_gpus.len() >= 32 {
             return false;
         }
@@ -3250,6 +3280,26 @@ impl<A: RmAlloc> Table<A> {
 
     pub fn scrub_armed(&self, gpu: u32) -> bool {
         self.scrub_gpus.iter().any(|id| *id == gpu)
+    }
+
+    /// This load dropped `gpu`'s scrub channel. The next boot must zero parked frees
+    /// before it arms. A gpu that was never armed is not dropped.
+    pub fn scrub_dropped(&self, gpu: u32) -> bool {
+        self.scrub_dropped.iter().any(|id| *id == gpu)
+    }
+
+    pub fn clear_scrub_dropped(&mut self, gpu: u32) {
+        Self::without_gpu(&mut self.scrub_dropped, gpu);
+    }
+
+    fn note_scrub_dropped(&mut self, gpu: u32) {
+        if self.scrub_dropped(gpu) || self.scrub_closed(gpu) {
+            return;
+        }
+        if self.scrub_dropped.len() >= 32 || !self.scrub_dropped.try_push(gpu) {
+            // The mark did not fit. Close, so the free is not a silent no-op.
+            self.note_scrub_closed(gpu);
+        }
     }
 
     /// Drops `gpu` from the armed set and clears its SCRUBBING spans. Does not close
@@ -3265,6 +3315,7 @@ impl<A: RmAlloc> Table<A> {
             i += 1;
         }
         Self::without_gpu(&mut self.scrub_gpus, gpu);
+        self.note_scrub_dropped(gpu);
     }
 
     /// Drops `gpu` from the armed set and clears its SCRUBBING spans. The next alloc
@@ -3332,25 +3383,35 @@ impl<A: RmAlloc> Table<A> {
     /// Sync-zero every pending span of `gpu`, then drop the ones `zero` accepted.
     /// False: a span is still there. The caller must not treat those frames as clean.
     pub fn sync_zero_pending(&mut self, gpu: u32, zero: &mut dyn FnMut(u64, u64) -> bool) -> bool {
-        self.zero_spans(gpu, false, zero)
+        self.zero_spans(gpu, SpanSelect::All, zero)
     }
 
     /// Sync-zero spans parked while the copy channel was not the one sampling.
     /// A live scrub push is left alone. False: a parked span is still there.
     pub fn sync_zero_parked(&mut self, gpu: u32, zero: &mut dyn FnMut(u64, u64) -> bool) -> bool {
-        self.zero_spans(gpu, true, zero)
+        self.zero_spans(gpu, SpanSelect::Parked, zero)
+    }
+
+    /// Sync-zero every span `done` has not reached, and every parked span.
+    /// `done == None`: the channel was not sampled, so nothing has been reached.
+    pub fn sync_zero_unreached(
+        &mut self,
+        gpu: u32,
+        done: Option<u32>,
+        zero: &mut dyn FnMut(u64, u64) -> bool,
+    ) -> bool {
+        self.zero_spans(gpu, SpanSelect::Unreached(done), zero)
     }
 
     fn zero_spans(
         &mut self,
         gpu: u32,
-        parked_only: bool,
+        which: SpanSelect,
         zero: &mut dyn FnMut(u64, u64) -> bool,
     ) -> bool {
         let mut i = 0;
         while i < self.scrub_spans.len() {
-            let copied =
-                self.scrub_spans[i].filter(|span| span.gpu == gpu && (!parked_only || span.parked));
+            let copied = self.scrub_spans[i].filter(|span| span_needs_zero(span, gpu, which));
             if let Some(span) = copied {
                 let len = span.last.saturating_sub(span.base).saturating_add(1);
                 if len == 0 || !zero(span.base, len) {
@@ -3379,7 +3440,13 @@ impl<A: RmAlloc> Table<A> {
     }
 
     fn mark_span(&mut self, gpu: u32, base: u64, len: u64, seq: u32, parked: bool) -> bool {
-        if !self.scrub_armed(gpu) || len == 0 {
+        if len == 0 {
+            return false;
+        }
+        // A dropped gpu is not armed. Parked frees still have to be recorded so the
+        // next boot can zero them. A live seq still requires the armed bit.
+        let dropped_park = parked && self.scrub_dropped(gpu) && !self.scrub_closed(gpu);
+        if !self.scrub_armed(gpu) && !dropped_park {
             return false;
         }
         let Some(last) = base.checked_add(len - 1) else {

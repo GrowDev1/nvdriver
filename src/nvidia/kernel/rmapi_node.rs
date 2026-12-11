@@ -244,25 +244,37 @@ pub(crate) unsafe fn ga10x_disarm_scrub(gpu_id: u32) {
     }
 }
 
-/// The caller holds the RM API node's lock. Drops the channel without closing the gpu,
-/// so the next boot can arm. Same null check as [`ga10x_disarm_scrub`].
+/// The caller holds the RM API node's lock. Applies the destruct decision to the
+/// span table. A null node has nothing to release.
 #[cfg(not(nv_rs_edu_guest))]
-pub(crate) unsafe fn ga10x_drop_scrub_channel(gpu_id: u32) {
+pub(crate) unsafe fn ga10x_apply_scrub_release(
+    gpu_id: u32,
+    waited: bool,
+    client_stopped: bool,
+    reached: Option<u32>,
+    zero: &mut dyn FnMut(u64, u64) -> bool,
+) {
     unsafe {
         let node_ptr = RMAPI_NODE_PTR;
         if node_ptr.is_null() {
             return;
         }
-        (*node_ptr).classes.memory.drop_scrub_channel(gpu_id);
+        nv_rs_core::rmapi::channel::apply_scrub_release_table(
+            &mut (*node_ptr).classes.memory,
+            gpu_id,
+            waited,
+            client_stopped,
+            reached,
+            zero,
+        );
     }
 }
 
-/// The caller holds the RM API node's lock. `parked_only` zeros frees the dead channel
-/// must not retire. `true` when every selected span was zeroed or there was nothing to zero.
+/// The caller holds the RM API node's lock. Zeros spans parked after a drop.
+/// A null node has nothing parked. False: the zero failed and the gpu is closed.
 #[cfg(not(nv_rs_edu_guest))]
-pub(crate) unsafe fn ga10x_zero_pending(
+pub(crate) unsafe fn ga10x_prepare_dropped_boot(
     gpu_id: u32,
-    parked_only: bool,
     zero: &mut dyn FnMut(u64, u64) -> bool,
 ) -> bool {
     unsafe {
@@ -270,12 +282,11 @@ pub(crate) unsafe fn ga10x_zero_pending(
         if node_ptr.is_null() {
             return true;
         }
-        let memory = &mut (*node_ptr).classes.memory;
-        if parked_only {
-            memory.sync_zero_parked(gpu_id, zero)
-        } else {
-            memory.sync_zero_pending(gpu_id, zero)
-        }
+        nv_rs_core::rmapi::channel::prepare_dropped_boot(
+            &mut (*node_ptr).classes.memory,
+            gpu_id,
+            zero,
+        )
     }
 }
 

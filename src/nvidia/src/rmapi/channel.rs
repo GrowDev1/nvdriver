@@ -965,6 +965,72 @@ pub fn scrub_release(waited: bool, client_stopped: bool) -> ScrubRelease {
     }
 }
 
+/// `failed`: the channel is already dead, so this teardown did not wait on it.
+/// `can_wait`: it was active, the ring was live, and a push had been submitted.
+/// `wait_ok`: that wait reached the last submit. Otherwise nothing was submitted.
+#[inline]
+pub fn scrub_destruct_waited(failed: bool, can_wait: bool, wait_ok: bool) -> bool {
+    if failed {
+        false
+    } else if can_wait {
+        wait_ok
+    } else {
+        true
+    }
+}
+
+/// Applies [`scrub_release`] to the span table. `reached` is the semaphore sampled
+/// before retire. `None` means the channel was not running, so no span is reached.
+#[inline(never)]
+pub fn apply_scrub_release_table<A: RmAlloc>(
+    memory: &mut memory::Table<A>,
+    gpu: u32,
+    waited: bool,
+    client_stopped: bool,
+    reached: Option<u32>,
+    zero: &mut dyn FnMut(u64, u64) -> bool,
+) {
+    match scrub_release(waited, client_stopped) {
+        ScrubRelease::Hold => {
+            let _ = memory.hold_video(gpu);
+        }
+        ScrubRelease::Rearm => {
+            let zeroed = memory.sync_zero_unreached(gpu, reached, zero);
+            if zeroed {
+                memory.drop_scrub_channel(gpu);
+            } else {
+                let _ = memory.hold_video(gpu);
+            }
+        }
+        ScrubRelease::Close => {
+            let zeroed = memory.sync_zero_pending(gpu, zero);
+            memory.disarm_scrub(gpu);
+            if !zeroed {
+                let _ = memory.hold_video(gpu);
+            }
+        }
+    }
+}
+
+/// Zeros spans parked after a drop. False: the zero failed and the gpu is closed,
+/// so the next boot must not arm.
+#[inline(never)]
+pub fn prepare_dropped_boot<A: RmAlloc>(
+    memory: &mut memory::Table<A>,
+    gpu: u32,
+    zero: &mut dyn FnMut(u64, u64) -> bool,
+) -> bool {
+    if !memory.scrub_dropped(gpu) {
+        return true;
+    }
+    if !memory.sync_zero_parked(gpu, zero) {
+        memory.disarm_scrub(gpu);
+        return false;
+    }
+    memory.clear_scrub_dropped(gpu);
+    true
+}
+
 /// What [`settle_scrub_fault`] did with a stopped scrubber.
 pub(crate) enum ScrubSettle {
     /// No fault. The caller keeps the current scrub state.
@@ -1090,7 +1156,6 @@ pub fn release_video_scrub(
 #[inline(never)]
 fn note_blocked_free<A: RmAlloc>(
     memory: &mut memory::Table<A>,
-    engine: &mut dyn Engine,
     gpu: u32,
     offset: u64,
     bytes: u64,
@@ -1100,20 +1165,14 @@ fn note_blocked_free<A: RmAlloc>(
         memory.disarm_scrub(gpu);
         return;
     };
-    // `None`: this channel is not running, so the semaphore is not its push.
-    // Park the span. A later sample must not retire it. A live sample is the
-    // old channel still completing pushes; that seq stays reachable, and the
-    // caller must not collect until this hold ends.
-    let live = engine.video_scrub_sample(gpu);
+    // The client may still be writing, so this is not zeroed now. Park every
+    // piece. A live semaphore must not retire it: that seq is a push this free
+    // did not submit, and a later Rearm would drop a non-parked span.
     let mut i = 0;
     while i < n {
         let ext = memory.staged_video_extent(i);
         let len = ext.last.saturating_sub(ext.base).saturating_add(1);
-        let noted = match live {
-            Some(done) => memory.mark_scrubbing(gpu, ext.base, len, done.wrapping_add(1).max(1)),
-            None => memory.mark_parked(gpu, ext.base, len),
-        };
-        if !noted {
+        if !memory.mark_parked(gpu, ext.base, len) {
             memory.disarm_scrub(gpu);
             return;
         }
@@ -1134,11 +1193,10 @@ pub fn scrub_freed_video<A: RmAlloc>(
     if bytes == 0 {
         return;
     }
-    // Settle before collect. A free during a hold is recorded at a seq the old
-    // channel can still complete; collecting first drops that span, and the
-    // later recovery zero never sees it.
+    // Settle before collect. A free during a hold is parked, not named by the
+    // live semaphore. Collecting first would drop a span this free did not submit.
     if matches!(settle_scrub_fault(memory, engine, gpu), ScrubSettle::Held) {
-        note_blocked_free(memory, engine, gpu, offset, bytes, scatter_id);
+        note_blocked_free(memory, gpu, offset, bytes, scatter_id);
         return;
     }
     if let Some(done) = engine.video_scrub_sample(gpu) {
@@ -1192,6 +1250,14 @@ pub fn scrub_freed_video<A: RmAlloc>(
                 return;
             }
             channel_down = memory.scrub_armed(gpu);
+        } else if memory.scrub_dropped(gpu) {
+            // Dropped this load, and the GPU object is gone, so this free cannot
+            // be zeroed yet. Park it for the next boot. A never-armed pre-GSP gpu
+            // is not dropped and keeps the async path below.
+            if len != 0 && !memory.mark_parked(gpu, ext.base, len) {
+                memory.disarm_scrub(gpu);
+                return;
+            }
         } else {
             engine.async_scrub_video_memory(gpu, ext.base, len);
         }
