@@ -1231,8 +1231,10 @@ pub fn scrub_freed_video<A: RmAlloc>(
                 memory.mark_scrubbing(gpu, base, len, seq)
             }) {
                 if engine.video_scrub_sync_zero(gpu, ext.base, len) != status::OK {
-                    let _ = memory.mark_parked(gpu, ext.base, len);
+                    // One piece failed. Park the whole free. A mark that does not
+                    // land closes the gpu, so a later piece cannot come back Clean.
                     let _ = memory.hold_video(gpu);
+                    note_blocked_free(memory, gpu, offset, bytes, scatter_id);
                     return;
                 }
                 channel_down = true;
@@ -1241,11 +1243,12 @@ pub fn scrub_freed_video<A: RmAlloc>(
             // Armed and down: the inactive submit path is a no-op, so this piece
             // is CPU-zeroed. Closed: same zero, and no channel rebuild. A failed
             // zero on a closed gpu is not recorded (the gpu is not armed); the
-            // alloc path still zeros that frame.
+            // alloc path still zeros that frame. A failed zero while armed parks
+            // every piece. A mark that does not land closes the gpu.
             if len != 0 && engine.video_scrub_sync_zero(gpu, ext.base, len) != status::OK {
                 if memory.scrub_armed(gpu) {
-                    let _ = memory.mark_parked(gpu, ext.base, len);
                     let _ = memory.hold_video(gpu);
+                    note_blocked_free(memory, gpu, offset, bytes, scatter_id);
                 }
                 return;
             }

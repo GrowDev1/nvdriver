@@ -553,6 +553,23 @@ fn drop_scrub_channel_can_arm_again() {
     assert!(table.arm_scrub(7));
 }
 
+/// A parked span from a drop blocks the next arm. Closing is a different guard.
+#[test]
+fn arm_scrub_refuses_while_parked() {
+    let mut table: memory::Table = memory::Table::new();
+    assert!(table.arm_scrub(7));
+    table.drop_scrub_channel(7);
+    assert!(table.scrub_dropped(7));
+    assert!(!table.scrub_closed(7));
+    assert!(!table.scrub_armed(7));
+    assert!(table.mark_parked(7, 0, PAGE_64K));
+    assert!(table.has_parked(7));
+    assert!(!table.arm_scrub(7));
+    assert!(!table.scrub_closed(7));
+    assert!(table.has_parked(7));
+    assert!(!table.scrub_armed(7));
+}
+
 fn covers(zeros: &[(u64, u64)], frame: u64) -> bool {
     zeros.iter().any(|&(b, l)| b <= frame && frame < b + l)
 }
@@ -834,4 +851,97 @@ fn dropped_boot_zero_failure_stays_closed() {
     engine.fault = None;
     let g = grant(&mut table, &mut engine).unwrap();
     assert!(matches!(g, memory::ScrubGrant::Fallback(_)));
+}
+
+/// Blocker at frame 1, so a 2-frame noncontiguous alloc takes frames 0 and 2.
+fn rev7_scattered_two_frames(table: &mut memory::Table) -> memory::Video {
+    table
+        .insert(memory::Object {
+            client: 1,
+            handle: 1,
+            gpu: 7,
+            size: PAGE_64K,
+            backing: memory::Backing::Video {
+                offset: PAGE_64K,
+                bytes: PAGE_64K,
+                page: PAGE_64K,
+                pte_kind: 0,
+                scatter_id: 0,
+            },
+            p2p: 0,
+            duped: false,
+        })
+        .unwrap();
+    let mut block = video_block();
+    block[24..28].copy_from_slice(&(1u32 << 27).to_le_bytes());
+    block[64..72].copy_from_slice(&(2 * PAGE_64K).to_le_bytes());
+    let region = VideoRegion {
+        base: 0,
+        last: 3 * PAGE_64K - 1,
+    };
+    let v = table
+        .video_alloc_for_arch(7, &mut block, &region, false)
+        .unwrap();
+    assert_ne!(v.scatter_id, 0, "probe setup: expected a scatter chain");
+    v
+}
+
+fn rev7_frees(table: &mut memory::Table, engine: &mut Scripted, v: &memory::Video) {
+    channel::release_video_final(
+        table,
+        engine,
+        7,
+        memory::Backing::Video {
+            offset: v.offset,
+            bytes: 2 * PAGE_64K,
+            page: PAGE_64K,
+            pte_kind: 0,
+            scatter_id: v.scatter_id,
+        },
+    );
+}
+
+fn rev7_assert_no_dirty_clean(table: &mut memory::Table, engine: &mut Scripted, frames: &[u64]) {
+    for &frame in frames {
+        let mut block = video_block();
+        let g = gpu::grant_client_video(table, engine, 7, &mut block, &frame_region(frame), false);
+        if let Ok(memory::ScrubGrant::Clean(v)) = g {
+            let ce = engine
+                .chunks
+                .iter()
+                .any(|&(b, l, s)| b <= frame && frame < b + l && s <= engine.sem);
+            assert!(
+                covers(&engine.zeros, v.offset) || ce,
+                "frame {frame} granted Clean with no zero; zeros={:?} chunks={:?}",
+                engine.zeros,
+                engine.chunks
+            );
+        }
+    }
+}
+
+/// Armed, CE down, one CPU zero fails on the first piece of a scattered free.
+/// The loop returns: the second piece is neither zeroed nor recorded.
+#[test]
+fn rev7_scattered_free_skips_pieces_after_failed_zero_armed_down() {
+    let (mut table, mut engine) = armed();
+    let v = rev7_scattered_two_frames(&mut table);
+    engine.active = false;
+    engine.fail_zeros = 1;
+    rev7_frees(&mut table, &mut engine, &v);
+    assert!(table.video_held(7));
+    rev7_assert_no_dirty_clean(&mut table, &mut engine, &[0, 2 * PAGE_64K]);
+}
+
+/// Same, on the active path: the submit is refused with the channel up and both
+/// zeros of the first piece fail.
+#[test]
+fn rev7_scattered_free_skips_pieces_after_failed_zero_active() {
+    let (mut table, mut engine) = armed();
+    let v = rev7_scattered_two_frames(&mut table);
+    engine.refuse_keep_active = true;
+    engine.fail_zeros = 2;
+    rev7_frees(&mut table, &mut engine, &v);
+    assert!(table.video_held(7));
+    rev7_assert_no_dirty_clean(&mut table, &mut engine, &[0, 2 * PAGE_64K]);
 }
