@@ -745,6 +745,54 @@ impl RmControlHeader {
     }
 }
 
+pub const MIG_RUNLIST_PROMOTE_CMD: u32 = 0x2080_0a53;
+pub const MIG_RUNLIST_PROMOTE_BYTES: usize = 0x1010;
+
+#[derive(Clone, Copy)]
+pub struct MigRunlistBuffer {
+    pub base: u64,
+    pub actual_size: u64,
+    pub alignment: u64,
+    pub address_space: u32,
+    pub cpu_cache_attrib: u32,
+}
+
+/// 580.178.04 `kmigmgrCreateGPUInstanceRunlists_FWCLIENT` (+0x1a3, +0x1d3,
+/// +0x1e1, +0x25f): two descriptors per runlist, followed by the mask and swizz ID.
+/// The caller owns the buffers and supplies their allocated GPU addresses and actual sizes.
+pub fn encode_mig_runlist_promotion(
+    swizz: u32,
+    runlists: &[(u32, [MigRunlistBuffer; 2])],
+    out: &mut [u8],
+) -> Result<(), Error> {
+    let out = out
+        .get_mut(..MIG_RUNLIST_PROMOTE_BYTES)
+        .ok_or(Error::BufferTooSmall)?;
+    let mut mask = 0u64;
+    for (id, _) in runlists {
+        let bit = 1u64.checked_shl(*id).ok_or(Error::BadLength)?;
+        if mask & bit != 0 {
+            return Err(Error::BadLength);
+        }
+        mask |= bit;
+    }
+
+    idx::zero(out);
+    for (id, pair) in runlists {
+        for (index, d) in pair.iter().enumerate() {
+            let off = (*id as usize * 2 + index) * 32;
+            idx::put_u64(out, off, d.base);
+            idx::put_u64(out, off + 8, d.actual_size);
+            idx::put_u64(out, off + 16, d.alignment);
+            idx::put_u32(out, off + 24, d.address_space);
+            idx::put_u32(out, off + 28, d.cpu_cache_attrib);
+        }
+    }
+    idx::put_u64(out, 0x1000, mask);
+    idx::put_u32(out, 0x1008, swizz);
+    Ok(())
+}
+
 /// Exact 32-byte `rpc_gsp_rm_alloc_v03_00` header (`_nv054866rm` `[A]`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RmAllocHeader {
@@ -1541,6 +1589,77 @@ impl ContinuationAssembler {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mig_runlist_promotion_matches_stock_offsets() {
+        let a = MigRunlistBuffer {
+            base: 0x4_8000_0000,
+            actual_size: 0x2_0000,
+            alignment: 0x100,
+            address_space: 2,
+            cpu_cache_attrib: 2,
+        };
+        let b = MigRunlistBuffer {
+            base: 0x4_8002_0000,
+            ..a
+        };
+        let c = MigRunlistBuffer {
+            base: 0x4_8004_0000,
+            ..a
+        };
+        let d = MigRunlistBuffer {
+            base: 0x4_8006_0000,
+            // Deliberately distinct from the address space to catch a field swap.
+            cpu_cache_attrib: 0,
+            ..a
+        };
+        let mut params = [0xff; 4112];
+        let mut frame = [0xff; 4152];
+        encode_mig_runlist_promotion(3, &[(63, [a, b]), (2, [c, d])], &mut params).unwrap();
+        let control = RmControlHeader {
+            client: 0xa000_0001,
+            object: 0xa000_0003,
+            cmd: MIG_RUNLIST_PROMOTE_CMD,
+            status: 0,
+            params_size: MIG_RUNLIST_PROMOTE_BYTES as u32,
+        };
+        assert_eq!(control.encode(&params, &mut frame), Ok(4152));
+        assert_eq!(idx::u32(&frame, 8), 0x2080_0a53);
+        assert_eq!(idx::u32(&frame, 16), 4112);
+        let p = &frame[40..];
+        for (off, base, cache) in [
+            (0x080, 0x4_8004_0000, 2),
+            (0x0a0, 0x4_8006_0000, 0),
+            (0xfc0, 0x4_8000_0000, 2),
+            (0xfe0, 0x4_8002_0000, 2),
+        ] {
+            assert_eq!(idx::u64(p, off), base);
+            assert_eq!(idx::u64(p, off + 8), 0x2_0000);
+            assert_eq!(idx::u64(p, off + 16), 0x100);
+            assert_eq!(idx::u32(p, off + 24), 2);
+            assert_eq!(idx::u32(p, off + 28), cache);
+        }
+        assert!(p[..0x80].iter().chain(&p[0xc0..0xfc0]).all(|&b| b == 0));
+        assert_eq!(idx::u64(p, 0x1000), 0x8000_0000_0000_0004);
+        assert_eq!(idx::u32(p, 0x1008), 3);
+        assert_eq!(&p[0x100c..], &[0; 4]);
+    }
+
+    #[test]
+    fn mig_runlist_promotion_rejects_bad_inputs_before_encoding() {
+        let d = MigRunlistBuffer {
+            base: 0x10_0000,
+            actual_size: 0x1000,
+            alignment: 0x100,
+            address_space: 2,
+            cpu_cache_attrib: 2,
+        };
+        let mut out = [0xa5; 4112];
+        assert!(encode_mig_runlist_promotion(3, &[(64, [d; 2])], &mut out).is_err());
+        assert!(encode_mig_runlist_promotion(3, &[(0, [d; 2]); 2], &mut out).is_err());
+        assert!(encode_mig_runlist_promotion(3, &[], &mut out[..4111]).is_err());
+        assert!(out.iter().all(|&x| x == 0xa5));
+    }
 
     #[test]
     fn rpc_header_matches_nv054965rm_layout() {
