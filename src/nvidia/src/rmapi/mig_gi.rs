@@ -34,10 +34,12 @@ pub const fn rpc_traced_control(cmd: u32) -> bool {
     matches!(
         cmd,
         0x2080_0174
+            | 0x2080_017e
             | 0x2080_0a43
             | 0x2080_0a44
             | 0x2080_0a53
             | 0x2080_0a61
+            | 0x2080_0a66
             | 0x2080_0aa3..=0x2080_0aa5
             | 0x2080_0aa8
             | 0xc637_0000..=0xc638_ffff
@@ -50,6 +52,12 @@ pub const MIG_EXPORT_CMD: u32 = 0x2080_0aa8;
 pub const MIG_EXPORT_BYTES: usize = 80;
 /// `NV2080_CTRL_CMD_INTERNAL_FIFO_GET_NUM_CHANNELS`: { runlistId, numChannels }.
 pub const FIFO_NUM_CHANNELS_CMD: u32 = 0x2080_0a61;
+/// `NV2080_CTRL_CMD_GPU_GET_VMMU_SEGMENT_SIZE`: { vmmuSegmentSize u64 }.
+pub const VMMU_SEGMENT_CMD: u32 = 0x2080_017e;
+/// `NV2080_CTRL_CMD_INTERNAL_STATIC_KMIGMGR_GET_SWIZZ_ID_FB_MEM_PAGE_RANGES`: one { lo, hi } u64 segment range per
+/// swizz.
+pub const SWIZZ_RANGES_CMD: u32 = 0x2080_0a66;
+pub const SWIZZ_RANGES_BYTES: usize = MIG_CAP_GIS as usize * 16;
 
 /// `kmigmgrIsEnginePartitionable_IMPL`: GR, COPY, NVDEC, NVENC, NVJPEG and OFA (`gpu_engine_type.h`).
 pub const fn engine_partitionable(rm_engine_type: usize) -> bool {
@@ -102,6 +110,15 @@ impl RunlistPlan {
 
     pub fn bytes(&self) -> u64 {
         2 * u64::from(self.mask.count_ones()) * self.stride
+    }
+
+    /// The whole block at the aligned start of the GI's memory, where stock's GI ctx buf pool puts it. `None` when
+    /// there is nothing to place or it does not fit.
+    pub fn block_in(&self, gi: Extent) -> Option<Extent> {
+        let bytes = self.bytes();
+        let base = gi.base.checked_next_multiple_of(self.align)?;
+        let last = base.checked_add(bytes.checked_sub(1)?)?;
+        (last <= gi.last).then_some(Extent { base, last })
     }
 
     /// Buffer `index` (0 or 1) of `runlist` in the block at `base`: ADDR_FBMEM, write-combined

@@ -328,6 +328,60 @@ fn mig_gi_runlist_buffers_follow_stock_sizes() {
     assert_eq!(gb202.buffer(base, 9, 0).base, base + 2 * 0x1_0000);
 }
 
+// HW-MIG15 (r34): the promoted buffers sat in the kernel pool at 0x17b3ec4000, outside GI swizz 3, and GSP-RM never
+// answered the CI create. Stock carves them from the GI's ctx buf pool, inside the GI's own memory.
+#[test]
+fn mig_gi_runlist_block_is_carved_from_the_gi_extent() {
+    let plan = RunlistPlan::new(0x2_2221, 2048, 0x1b, 2).unwrap();
+    assert_eq!(plan.bytes(), 0xa_0000);
+    let gi = Extent {
+        base: 0x5_e000_0000,
+        last: 0xb_bfff_ffff,
+    };
+    assert_eq!(
+        plan.block_in(gi),
+        Some(Extent {
+            base: 0x5_e000_0000,
+            last: 0x5_e009_ffff,
+        })
+    );
+    // an unaligned start is aligned up, and the block still has to end inside the GI
+    let odd = Extent {
+        base: 0x5_e000_0010,
+        last: 0x5_e00a_00ff,
+    };
+    assert_eq!(plan.block_in(odd).map(|b| b.base), Some(0x5_e000_0100));
+    let short = Extent {
+        last: 0x5_e00a_00fe,
+        ..odd
+    };
+    assert_eq!(plan.block_in(short), None);
+    let pool = Extent {
+        base: 0x17_b0a0_0000,
+        last: 0x17_d09f_ffff,
+    };
+    assert!(plan
+        .block_in(gi)
+        .is_some_and(|b| !overlaps(pool, b.base, plan.bytes())));
+    assert_eq!(
+        RunlistPlan::new(0, 2048, 0x1b, 2).unwrap().block_in(gi),
+        None
+    );
+}
+
+// gpuInitVmmuInfo and kmigmgrLoadStaticInfo_KERNEL: the two controls that give the GI's memory
+// (kmemsysSwizzIdToVmmuSegmentsRange_GH100, also GB202), 15 { lo, hi } segment ranges.
+#[test]
+fn mig_gi_extent_controls_are_stock_and_traced() {
+    use super::mig_gi::{SWIZZ_RANGES_BYTES, SWIZZ_RANGES_CMD, VMMU_SEGMENT_CMD};
+    assert_eq!(
+        (VMMU_SEGMENT_CMD, SWIZZ_RANGES_CMD),
+        (0x2080_017e, 0x2080_0a66)
+    );
+    assert_eq!(SWIZZ_RANGES_BYTES, 240);
+    assert!(rpc_traced_control(VMMU_SEGMENT_CMD) && rpc_traced_control(SWIZZ_RANGES_CMD));
+}
+
 #[test]
 fn mig_partitionable_is_sent_once_per_boot_and_only_on_mig_chips() {
     let regions = [fb(0, MIG3_HEAP_LIMIT, 0)];

@@ -1136,7 +1136,7 @@ mod tests {
         // calls as well as running the actual capability status checks.
         let route = include_str!("../../kernel/gsp_route.rs");
         assert!(
-            route.contains("Some(gpu_minor) = gpus.minor_of(gpu)")
+            route.contains("Some(gpu_minor) = node.gpus.minor_of(gpu)")
                 && route.contains("mig_gi_cap_publish(gpu_minor, n.swizz, 1)")
                 && route.contains("mig_drop_gi_caps(gpu_minor, n.swizz)"),
             "SET publication"
