@@ -657,9 +657,10 @@ pub trait Engine {
     /// SCRUBBING map at the same time.
     fn video_scrub_retire(&mut self, _gpu: u32) {}
 
-    /// Completed seq, or `None` when the read failed, the channel has faulted, or this
-    /// engine has no semaphore. `None` is not seq 0: `scrub_seq_reached(0, seq)` is true
-    /// for a finished fence, so a missing read must not look like completion.
+    /// Completed seq, or `None` when the read failed, the channel has faulted, the
+    /// channel is not active, or this engine has no semaphore. `None` is not seq 0:
+    /// `scrub_seq_reached(0, seq)` is true for a finished fence, so a missing read
+    /// must not look like completion.
     fn video_scrub_sample(&mut self, _gpu: u32) -> Option<u32> {
         None
     }
@@ -940,6 +941,30 @@ pub trait RunlistOwner {
     fn submit_runlist(&self, engine: &mut dyn Engine, gpu: u32, runlist: u32) -> NvStatus;
 }
 
+/// What a teardown does with scrub-on-free. Stock waits in `scrubberDestruct`,
+/// then `scrubberConstruct` runs again on the next scheduling enable.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScrubRelease {
+    /// The client may still be writing. Leave the spans and fail allocs closed.
+    Hold,
+    /// The wait finished and the client stopped. The next boot may arm.
+    Rearm,
+    /// A free was not confirmed scrubbed. Stay on the synchronous path this load.
+    Close,
+}
+
+/// `waited` is the destruct wait, not merely "retire returned". A client that is
+/// still live is a hold even when the wait itself returned.
+pub fn scrub_release(waited: bool, client_stopped: bool) -> ScrubRelease {
+    if !client_stopped {
+        ScrubRelease::Hold
+    } else if waited {
+        ScrubRelease::Rearm
+    } else {
+        ScrubRelease::Close
+    }
+}
+
 /// What [`settle_scrub_fault`] did with a stopped scrubber.
 pub(crate) enum ScrubSettle {
     /// No fault. The caller keeps the current scrub state.
@@ -964,8 +989,33 @@ pub(crate) fn settle_scrub_fault<A: RmAlloc>(
             ScrubSettle::Held
         }
         Some(true) => finish_stopped_scrubber(memory, engine, gpu),
-        None => ScrubSettle::Clear,
+        None => release_held_or_parked(memory, engine, gpu),
     }
+}
+
+/// A failed recovery zero stays held with its spans. The next alloc or free tries
+/// the zero again. Parked spans are zeroed here too, without rebuilding a channel
+/// that is still running.
+#[inline(never)]
+fn release_held_or_parked<A: RmAlloc>(
+    memory: &mut memory::Table<A>,
+    engine: &mut dyn Engine,
+    gpu: u32,
+) -> ScrubSettle {
+    if memory.video_held(gpu) {
+        return finish_stopped_scrubber(memory, engine, gpu);
+    }
+    if !memory.has_parked(gpu) {
+        return ScrubSettle::Clear;
+    }
+    let zeroed = memory.sync_zero_parked(gpu, &mut |base, len| {
+        engine.video_scrub_sync_zero(gpu, base, len) == status::OK
+    });
+    if !zeroed {
+        let _ = memory.hold_video(gpu);
+        return ScrubSettle::Held;
+    }
+    ScrubSettle::Clear
 }
 
 /// CPU-zero every pending span, then bring the copy channel back. A failed zero
@@ -1050,17 +1100,20 @@ fn note_blocked_free<A: RmAlloc>(
         memory.disarm_scrub(gpu);
         return;
     };
-    // Seq 0 is already reached by any small `done`, so collect would drop the span.
-    let seq = engine
-        .video_scrub_sample(gpu)
-        .unwrap_or(0)
-        .wrapping_add(1)
-        .max(1);
+    // `None`: this channel is not running, so the semaphore is not its push.
+    // Park the span. A later sample must not retire it. A live sample is the
+    // old channel still completing pushes; that seq stays reachable, and the
+    // caller must not collect until this hold ends.
+    let live = engine.video_scrub_sample(gpu);
     let mut i = 0;
     while i < n {
         let ext = memory.staged_video_extent(i);
         let len = ext.last.saturating_sub(ext.base).saturating_add(1);
-        if !memory.mark_scrubbing(gpu, ext.base, len, seq) {
+        let noted = match live {
+            Some(done) => memory.mark_scrubbing(gpu, ext.base, len, done.wrapping_add(1).max(1)),
+            None => memory.mark_parked(gpu, ext.base, len),
+        };
+        if !noted {
             memory.disarm_scrub(gpu);
             return;
         }
@@ -1081,12 +1134,15 @@ pub fn scrub_freed_video<A: RmAlloc>(
     if bytes == 0 {
         return;
     }
-    if let Some(done) = engine.video_scrub_sample(gpu) {
-        memory.collect_scrubbed(gpu, done);
-    }
+    // Settle before collect. A free during a hold is recorded at a seq the old
+    // channel can still complete; collecting first drops that span, and the
+    // later recovery zero never sees it.
     if matches!(settle_scrub_fault(memory, engine, gpu), ScrubSettle::Held) {
         note_blocked_free(memory, engine, gpu, offset, bytes, scatter_id);
         return;
+    }
+    if let Some(done) = engine.video_scrub_sample(gpu) {
+        memory.collect_scrubbed(gpu, done);
     }
     let staged = memory.stage_video_extents(offset, bytes, scatter_id);
     let Ok(n) = staged else {
@@ -1110,25 +1166,32 @@ pub fn scrub_freed_video<A: RmAlloc>(
     while i < n {
         let ext = memory.staged_video_extent(i);
         let len = ext.last.saturating_sub(ext.base).saturating_add(1);
-        if engine.video_scrub_active(gpu) {
+        // Closed: the CE must not be submitted, retired, and rebuilt on this free.
+        // A Fallback zero may already have brought that channel up.
+        if engine.video_scrub_active(gpu) && !memory.scrub_closed(gpu) {
             if !release_video_scrub(engine, gpu, ext.base, len, &mut |base, len, seq| {
                 memory.mark_scrubbing(gpu, base, len, seq)
             }) {
                 if engine.video_scrub_sync_zero(gpu, ext.base, len) != status::OK {
-                    let _ = settle_scrub_fault(memory, engine, gpu);
+                    let _ = memory.mark_parked(gpu, ext.base, len);
                     let _ = memory.hold_video(gpu);
                     return;
                 }
                 channel_down = true;
             }
-        } else if memory.scrub_armed(gpu) {
-            // The channel died on an earlier piece of this free. The inactive
-            // submit path is a no-op, so this piece still has to be CPU-zeroed.
-            if engine.video_scrub_sync_zero(gpu, ext.base, len) != status::OK {
-                let _ = memory.hold_video(gpu);
+        } else if memory.scrub_armed(gpu) || memory.scrub_closed(gpu) {
+            // Armed and down: the inactive submit path is a no-op, so this piece
+            // is CPU-zeroed. Closed: same zero, and no channel rebuild. A failed
+            // zero on a closed gpu is not recorded (the gpu is not armed); the
+            // alloc path still zeros that frame.
+            if len != 0 && engine.video_scrub_sync_zero(gpu, ext.base, len) != status::OK {
+                if memory.scrub_armed(gpu) {
+                    let _ = memory.mark_parked(gpu, ext.base, len);
+                    let _ = memory.hold_video(gpu);
+                }
                 return;
             }
-            channel_down = true;
+            channel_down = memory.scrub_armed(gpu);
         } else {
             engine.async_scrub_video_memory(gpu, ext.base, len);
         }

@@ -26,6 +26,7 @@ struct Scripted {
     timeout_on_wait: bool,
     unclean: bool,
     refuse_keep_active: bool,
+    fail_zeros: u32,
 }
 
 impl Scripted {
@@ -43,6 +44,7 @@ impl Scripted {
             timeout_on_wait: false,
             unclean: false,
             refuse_keep_active: false,
+            fail_zeros: 0,
         }
     }
 }
@@ -222,6 +224,10 @@ impl Engine for Scripted {
         true
     }
     fn video_scrub_sync_zero(&mut self, _: u32, offset: u64, bytes: u64) -> NvStatus {
+        if self.fail_zeros > 0 {
+            self.fail_zeros -= 1;
+            return status::INSUFFICIENT_RESOURCES;
+        }
         self.zeros.push((offset, bytes));
         status::OK
     }
@@ -400,4 +406,135 @@ fn free_drops_a_finished_span() {
     engine.sem = 1;
     channel::scrub_freed_video(&mut table, &mut engine, 7, PAGE_64K, PAGE_64K, 0);
     assert_eq!(table.scrub_pending(7), 1);
+}
+
+/// A free during an unclean hold is recorded at `sem + 1`, a seq the old channel
+/// may still reach with a different push. A later free samples that semaphore and
+/// collects the span, so recovery never zeros the frame and re-arm grants it Clean.
+#[test]
+fn rev5_blocked_free_span_dropped_by_old_channel_seq() {
+    let (mut table, mut engine) = armed();
+    channel::scrub_freed_video(&mut table, &mut engine, 7, 0, PAGE_64K, 0);
+    channel::scrub_freed_video(&mut table, &mut engine, 7, PAGE_64K, PAGE_64K, 0);
+    assert_eq!(table.scrub_pending(7), 2);
+    engine.unclean = true;
+    channel::scrub_freed_video(&mut table, &mut engine, 7, 2 * PAGE_64K, PAGE_64K, 0);
+    assert!(table.video_held(7));
+    assert_eq!(table.scrub_pending(7), 3);
+    // The old CE, still running, completes seq 1 and 2: frames 0 and 1 only.
+    engine.sem = 2;
+    channel::scrub_freed_video(&mut table, &mut engine, 7, 3 * PAGE_64K, PAGE_64K, 0);
+    engine.unclean = false;
+    engine.fault = Some(true);
+    let mut block = video_block();
+    let region = VideoRegion {
+        base: 2 * PAGE_64K,
+        last: 3 * PAGE_64K - 1,
+    };
+    let g =
+        gpu::grant_client_video(&mut table, &mut engine, 7, &mut block, &region, false).unwrap();
+    let frame2_zeroed = engine
+        .zeros
+        .iter()
+        .any(|&(b, l)| b <= 2 * PAGE_64K && 2 * PAGE_64K < b + l);
+    if let memory::ScrubGrant::Clean(v) = g {
+        assert_eq!(v.offset, 2 * PAGE_64K);
+        assert!(
+            frame2_zeroed,
+            "frame 2 granted Clean with no zero; zeros={:?}",
+            engine.zeros
+        );
+    }
+}
+
+/// A gpu closed by an earlier boot whose CE came up lazily from a Fallback zero.
+/// Each free must not retire and rebuild the channel.
+#[test]
+fn rev5_closed_but_active_free_does_not_rebuild_the_channel() {
+    let mut table = memory::Table::new();
+    table.disarm_scrub(7);
+    let mut engine = Scripted::live();
+    let g = grant(&mut table, &mut engine).unwrap();
+    assert!(matches!(g, memory::ScrubGrant::Fallback(_)));
+    free_frame(&mut table, &mut engine);
+    free_frame(&mut table, &mut engine);
+    free_frame(&mut table, &mut engine);
+    assert_eq!(
+        engine.rearms, 0,
+        "rearms={} cpu_zeros={:?}",
+        engine.rearms, engine.zeros
+    );
+    assert_eq!(engine.zeros, [(0, PAGE_64K), (0, PAGE_64K), (0, PAGE_64K)]);
+}
+
+/// The channel is already dead, so `sample` is `None`. The free is parked.
+/// A later collect at seq 1 must not drop it. Recovery still zeros the frame.
+#[test]
+fn parked_blocked_free_survives_a_later_collect() {
+    let (mut table, mut engine) = armed();
+    engine.active = false;
+    engine.unclean = true;
+    free_frame(&mut table, &mut engine);
+    assert!(table.has_parked(7));
+    assert_eq!(table.scrub_pending(7), 1);
+    assert!(engine.zeros.is_empty());
+    table.collect_scrubbed(7, 1);
+    assert_eq!(table.scrub_pending(7), 1);
+    engine.unclean = false;
+    engine.fault = Some(true);
+    let grant = grant(&mut table, &mut engine).unwrap();
+    assert!(engine.zeros.contains(&(0, PAGE_64K)));
+    assert!(!table.video_held(7));
+    match grant {
+        memory::ScrubGrant::Clean(video) | memory::ScrubGrant::Fallback(video) => {
+            assert_eq!(video.offset, 0);
+        }
+    }
+}
+
+/// The recovery zero fails once. The span stays, the gpu stays held, and the
+/// next grant zeros it instead of failing closed for the rest of the load.
+#[test]
+fn failed_recovery_zero_retries_on_the_next_grant() {
+    let (mut table, mut engine) = armed();
+    free_frame(&mut table, &mut engine);
+    engine.fault = Some(true);
+    engine.fail_zeros = 1;
+    let err = grant(&mut table, &mut engine).unwrap_err();
+    assert_eq!(err, status::INSUFFICIENT_RESOURCES);
+    assert!(table.video_held(7));
+    assert!(table.scrub_pending(7) >= 1);
+    assert!(engine.zeros.is_empty());
+    let grant = grant(&mut table, &mut engine).unwrap();
+    assert!(engine.zeros.contains(&(0, PAGE_64K)));
+    assert!(!table.video_held(7));
+    match grant {
+        memory::ScrubGrant::Clean(video) | memory::ScrubGrant::Fallback(video) => {
+            assert_eq!(video.offset, 0);
+        }
+    }
+}
+
+/// A destruct whose wait finished can arm again. A client that is still live
+/// is a hold. A wait that failed, with the client stopped, stays closed.
+#[test]
+fn waited_teardown_stays_rearmable() {
+    use channel::ScrubRelease::{Close, Hold, Rearm};
+    assert_eq!(channel::scrub_release(true, true), Rearm);
+    assert_eq!(channel::scrub_release(false, true), Close);
+    assert_eq!(channel::scrub_release(true, false), Hold);
+    assert_eq!(channel::scrub_release(false, false), Hold);
+}
+
+/// Dropping the channel clears its spans and does not close the gpu.
+#[test]
+fn drop_scrub_channel_can_arm_again() {
+    let mut table: memory::Table = memory::Table::new();
+    assert!(table.arm_scrub(7));
+    assert!(table.mark_scrubbing(7, 0, PAGE_64K, 1));
+    table.drop_scrub_channel(7);
+    assert!(!table.scrub_closed(7));
+    assert!(!table.scrub_armed(7));
+    assert_eq!(table.scrub_pending(7), 0);
+    assert!(table.arm_scrub(7));
 }

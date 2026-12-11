@@ -526,6 +526,11 @@ fn sort_extents_by_base(extents: &mut [Extent]) {
     }
 }
 
+/// A parked span always occupies. A live one occupies until `hide` reaches its seq.
+fn span_occupies(span: &ScrubSpan, hide: Option<u32>) -> bool {
+    span.parked || !span_hidden(hide, span.seq)
+}
+
 fn span_hidden(hide: Option<u32>, seq: u32) -> bool {
     match hide {
         Some(done) => scrub_seq_reached(done, seq),
@@ -1245,6 +1250,9 @@ struct ScrubSpan {
     base: u64,
     last: u64,
     seq: u32,
+    /// Not a copy-engine push. [`Table::collect_scrubbed`] must not retire it:
+    /// the semaphore that would match `seq` belongs to a channel that is already dead.
+    parked: bool,
 }
 
 /// A video grant. `Clean` is a run whose frames are already scrubbed: the caller must not
@@ -3244,10 +3252,10 @@ impl<A: RmAlloc> Table<A> {
         self.scrub_gpus.iter().any(|id| *id == gpu)
     }
 
-    /// Drops `gpu` from the armed set and clears its SCRUBBING spans. The next alloc
-    /// takes the synchronous zero path. The gpu stays closed even when it was not
-    /// armed: a later boot must not grant frames freed in that window as Clean.
-    pub fn disarm_scrub(&mut self, gpu: u32) {
+    /// Drops `gpu` from the armed set and clears its SCRUBBING spans. Does not close
+    /// it: the next boot may arm again. Stock does this after `scrubberDestruct`
+    /// waits out pending work, then constructs the scrubber on the next load.
+    pub fn drop_scrub_channel(&mut self, gpu: u32) {
         let mut i = 0;
         while i < self.scrub_spans.len() {
             let drop = self.scrub_spans[i].is_some_and(|span| span.gpu == gpu);
@@ -3257,6 +3265,13 @@ impl<A: RmAlloc> Table<A> {
             i += 1;
         }
         Self::without_gpu(&mut self.scrub_gpus, gpu);
+    }
+
+    /// Drops `gpu` from the armed set and clears its SCRUBBING spans. The next alloc
+    /// takes the synchronous zero path. The gpu stays closed even when it was not
+    /// armed: a later boot must not grant frames freed in that window as Clean.
+    pub fn disarm_scrub(&mut self, gpu: u32) {
+        self.drop_scrub_channel(gpu);
         self.note_scrub_closed(gpu);
     }
 
@@ -3317,9 +3332,25 @@ impl<A: RmAlloc> Table<A> {
     /// Sync-zero every pending span of `gpu`, then drop the ones `zero` accepted.
     /// False: a span is still there. The caller must not treat those frames as clean.
     pub fn sync_zero_pending(&mut self, gpu: u32, zero: &mut dyn FnMut(u64, u64) -> bool) -> bool {
+        self.zero_spans(gpu, false, zero)
+    }
+
+    /// Sync-zero spans parked while the copy channel was not the one sampling.
+    /// A live scrub push is left alone. False: a parked span is still there.
+    pub fn sync_zero_parked(&mut self, gpu: u32, zero: &mut dyn FnMut(u64, u64) -> bool) -> bool {
+        self.zero_spans(gpu, true, zero)
+    }
+
+    fn zero_spans(
+        &mut self,
+        gpu: u32,
+        parked_only: bool,
+        zero: &mut dyn FnMut(u64, u64) -> bool,
+    ) -> bool {
         let mut i = 0;
         while i < self.scrub_spans.len() {
-            let copied = self.scrub_spans[i].filter(|span| span.gpu == gpu);
+            let copied =
+                self.scrub_spans[i].filter(|span| span.gpu == gpu && (!parked_only || span.parked));
             if let Some(span) = copied {
                 let len = span.last.saturating_sub(span.base).saturating_add(1);
                 if len == 0 || !zero(span.base, len) {
@@ -3337,6 +3368,17 @@ impl<A: RmAlloc> Table<A> {
     /// Adjacent spans with the same gpu and seq are coalesced.
     /// Nothing is dropped to make room: a full table returns false.
     pub fn mark_scrubbing(&mut self, gpu: u32, base: u64, len: u64, seq: u32) -> bool {
+        self.mark_span(gpu, base, len, seq, false)
+    }
+
+    /// Records a free the live semaphore must not retire. Recovery zeros it.
+    /// Seq 0 is already reached by any completed `done`, so the span stays only
+    /// because [`Self::collect_scrubbed`] skips `parked`.
+    pub fn mark_parked(&mut self, gpu: u32, base: u64, len: u64) -> bool {
+        self.mark_span(gpu, base, len, 0, true)
+    }
+
+    fn mark_span(&mut self, gpu: u32, base: u64, len: u64, seq: u32, parked: bool) -> bool {
         if !self.scrub_armed(gpu) || len == 0 {
             return false;
         }
@@ -3346,7 +3388,8 @@ impl<A: RmAlloc> Table<A> {
         let mut i = 0;
         while i < self.scrub_spans.len() {
             if let Some(span) = self.scrub_spans[i].as_mut() {
-                if span.gpu == gpu && span.seq == seq {
+                let same = span.gpu == gpu && span.parked == parked && (parked || span.seq == seq);
+                if same {
                     let touches =
                         base <= span.last.saturating_add(1) && span.base <= last.saturating_add(1);
                     if touches {
@@ -3368,6 +3411,7 @@ impl<A: RmAlloc> Table<A> {
                 base,
                 last,
                 seq,
+                parked,
             })
             .is_some()
     }
@@ -3489,8 +3533,9 @@ impl<A: RmAlloc> Table<A> {
     fn collect_finished(&mut self, gpu: u32, done: u32) {
         let mut i = 0;
         while i < self.scrub_spans.len() {
-            let drop = self.scrub_spans[i]
-                .is_some_and(|span| span.gpu == gpu && scrub_seq_reached(done, span.seq));
+            let drop = self.scrub_spans[i].is_some_and(|span| {
+                span.gpu == gpu && !span.parked && scrub_seq_reached(done, span.seq)
+            });
             if drop {
                 self.scrub_spans.clear_slot(i);
             }
@@ -3512,13 +3557,20 @@ impl<A: RmAlloc> Table<A> {
             .count()
     }
 
+    pub fn has_parked(&self, gpu: u32) -> bool {
+        self.scrub_spans
+            .iter()
+            .flatten()
+            .any(|span| span.gpu == gpu && span.parked)
+    }
+
     /// A SCRUBBING span the current hide has not reached. That span can be why a
     /// contiguous place failed.
     fn visible_span(&self, gpu: u32) -> bool {
         self.scrub_spans
             .iter()
             .flatten()
-            .any(|span| span.gpu == gpu && !span_hidden(self.scrub_hide, span.seq))
+            .any(|span| span.gpu == gpu && span_occupies(span, self.scrub_hide))
     }
 
     /// Earliest pending seq such that treating every span that seq has reached as free
@@ -3551,7 +3603,7 @@ impl<A: RmAlloc> Table<A> {
     fn next_pending_seq(&self, gpu: u32, after: Option<u32>) -> Option<u32> {
         let mut best: Option<u32> = None;
         for span in self.scrub_spans.iter().flatten() {
-            if span.gpu != gpu {
+            if span.gpu != gpu || span.parked {
                 continue;
             }
             if after.is_some_and(|done| scrub_seq_reached(done, span.seq)) {
@@ -3599,7 +3651,7 @@ impl<A: RmAlloc> Table<A> {
         let hide = self.scrub_hide;
         let mut visible = false;
         for span in self.scrub_spans.iter().flatten() {
-            if span.gpu == gpu && !span_hidden(hide, span.seq) {
+            if span.gpu == gpu && span_occupies(span, hide) {
                 visible = true;
                 break;
             }
@@ -3623,7 +3675,7 @@ impl<A: RmAlloc> Table<A> {
         while i < slots {
             let copied = self.scrub_spans[i];
             if let Some(span) = copied {
-                if span.gpu == gpu && !span_hidden(hide, span.seq) {
+                if span.gpu == gpu && span_occupies(&span, hide) {
                     let ext = Extent {
                         base: span.base,
                         last: span.last,

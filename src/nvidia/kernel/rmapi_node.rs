@@ -244,6 +244,41 @@ pub(crate) unsafe fn ga10x_disarm_scrub(gpu_id: u32) {
     }
 }
 
+/// The caller holds the RM API node's lock. Drops the channel without closing the gpu,
+/// so the next boot can arm. Same null check as [`ga10x_disarm_scrub`].
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn ga10x_drop_scrub_channel(gpu_id: u32) {
+    unsafe {
+        let node_ptr = RMAPI_NODE_PTR;
+        if node_ptr.is_null() {
+            return;
+        }
+        (*node_ptr).classes.memory.drop_scrub_channel(gpu_id);
+    }
+}
+
+/// The caller holds the RM API node's lock. `parked_only` zeros frees the dead channel
+/// must not retire. `true` when every selected span was zeroed or there was nothing to zero.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn ga10x_zero_pending(
+    gpu_id: u32,
+    parked_only: bool,
+    zero: &mut dyn FnMut(u64, u64) -> bool,
+) -> bool {
+    unsafe {
+        let node_ptr = RMAPI_NODE_PTR;
+        if node_ptr.is_null() {
+            return true;
+        }
+        let memory = &mut (*node_ptr).classes.memory;
+        if parked_only {
+            memory.sync_zero_parked(gpu_id, zero)
+        } else {
+            memory.sync_zero_pending(gpu_id, zero)
+        }
+    }
+}
+
 /// The caller holds the RM API node's lock. False when the node is missing or the hold list is full.
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn ga10x_hold_video(gpu_id: u32) -> bool {
@@ -1459,7 +1494,9 @@ pub(crate) unsafe fn on_gsp_client_free(client: u32) {
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn on_gsp_gpu_teardown(gpu_id: u32) {
     unsafe {
-        ga10x_disarm_scrub(gpu_id);
+        if ga10x_scrub_armed(gpu_id) {
+            ga10x_disarm_scrub(gpu_id);
+        }
         let ptr = RMAPI_NODE_PTR;
         if !ptr.is_null() {
             (&mut *ptr).gpu_nice.remove_gpu(gpu_id);
@@ -3373,7 +3410,11 @@ pub unsafe extern "C" fn nv_rs_rmapi_gpu_remove(
         #[cfg(not(nv_rs_edu_guest))]
         {
             let _ = crate::ga10x::end(gpu_id, true);
-            ga10x_disarm_scrub(gpu_id);
+            // A waited teardown already dropped the channel without closing. Closing
+            // again would leave scrub-on-free off for the rest of this load.
+            if ga10x_scrub_armed(gpu_id) {
+                ga10x_disarm_scrub(gpu_id);
+            }
             // A later GPU at this BDF must not inherit a hold. While DMA is
             // quarantined the CE may still write, so the hold stays.
             if !crate::ga10x::dma_quarantined(gpu_id) {

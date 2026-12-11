@@ -2035,16 +2035,8 @@ impl Ga10xGpu {
             self.rusd_linked = false;
         }
         crate::ga10x_events::stop(self, true);
-        let clean = crate::ga10x_scrub::teardown(self);
-        let gpu_id = self.gpu_id;
-        unsafe {
-            if !clean {
-                let _ = crate::rmapi_node::ga10x_hold_video(gpu_id);
-            }
-            if clean || !crate::ga10x_scrub::unclean(self) {
-                crate::rmapi_node::ga10x_disarm_scrub(gpu_id);
-            }
-        }
+        let down = crate::ga10x_scrub::teardown(self);
+        self.apply_scrub_release(down);
         crate::ga10x_objects::release_all(self);
         for i in [3usize, 4, 5, 6, 10, 11] {
             let (pa, sz) = (self.gr_global_pa[i], self.gr_global_size[i]);
@@ -2092,6 +2084,50 @@ impl Ga10xGpu {
         ga10x_gsp::free(self.scratch);
         self.scratch = ptr::null_mut();
         (dma_leaked, pending_hbm_baseline)
+    }
+
+    /// Stock `scrubberDestruct` waits, then the next scheduling enable constructs again.
+    /// A wait that finished drops the channel without closing. A wait that did not
+    /// finishes the pending frees on the CPU and stays on the synchronous path.
+    #[inline(never)]
+    fn apply_scrub_release(&mut self, down: crate::ga10x_scrub::ScrubDown) {
+        let gpu_id = self.gpu_id;
+        let release = nv_rs_core::rmapi::channel::scrub_release(down.waited, down.client_stopped);
+        unsafe {
+            match release {
+                nv_rs_core::rmapi::channel::ScrubRelease::Hold => {
+                    let _ = crate::rmapi_node::ga10x_hold_video(gpu_id);
+                }
+                nv_rs_core::rmapi::channel::ScrubRelease::Rearm => {
+                    // Submitted work finished. A free parked on the dead channel did not.
+                    let parked = crate::rmapi_node::ga10x_zero_pending(
+                        gpu_id,
+                        true,
+                        &mut |base, len| {
+                            crate::ga10x_scrub::sync_zero_vram(self, base, len).is_ok()
+                        },
+                    );
+                    if parked {
+                        crate::rmapi_node::ga10x_drop_scrub_channel(gpu_id);
+                    } else {
+                        let _ = crate::rmapi_node::ga10x_hold_video(gpu_id);
+                    }
+                }
+                nv_rs_core::rmapi::channel::ScrubRelease::Close => {
+                    let zeroed = crate::rmapi_node::ga10x_zero_pending(
+                        gpu_id,
+                        false,
+                        &mut |base, len| {
+                            crate::ga10x_scrub::sync_zero_vram(self, base, len).is_ok()
+                        },
+                    );
+                    crate::rmapi_node::ga10x_disarm_scrub(gpu_id);
+                    if !zeroed {
+                        let _ = crate::rmapi_node::ga10x_hold_video(gpu_id);
+                    }
+                }
+            }
+        }
     }
 
     #[inline(never)]

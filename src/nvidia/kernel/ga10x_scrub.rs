@@ -555,9 +555,14 @@ pub(crate) fn is_fresh(g: &Ga10xGpu) -> bool {
     g.scrub.state == STATE_UNINIT && !g.scrub.client_live
 }
 
-/// Drains the GSP queue, then reads the semaphore. An RC already in the queue is `None`.
+/// Drains the GSP queue, then reads the semaphore. `None` when the channel is not
+/// active, an RC is already in the queue, or the read fails. The init self-test
+/// waits through [`read_sem`] before the state is published; this does not.
 pub(crate) fn sample(g: &mut Ga10xGpu) -> Option<u32> {
     let _ = g.drain_gsp_msgq();
+    if !is_active(g) {
+        return None;
+    }
     read_sem(g)
 }
 
@@ -732,18 +737,29 @@ pub(crate) fn rearm(g: &mut Ga10xGpu) -> bool {
     activate(g)
 }
 
+/// Result of [`teardown`]. `waited` is the destruct wait. `client_stopped` is retire.
+pub(crate) struct ScrubDown {
+    pub client_stopped: bool,
+    pub waited: bool,
+}
+
 /// Tears down the CE scrubber channel and frees its GSP-RM client, VA space, VRAM, and DMA pages.
-/// `true` when the client is stopped.
+/// Stock `scrubberDestruct` waits out pending work, then the next load constructs again.
+/// A failed wait still retires. The caller closes only when that wait did not finish.
 #[inline(never)]
-pub(crate) fn teardown(g: &mut Ga10xGpu) -> bool {
-    // Stock `scrubberDestruct` waits out pending work before it stops the channel.
-    // A wait that fails still retires. The caller leaves an armed gpu closed.
+pub(crate) fn teardown(g: &mut Ga10xGpu) -> ScrubDown {
+    let mut waited = true;
     if g.scrub.state == STATE_ACTIVE && g.scrub.ring.live && g.scrub.last_submit != 0 {
-        let _ = wait_seq(g, g.scrub.last_submit, SCRUB_TIMEOUT_US);
+        waited = wait_seq(g, g.scrub.last_submit, SCRUB_TIMEOUT_US).is_ok();
     }
-    if g.scrub.state != STATE_UNINIT || g.scrub.client_live || g.scrub.ring.live {
+    let client_stopped = if g.scrub.state != STATE_UNINIT || g.scrub.client_live || g.scrub.ring.live
+    {
         retire(g)
     } else {
         true
+    };
+    ScrubDown {
+        client_stopped,
+        waited,
     }
 }
