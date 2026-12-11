@@ -2072,6 +2072,35 @@ static mut MANAGED_RANGES: KernelVec<ManagedRange> = KernelVec::new();
 static TLB_FLUSH_PENDING: core::sync::atomic::AtomicBool =
     core::sync::atomic::AtomicBool::new(false);
 
+/// How many times [`nv_rs_uvm_drain_deferred_frees`] tells the deferred worker to come back
+/// while a managed flush stays unconfirmed. The worker waits 100 ms between those
+/// (`nv_rs_uvm_queue_backing_reclaim`). After 32 asks (~3.2 s) the next call returns false
+/// and the worker stops. The pages stay pending until a later drain confirms the flush.
+const MANAGED_FLUSH_WORKER_TRIES: u32 = 32;
+static MANAGED_FLUSH_TRIES_LEFT: core::sync::atomic::AtomicU32 =
+    core::sync::atomic::AtomicU32::new(MANAGED_FLUSH_WORKER_TRIES);
+
+fn arm_managed_flush_worker() {
+    MANAGED_FLUSH_TRIES_LEFT.store(
+        MANAGED_FLUSH_WORKER_TRIES,
+        core::sync::atomic::Ordering::Release,
+    );
+}
+
+/// True when the worker should come back for an unconfirmed managed flush that still has a try left.
+fn managed_flush_worker_retry() -> bool {
+    if !TLB_FLUSH_PENDING.load(core::sync::atomic::Ordering::Acquire) {
+        arm_managed_flush_worker();
+        return false;
+    }
+    let left = MANAGED_FLUSH_TRIES_LEFT.load(core::sync::atomic::Ordering::Acquire);
+    if left == 0 {
+        return false;
+    }
+    MANAGED_FLUSH_TRIES_LEFT.store(left - 1, core::sync::atomic::Ordering::Release);
+    true
+}
+
 fn free_managed_backing_pages(pages: usize, ptr_array: *mut *mut c_void) {
     if !ptr_array.is_null() {
         for i in 0..pages {
@@ -2162,6 +2191,7 @@ fn free_managed_range_slot(slot: &mut ManagedRange, rmapi_lock_held: bool) {
         slot.pending_free = true;
         slot.owner = 0;
         slot.base = 0;
+        arm_managed_flush_worker();
         unsafe { nv_rs_uvm_schedule_deferred_drain() };
     }
 }
@@ -2665,8 +2695,9 @@ unsafe fn release_file(file: *mut UvmFile) {
     }
 }
 
-/// Drains deferred GPU TLB flushes and page frees. Returns whether page tree
-/// removal still needs to be retried.
+/// Drains deferred GPU TLB flushes and page frees. True when the deferred worker should run
+/// again: a page-tree removal is still pending, or a managed flush is unconfirmed and the worker
+/// has not used its [`MANAGED_FLUSH_WORKER_TRIES`] reschedules.
 ///
 /// # Safety
 /// Caller holds `nv_rs_rmapi_node_lock` followed by `nv_rs_uvm_lock`.
@@ -2675,10 +2706,13 @@ pub unsafe extern "C" fn nv_rs_uvm_drain_deferred_frees() -> bool {
     unsafe {
         with_rmapi_lock(|| {
             drain_deferred_tlb_and_frees(true);
+            // Tree removal has to run on this pass even when the flush asks for another one.
+            let flush_retry = managed_flush_worker_retry();
             let trees = &mut *ptr::addr_of_mut!(PAGE_TREES);
             let pools = &mut *ptr::addr_of_mut!(SEM_POOLS);
             let cursor = &mut *ptr::addr_of_mut!(PENDING_TREE_RETRY_CURSOR);
             retry_pending_tree_removals(trees.as_mut_slice(), pools, cursor, retry_tree_removal)
+                || flush_retry
         })
     }
 }
@@ -3855,24 +3889,75 @@ mod tests {
         let range = ManagedRange { active: true, pending_free: false, owner: 1, base: 0x2_0000_0000, pages: 1, cpu_pages };
         let slot = ranges.push(range).unwrap();
 
-        // The FB flush or TLB invalidate timed out: the GPU may still reach the page.
+        // Release flush times out. The worker's first flush does too, and asks to be run again.
         TLB_FLUSH_OK.with(|ok| ok.set(false));
         free_managed_range_slot(&mut ranges.as_mut_slice()[slot], true);
-        drain_deferred_tlb_and_frees(true);
+        assert!(unsafe { nv_rs_uvm_drain_deferred_frees() });
         let kept = ranges.as_slice()[slot];
         assert!(kept.pending_free && kept.cpu_pages == cpu_pages);
         assert!(TLB_FLUSH_PENDING.load(core::sync::atomic::Ordering::Acquire));
 
+        // A confirmed flush frees the page and tells the worker to stop.
         TLB_FLUSH_OK.with(|ok| ok.set(true));
-        drain_deferred_tlb_and_frees(true);
+        assert!(!unsafe { nv_rs_uvm_drain_deferred_frees() });
         let freed = ranges.as_slice()[slot];
         assert!(!freed.pending_free && freed.cpu_pages.is_null());
         assert!(!TLB_FLUSH_PENDING.load(core::sync::atomic::Ordering::Acquire));
+        assert_eq!(
+            MANAGED_FLUSH_TRIES_LEFT.load(core::sync::atomic::Ordering::Acquire),
+            MANAGED_FLUSH_WORKER_TRIES
+        );
         assert_eq!(TLB_FLUSHES.with(|flushes| flushes.take()), [(3, true); 3]);
+
+        // A flush that keeps failing stops the worker after the bound. The page stays.
+        TLB_FLUSH_OK.with(|ok| ok.set(false));
+        let (stuck, stuck_pages) = push_managed_page(ranges, 1, 0x2_0000_1000);
+        free_managed_range_slot(&mut ranges.as_mut_slice()[stuck], true);
+        for _ in 0..MANAGED_FLUSH_WORKER_TRIES {
+            assert!(unsafe { nv_rs_uvm_drain_deferred_frees() });
+        }
+        assert!(!unsafe { nv_rs_uvm_drain_deferred_frees() });
+        assert!(!unsafe { nv_rs_uvm_drain_deferred_frees() });
+        let held = ranges.as_slice()[stuck];
+        assert!(held.pending_free && held.cpu_pages == stuck_pages);
+        assert!(TLB_FLUSH_PENDING.load(core::sync::atomic::Ordering::Acquire));
+
+        // A later free arms the worker again. A confirmed flush then frees what was held.
+        let (again, again_pages) = push_managed_page(ranges, 1, 0x2_0000_2000);
+        free_managed_range_slot(&mut ranges.as_mut_slice()[again], true);
+        assert!(unsafe { nv_rs_uvm_drain_deferred_frees() });
+        assert!(ranges.as_slice()[stuck].cpu_pages == stuck_pages);
+        assert!(ranges.as_slice()[again].cpu_pages == again_pages);
+        TLB_FLUSH_OK.with(|ok| ok.set(true));
+        assert!(!unsafe { nv_rs_uvm_drain_deferred_frees() });
+        assert!(ranges.as_slice()[stuck].cpu_pages.is_null());
+        assert!(ranges.as_slice()[again].cpu_pages.is_null());
+        assert!(!TLB_FLUSH_PENDING.load(core::sync::atomic::Ordering::Acquire));
 
         ranges.clear_and_free();
         let mut pools = SemaphorePoolTable::new();
         trees.as_mut_slice()[0].destroy(&mut pools);
         trees.clear_and_free();
+    }
+
+    fn push_managed_page(
+        ranges: &mut KernelVec<ManagedRange>,
+        owner: usize,
+        base: u64,
+    ) -> (usize, *mut *mut c_void) {
+        let cpu_pages =
+            unsafe { nv_rs_uvm_kvzalloc(mem::size_of::<*mut c_void>()) }.cast::<*mut c_void>();
+        let (mut phys, mut cpu) = (0, ptr::null_mut());
+        assert_eq!(unsafe { nv_rs_uvm_alloc_pt_page(&mut phys, &mut cpu) }, 0);
+        unsafe { cpu_pages.write(cpu) };
+        let range = ManagedRange {
+            active: true,
+            pending_free: false,
+            owner,
+            base,
+            pages: 1,
+            cpu_pages,
+        };
+        (ranges.push(range).unwrap(), cpu_pages)
     }
 }
