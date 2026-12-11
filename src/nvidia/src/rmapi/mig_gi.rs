@@ -60,17 +60,17 @@ pub const SWIZZ_RANGES_CMD: u32 = 0x2080_0a66;
 pub const SWIZZ_RANGES_BYTES: usize = MIG_CAP_GIS as usize * 16;
 
 /// `kmigmgrAllocGPUInstanceHandles_IMPL` (kernel_mig_manager.c:742-779): for each GI CPU-RM allocates its own client,
-/// device and subdevice, an `AMPERE_SMC_PARTITION_REF` to the GI and an `NV50_THIRD_PARTY_P2P`, and keeps them for the
-/// GI's life. Handles under the GI's client:
+/// device and subdevice and an `AMPERE_SMC_PARTITION_REF` to the GI, and keeps them for the GI's life. Its
+/// `NV50_THIRD_PARTY_P2P` is a CPU-RM-only object (no `RS_FLAGS_ALLOC_RPC_TO_*`), so it is not sent. Handles under
+/// the GI's client:
 pub const GI_DEVICE: u32 = 0xcaf1_0000;
 pub const GI_SUBDEVICE: u32 = 0xcaf1_0001;
 pub const GI_SUBSCRIPTION: u32 = 0xcaf1_0002;
-pub const GI_P2P: u32 = 0xcaf1_0003;
-pub const GI_HANDLE_ALLOCS: usize = 5;
+pub const GI_HANDLE_ALLOCS: usize = 4;
 /// The largest parameters: the client's, sent as the golden client is.
 pub const GI_HANDLE_PARAM_BYTES: usize = 120;
 
-/// One alloc of [`gi_handle_alloc`]. `required`: stock fails the GI create when it fails (the P2P object only warns).
+/// One alloc of [`gi_handle_alloc`]. Stock fails the GI create when any of them fails.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct GiAlloc {
     pub client: u32,
@@ -78,7 +78,6 @@ pub struct GiAlloc {
     pub object: u32,
     pub class: u32,
     pub len: usize,
-    pub required: bool,
 }
 
 /// The GI's client, one per swizzId.
@@ -98,7 +97,6 @@ pub fn gi_handle_alloc(swizz: u32, step: usize, p: &mut [u8]) -> Option<GiAlloc>
         1 => (c, GI_DEVICE, 0x80, 0x38),
         2 => (GI_DEVICE, GI_SUBDEVICE, 0x2080, 4),
         3 => (GI_SUBDEVICE, GI_SUBSCRIPTION, 0xc637, 16),
-        4 => (GI_SUBDEVICE, GI_P2P, 0x503c, 4),
         _ => return None,
     };
     let p = p.get_mut(..len)?;
@@ -113,8 +111,6 @@ pub fn gi_handle_alloc(swizz: u32, step: usize, p: &mut [u8]) -> Option<GiAlloc>
         1 => idx::put_u32(p, 4, c),
         // capDescriptor 0, swizzId
         3 => idx::put_u32(p, 8, swizz),
-        // NV503C_ALLOC_PARAMETERS_FLAGS_TYPE_BAR1
-        4 => idx::put_u32(p, 0, 1),
         _ => {}
     }
     Some(GiAlloc {
@@ -123,7 +119,6 @@ pub fn gi_handle_alloc(swizz: u32, step: usize, p: &mut [u8]) -> Option<GiAlloc>
         object,
         class,
         len,
-        required: step != 4,
     })
 }
 

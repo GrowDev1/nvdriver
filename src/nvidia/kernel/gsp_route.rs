@@ -1193,7 +1193,7 @@ fn mig_gi_handles_alloc(g: &mut Ga10xGpu, swizz: u32) {
             return;
         }
         *mig_gi_handles() |= 1 << swizz;
-        if st != 0 && a.required {
+        if st != 0 {
             mig_gi_handles_free(g, swizz);
             return;
         }

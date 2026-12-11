@@ -3823,27 +3823,46 @@ impl Ga10xGsp {
         }
     }
 
-    /// `_kgspLogXid119` on the first timeout in a row: `kflcnCoreDumpNondestructive` level 2 (RISC-V PC, then the
-    /// trace ring, `TRACE_RDIDX` restored) and the LibOS log tails, to show where GSP-RM is blocked.
+    /// `_kgspLogXid119` on the first timeout in a row: `kflcnCoreDumpNondestructive` level 2 (core registers, then
+    /// the trace ring, `TRACE_RDIDX` restored) and the LibOS log tails, to show where GSP-RM is blocked.
     #[inline(never)]
     fn dump_core(&self) {
         if !self.tu_falcons() {
             let rv = GSP + RV;
+            let c = fw::RISCV_CORE_DUMP_REGS.map(|o| u64::from(self.rd(rv + o)));
+            self.error(b"  riscv pc, cpuctl, irqmask, irqdest\0", c[3], c[0], c[1], c[2]);
+            self.error(
+                b"  riscv irqdeleg, priv err stat, info, hub err stat\0",
+                c[4],
+                c[5],
+                c[6],
+                c[9],
+            );
             let (r, w, ctl) = (self.rd(rv + 0x404), self.rd(rv + 0x408), self.rd(rv + 0x400));
             self.error(
-                b"  riscv pc, trace rdidx, wtidx, ctl\0",
-                u64::from(self.rd(rv + 0x3ec)),
+                b"  riscv priv err addr, trace rdidx, wtidx, ctl\0",
+                c[7] << 32 | c[8],
                 u64::from(r),
                 u64::from(w),
                 u64::from(ctl),
             );
-            if let Some(entries) = fw::riscv_tracepc_rdidx(r, w, ctl) {
-                for (n, idx) in entries.enumerate() {
-                    self.wr(rv + 0x404, idx);
-                    let pc = u64::from(self.rd(rv + 0x410)) << 32 | u64::from(self.rd(rv + 0x40c));
-                    self.error(b"  riscv trace (n, pc)\0", n as u64, pc, 0, 0);
+            match fw::riscv_tracepc_rdidx(r, w, ctl) {
+                Some(entries) => {
+                    for (n, idx) in entries.enumerate() {
+                        self.wr(rv + 0x404, idx);
+                        let pc = u64::from(self.rd(rv + 0x410)) << 32 | u64::from(self.rd(rv + 0x40c));
+                        self.error(b"  riscv trace (n, pc)\0", n as u64, pc, 0, 0);
+                    }
+                    self.wr(rv + 0x404, r & 0xff);
                 }
-                self.wr(rv + 0x404, r & 0xff);
+                // gb202 publishes no TRACE_* registers; they read back as a PRI error
+                None => self.error(
+                    b"  riscv trace blocked, skipped (rdidx, wtidx)\0",
+                    u64::from(r),
+                    u64::from(w),
+                    0,
+                    0,
+                ),
             }
         }
         self.dump_libos_logs();

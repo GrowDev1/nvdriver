@@ -383,24 +383,25 @@ fn mig_gi_extent_controls_are_stock_and_traced() {
 }
 
 // kmigmgrAllocGPUInstanceHandles_IMPL (kernel_mig_manager.c:742-779): rmapiutilAllocClientAndDeviceHandles
-// (rmapi_utils.c:42-117), the AMPERE_SMC_PARTITION_REF with the swizzId under that subdevice, then
-// _kmigmgrAllocThirdPartyP2PObject (:698-731, BAR1 type off coherent systems, a failure only warns)
+// (rmapi_utils.c:42-117), then the AMPERE_SMC_PARTITION_REF with the swizzId under that subdevice. The
+// _kmigmgrAllocThirdPartyP2PObject that follows (:698-736) never reaches GSP-RM: NV50_THIRD_PARTY_P2P has no
+// RS_FLAGS_ALLOC_RPC_TO_* (resource_list.h:757-766, AMPERE_SMC_PARTITION_REF has RPC_TO_ALL) and
+// thirdpartyp2pConstruct sends no RPC, so GSP-RM answers a 0x503c alloc with NV_ERR_INVALID_CLASS (0x22, r59)
 #[test]
-fn mig_gi_handles_are_the_stock_client_subscription_and_p2p() {
+fn mig_gi_handles_are_the_stock_client_and_subscription_sent_to_gsp() {
     use super::mig_gi::{
         gi_handle_alloc, gi_handle_client, GiAlloc, GI_DEVICE, GI_HANDLE_ALLOCS,
-        GI_HANDLE_PARAM_BYTES, GI_P2P, GI_SUBDEVICE, GI_SUBSCRIPTION,
+        GI_HANDLE_PARAM_BYTES, GI_SUBDEVICE, GI_SUBSCRIPTION,
     };
     let c = gi_handle_client(3).unwrap();
     let want = [
-        (0, c, 0u32, 120usize, true),
-        (c, GI_DEVICE, 0x80, 0x38, true),
-        (GI_DEVICE, GI_SUBDEVICE, 0x2080, 4, true),
-        (GI_SUBDEVICE, GI_SUBSCRIPTION, 0xc637, 16, true),
-        (GI_SUBDEVICE, GI_P2P, 0x503c, 4, false),
+        (0, c, 0u32, 120usize),
+        (c, GI_DEVICE, 0x80, 0x38),
+        (GI_DEVICE, GI_SUBDEVICE, 0x2080, 4),
+        (GI_SUBDEVICE, GI_SUBSCRIPTION, 0xc637, 16),
     ];
     assert_eq!(GI_HANDLE_ALLOCS, want.len());
-    for (step, &(parent, object, class, len, required)) in want.iter().enumerate() {
+    for (step, &(parent, object, class, len)) in want.iter().enumerate() {
         let mut p = [0xa5u8; GI_HANDLE_PARAM_BYTES];
         let a = gi_handle_alloc(3, step, &mut p).unwrap();
         let alloc = GiAlloc {
@@ -409,7 +410,6 @@ fn mig_gi_handles_are_the_stock_client_subscription_and_p2p() {
             object,
             class,
             len,
-            required,
         };
         assert_eq!(a, alloc, "step {step}");
         let set: &[(usize, u32)] = match step {
@@ -419,8 +419,6 @@ fn mig_gi_handles_are_the_stock_client_subscription_and_p2p() {
             1 => &[(4, c)],
             // NVC637_ALLOCATION_PARAMETERS: capDescriptor 0 (kernel), swizzId
             3 => &[(8, 3)],
-            // NV503C_ALLOC_PARAMETERS_FLAGS_TYPE_BAR1
-            4 => &[(0, 1)],
             _ => &[],
         };
         let mut words = vec![0u32; len / 4];
@@ -430,10 +428,12 @@ fn mig_gi_handles_are_the_stock_client_subscription_and_p2p() {
         let got: Vec<u32> = (0..len / 4).map(|i| idx::u32(&p, i * 4)).collect();
         assert_eq!(got, words, "step {step}");
     }
-    assert_eq!(
-        gi_handle_alloc(3, GI_HANDLE_ALLOCS, &mut [0; GI_HANDLE_PARAM_BYTES]),
-        None
-    );
+    for step in GI_HANDLE_ALLOCS..GI_HANDLE_ALLOCS + 4 {
+        assert_eq!(
+            gi_handle_alloc(3, step, &mut [0; GI_HANDLE_PARAM_BYTES]),
+            None
+        );
+    }
     assert_eq!(gi_handle_alloc(3, 0, &mut [0; 8]), None);
     assert_eq!(gi_handle_client(15), None);
     // one client per GI, apart from the golden client (0xc1e0f001) and GSP-RM's internal client

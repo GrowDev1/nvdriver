@@ -1889,6 +1889,13 @@ impl RpcHealth {
     }
 }
 
+/// `kflcnDumpCoreRegs_GA102` (kernel_falcon_ga102.c:460-475), the GSP RISC-V registers it reads, in its order:
+/// CPUCTL, IRQMASK, IRQDEST, RPC (the PC), IRQDELEG, PRIV_ERR_STAT, PRIV_ERR_INFO, PRIV_ERR_ADDR_HI, PRIV_ERR_ADDR,
+/// HUB_ERR_STAT.
+pub const RISCV_CORE_DUMP_REGS: [u32; 10] = [
+    0x388, 0x528, 0x52c, 0x3ec, 0x534, 0x420, 0x424, 0x42c, 0x428, 0x430,
+];
+
 /// `kflcnDumpTracepc_GA102`: the `NV_PRISCV_RISCV_TRACE_RDIDX` value that selects each RISC-V trace entry, in
 /// stock's order, from the raw `TRACE_RDIDX`, `TRACE_WTIDX` and `TRACECTL`. None when both index registers read
 /// `0xbadf....` (blocked) or the ring is larger than 64 entries.
@@ -2807,13 +2814,27 @@ mod tests {
             .next()
             .unwrap();
         for s in [
+            "fw::RISCV_CORE_DUMP_REGS.map(|o| u64::from(self.rd(rv + o)))",
+            "c[7] << 32 | c[8]",
             "fw::riscv_tracepc_rdidx(r, w, ctl)",
             "self.wr(rv + 0x404, idx);",
             "self.wr(rv + 0x404, r & 0xff);",
+            "riscv trace blocked, skipped (rdidx, wtidx)",
             "self.dump_libos_logs();",
         ] {
             assert!(body.contains(s), "{s}");
         }
+    }
+
+    #[test]
+    fn riscv_core_dump_reads_kflcn_dump_core_regs_ga102_on_gb202() {
+        // kflcnDumpCoreRegs_GA102 order; offsets as published in gb202 dev_riscv_pri.h, which has no TRACE_*
+        // registers (both read 0xbadf5720 on r59, so stock's "Trace buffer blocked, skipping" applies)
+        assert_eq!(
+            RISCV_CORE_DUMP_REGS,
+            [0x388, 0x528, 0x52c, 0x3ec, 0x534, 0x420, 0x424, 0x42c, 0x428, 0x430]
+        );
+        assert!(riscv_tracepc_rdidx(0xbadf_5720, 0xbadf_5720, 0x5110_0000).is_none());
     }
 
     #[test]
