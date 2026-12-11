@@ -1400,6 +1400,21 @@ fn mig_partitions_on_kernel_client(
     };
     let (ic, isub) = (g.mem.info.client, g.mem.info.subdevice);
     hw_note(user_msg, u32::from(admin), u32::from(config), st, kcmd);
+    let id = g.boot_id();
+    if cmd == CMD_GPU_SET_PARTITIONS
+        && nv_rs_core::rmapi::mig_gi::mig_capable(id.boot42_arch(), id.implementation)
+        && g.mig_mem.programmed().is_none()
+    {
+        // MIG stays off without the boot's partitionable range (Ga10xGpu::mig_partitionable_mem)
+        hw_note(
+            b"mig set-partitions refused: no partitionable mem this boot (ic, isub)\0",
+            ic,
+            isub,
+            0,
+            0,
+        );
+        return Ok((nv_rs_core::rmapi::status::INVALID_STATE.0, false));
+    }
     if ic == 0 || isub == 0 {
         hw_note(miss_msg, ic, isub, 0, 0);
         return r;

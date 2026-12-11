@@ -3,14 +3,184 @@
 
 use super::memory::Extent;
 use super::status::{
-    INVALID_ARGUMENT, INVALID_PARAM_STRUCT, INVALID_STATE, MIG_CAP_GIS, MIG_GI_SLOTS,
-    MIG_SET_BYTES, MIG_SET_ENTRY, MIG_SET_FLAG, MIG_SET_INFO, MIG_SET_VALID,
+    INVALID_ARGUMENT, INVALID_PARAMETER, INVALID_PARAM_STRUCT, INVALID_STATE, MIG_CAP_GIS,
+    MIG_GI_SLOTS, MIG_SET_BYTES, MIG_SET_ENTRY, MIG_SET_FLAG, MIG_SET_INFO, MIG_SET_VALID,
 };
+use crate::gpu::gsp_gmc::{FbRegion, FB_REGION_MAX};
 use crate::le::idx;
 use nv_rs_abi::NvStatus;
 
 const IDENTITY_BYTES: usize = 20; // swizzId and UUID
 const NOTHING_TO_DO: NvStatus = NvStatus(0x0001_0006);
+
+/// `NV2080_CTRL_INTERNAL_MEMSYS_SET_PARTITIONABLE_MEM_PARAMS` (ctrl2080internal.h:1092-1098): five aligned u64s,
+/// inputs `partitionableMemSize`, `bottomRsvdSize`, `topRsvdSize`, outputs `partitionableStartAddr`,
+/// `partitionableEndAddr` (inclusive, `rangeMake`).
+pub const PARTITIONABLE_MEM_BYTES: usize = 40;
+
+/// The chips this driver may run MIG on: GA100 (`0x17`, 0), GH100 (`0x18`, 0), GB202 (`0x1b`, 2), by
+/// `PMC_BOOT_42` architecture and implementation.
+pub const fn mig_capable(boot42_arch: u32, boot42_impl: u32) -> bool {
+    matches!(
+        (boot42_arch, boot42_impl),
+        (0x17, 0) | (0x18, 0) | (0x1b, 2)
+    )
+}
+
+/// The inputs of `memmgrSetPartitionableMem_IMPL` (mem_mgr.c:2334-2468), PMA path.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PartitionableRequest {
+    pub size: u64,
+    pub bottom: u64,
+    pub top: u64,
+}
+
+impl PartitionableRequest {
+    pub fn encode(&self, out: &mut [u8; PARTITIONABLE_MEM_BYTES]) {
+        idx::zero(out);
+        idx::put_u64(out, 0x00, self.size);
+        idx::put_u64(out, 0x08, self.bottom);
+        idx::put_u64(out, 0x10, self.top);
+    }
+}
+
+/// `memmgrSetPartitionableMem_IMPL` on the CPU-RM region table GSP-RM's static info gives
+/// (`memmgrInitBaseFbRegions_FWCLIENT`: a region with `reserved != 0` is reserved as a whole), with the kernel pool
+/// `[internal_floor, limit]` split off the top of its region as the internal heap (`memmgrRegionSetupCommon`,
+/// mem_mgr_regions.c:416-437). PMA is every other region (`memmgrPmaRegisterRegions`). `Ok(None)`: no partitionable
+/// memory, which stock answers with `NV_OK` and no control.
+#[inline(never)]
+pub fn partitionable_request(
+    regions: &[FbRegion],
+    internal_floor: u64,
+) -> Result<Option<PartitionableRequest>, NvStatus> {
+    // memmgrInitBaseFbRegions_FWCLIENT (mem_mgr_gsp_client.c:60-74)
+    if regions.is_empty() || regions.len() > FB_REGION_MAX {
+        return Err(INVALID_PARAMETER);
+    }
+    // (base, limit, reserved or internal heap) in table order
+    let mut t = [(0u64, 0u64, false); FB_REGION_MAX + 1];
+    let mut n = 0;
+    for r in regions {
+        let rsvd = r.reserved != 0;
+        if !rsvd && internal_floor > r.base && internal_floor <= r.limit {
+            t[n] = (r.base, internal_floor - 1, false);
+            t[n + 1] = (internal_floor, r.limit, true);
+            n += 2;
+        } else {
+            t[n] = (r.base, r.limit, rsvd || internal_floor == r.base);
+            n += 1;
+        }
+    }
+    let size_of = |b: u64, l: u64| {
+        l.checked_sub(b)
+            .and_then(|s| s.checked_add(1))
+            .ok_or(INVALID_STATE)
+    };
+    let (mut bottom, mut top) = (0u64, 0u64);
+    let (mut bottom_idx, mut top_idx) = (None, None);
+    for i in 0..n {
+        let (base, limit, res) = t[i];
+        if !res {
+            continue;
+        }
+        let size = size_of(base, limit)?;
+        if base == 0 {
+            bottom_idx = Some(i);
+            bottom = bottom.checked_add(size).ok_or(INVALID_STATE)?;
+        } else if i > 0 && t[i - 1].2 && base == t[i - 1].1.wrapping_add(1) {
+            // stock leaves bottomRegionIdx on the region at 0: a third contiguous one counts as top
+            if bottom_idx == Some(i - 1) {
+                bottom = bottom.checked_add(size).ok_or(INVALID_STATE)?;
+            } else {
+                top = top.checked_add(size).ok_or(INVALID_STATE)?;
+            }
+        } else {
+            // "More than two discontigous rsvd regions found"
+            if top_idx.is_some() {
+                return Err(INVALID_STATE);
+            }
+            top_idx = Some(i);
+            top = top.checked_add(size).ok_or(INVALID_STATE)?;
+        }
+    }
+    // pmaGetRegionInfo's first region and pmaGetTotalMemory
+    let (mut pma_base, mut size) = (None, 0u64);
+    for &(base, limit, res) in &t[..n] {
+        if res {
+            continue;
+        }
+        size = size
+            .checked_add(size_of(base, limit)?)
+            .ok_or(INVALID_STATE)?;
+        pma_base.get_or_insert(base);
+    }
+    let Some(pma_base) = pma_base.filter(|_| size != 0) else {
+        return Ok(None);
+    };
+    if pma_base != bottom {
+        return Err(INVALID_STATE);
+    }
+    Ok(Some(PartitionableRequest { size, bottom, top }))
+}
+
+/// The firmware's range from a complete reply; `None` when it is empty (`rangeIsEmpty`, lo > hi).
+pub fn partitionable_reply(reply: &[u8; PARTITIONABLE_MEM_BYTES]) -> Option<Extent> {
+    let (base, last) = (idx::u64(reply, 0x18), idx::u64(reply, 0x20));
+    (base <= last).then_some(Extent { base, last })
+}
+
+/// Whether any byte of `[base, base + bytes)` lies in `range`.
+pub fn overlaps(range: Extent, base: u64, bytes: u64) -> bool {
+    bytes != 0 && base <= range.last && base.saturating_add(bytes - 1) >= range.base
+}
+
+/// `0x20800a51` for one GSP boot. Valid all-zero: not attempted, nothing programmed.
+pub struct Partitionable {
+    attempted: bool,
+    programmed: bool,
+    range: Extent,
+}
+
+impl Default for Partitionable {
+    fn default() -> Self {
+        Self {
+            attempted: false,
+            programmed: false,
+            range: Extent { base: 0, last: 0 },
+        }
+    }
+}
+
+impl Partitionable {
+    /// The boot's one request. `Ok(None)` on a chip without MIG, on a later call in the same boot (an attempt that
+    /// failed or went unconfirmed is not repeated) and when there is nothing to partition.
+    pub fn request(
+        &mut self,
+        mig: bool,
+        regions: &[FbRegion],
+        internal_floor: u64,
+    ) -> Result<Option<PartitionableRequest>, NvStatus> {
+        if !mig || self.attempted {
+            return Ok(None);
+        }
+        self.attempted = true;
+        partitionable_request(regions, internal_floor)
+    }
+
+    /// Stores the range of a successful, copied-back reply.
+    pub fn finish(&mut self, reply: &[u8; PARTITIONABLE_MEM_BYTES]) -> Option<Extent> {
+        let range = partitionable_reply(reply)?;
+        self.programmed = true;
+        self.range = range;
+        Some(range)
+    }
+
+    /// The programmed range; MIG stays off without one.
+    pub fn programmed(&self) -> Option<Extent> {
+        self.programmed.then_some(self.range)
+    }
+}
 
 /// GB202 non-NUMA: convert the selected `0x20800a66` inclusive segment range to
 /// FB bytes. `programmed` is the physical `0x20800a51` reply, not the current

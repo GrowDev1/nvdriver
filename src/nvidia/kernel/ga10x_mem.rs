@@ -124,6 +124,8 @@ pub(crate) struct Ga10xMem {
     pt_wc: bool,
     /// Where the doorbell page is in BAR1 (MMU format version 3), 0 = nowhere.
     pub bar1_doorbell: u64,
+    /// The BAR1 window's tables in video memory, `(pa, bytes)`: PD1 and up, PD0s, the version 3 doorbell PT.
+    pub bar1_tables: [(u64, u64); 3],
     /// A TU10x / TU11x, GA100 or GB20x GPU: its engines are exposed by NVIDIA's rule (`gsp_split_turing`), not by the
     /// RTX 3090's answers.
     pub ce_class_db: bool,
@@ -751,6 +753,11 @@ impl Ga10xMem {
         }
         self.bar1_mapped = vram;
         self.bar1_doorbell = if self.v3 { vram } else { 0 };
+        self.bar1_tables = [
+            (pd1, uppers << 12),
+            (pd0, (n_pd0 as u64) << 12),
+            small.map_or((0, 0), |pt| (pt, 0x1000)),
+        ];
         if self.int_top <= vram {
             let wc_rc = unsafe {
                 nv_rs_pci_bar1_wc_map(self.regs.0, self.int_floor, self.int_top - self.int_floor)

@@ -10,6 +10,262 @@ use std::vec::Vec;
 
 const MIG_SET_BYTES: usize = 0x188;
 
+use super::mig_gi::{
+    mig_capable, overlaps, partitionable_reply, partitionable_request, Partitionable,
+    PartitionableRequest, PARTITIONABLE_MEM_BYTES,
+};
+use crate::gpu::gsp_gmc::FbRegion;
+
+fn fb(base: u64, limit: u64, reserved: u64) -> FbRegion {
+    FbRegion {
+        base,
+        limit,
+        reserved,
+        ..FbRegion::default()
+    }
+}
+
+// HW-MIG3.log:3891-3893 (GB202, 580.178.04): FB length 0x17e5f00000, heap [0, 0x17d0a5ffff], kernel pool
+// [0x17b0a00000, 0x17d0a00000). The heap is region 0 with reserved 0, the one table for which the driver's heap
+// choice and stock's region import agree.
+const MIG3_HEAP_LIMIT: u64 = 0x17_d0a5_ffff;
+const MIG3_FLOOR: u64 = 0x17_b0a0_0000;
+
+#[test]
+fn mig_partitionable_request_matches_stock_on_the_hw_mig3_numbers() {
+    // memmgrSetPartitionableMem_IMPL: no region at 0 is reserved, so bottom 0 and the PMA base 0 agree; the pool
+    // carved off the top of region 0 up to its limit is the internal heap and the only top reservation
+    assert_eq!(
+        partitionable_request(&[fb(0, MIG3_HEAP_LIMIT, 0)], MIG3_FLOOR),
+        Ok(Some(PartitionableRequest {
+            size: 0x17_b0a0_0000,
+            bottom: 0,
+            top: 0x2006_0000,
+        }))
+    );
+    // a GSP-RM region above the heap, contiguous and reserved: stock adds it to the same top run
+    assert_eq!(
+        partitionable_request(
+            &[
+                fb(0, MIG3_HEAP_LIMIT, 0),
+                fb(0x17_d0a6_0000, 0x17_e5ef_ffff, 0x154a_0000)
+            ],
+            MIG3_FLOOR
+        ),
+        Ok(Some(PartitionableRequest {
+            size: 0x17_b0a0_0000,
+            bottom: 0,
+            top: 0x2006_0000 + 0x154a_0000,
+        }))
+    );
+}
+
+#[test]
+fn mig_partitionable_request_follows_the_stock_reserved_region_rules() {
+    let mib = 1u64 << 20;
+    // no region holds the floor: no internal heap carve
+    const NO_POOL: u64 = u64::MAX;
+    // reserved != 0 reserves the whole region (memmgrInitBaseFbRegions_FWCLIENT); one at 0 is the bottom run and
+    // must end where PMA starts
+    assert_eq!(
+        partitionable_request(&[fb(0, mib - 1, 1), fb(mib, 64 * mib - 1, 0)], 48 * mib),
+        Ok(Some(PartitionableRequest {
+            size: 47 * mib,
+            bottom: mib,
+            top: 16 * mib,
+        }))
+    );
+    // two contiguous at 0 join the bottom run; stock keeps bottomRegionIdx on the first, so a third joins top
+    let three = [
+        fb(0, mib - 1, 1),
+        fb(mib, 2 * mib - 1, 1),
+        fb(2 * mib, 3 * mib - 1, 1),
+        fb(3 * mib, 64 * mib - 1, 0),
+    ];
+    assert_eq!(
+        partitionable_request(&three, NO_POOL),
+        Err(super::status::INVALID_STATE)
+    );
+    // (the PMA base 3 MiB is not bottom 2 MiB: "not aligned with RM reserved region")
+    let two = [
+        fb(0, mib - 1, 1),
+        fb(mib, 2 * mib - 1, 1),
+        fb(2 * mib, 64 * mib - 1, 0),
+    ];
+    assert_eq!(
+        partitionable_request(&two, NO_POOL),
+        Ok(Some(PartitionableRequest {
+            size: 62 * mib,
+            bottom: 2 * mib,
+            top: 0,
+        }))
+    );
+    // a third discontiguous reserved run is INVALID_STATE
+    let gaps = [
+        fb(0, 8 * mib - 1, 0),
+        fb(8 * mib, 9 * mib - 1, 1),
+        fb(9 * mib, 16 * mib - 1, 0),
+        fb(16 * mib, 17 * mib - 1, 1),
+    ];
+    assert_eq!(
+        partitionable_request(&gaps, NO_POOL),
+        Err(super::status::INVALID_STATE)
+    );
+    // the pool floor at a region base makes the whole region internal heap
+    assert_eq!(
+        partitionable_request(
+            &[fb(0, 8 * mib - 1, 0), fb(8 * mib, 9 * mib - 1, 0)],
+            8 * mib
+        ),
+        Ok(Some(PartitionableRequest {
+            size: 8 * mib,
+            bottom: 0,
+            top: mib,
+        }))
+    );
+    // no PMA memory: stock returns NV_OK without the control
+    assert_eq!(
+        partitionable_request(&[fb(0, mib - 1, 1)], NO_POOL),
+        Ok(None)
+    );
+    // an empty table or one past 16 regions: INVALID_PARAMETER at import
+    assert_eq!(
+        partitionable_request(&[], NO_POOL),
+        Err(super::status::INVALID_PARAMETER)
+    );
+    assert_eq!(
+        partitionable_request(&[fb(0, mib - 1, 0); 17], NO_POOL),
+        Err(super::status::INVALID_PARAMETER)
+    );
+    // an inverted region is refused, not wrapped
+    assert_eq!(
+        partitionable_request(&[fb(0, mib - 1, 0), fb(2 * mib, mib, 0)], NO_POOL),
+        Err(super::status::INVALID_STATE)
+    );
+}
+
+#[test]
+fn mig_partitionable_reads_the_static_info_region_table() {
+    use crate::gpu::ga10x_gsp::{static_fb_region, static_fb_region_count, static_info};
+    let mut b = vec![0u8; static_info::BYTES];
+    // numFBRegions at 0x158, fbRegion[] 8-aligned at 0x160, 0x38 each
+    idx::put_u32(&mut b, 0x158, 2);
+    let e = 0x160 + 0x38;
+    idx::put_u64(&mut b, e, 0x17_d0a6_0000);
+    idx::put_u64(&mut b, e + 8, 0x17_e5ef_ffff);
+    idx::put_u64(&mut b, e + 0x10, 0x154a_0000);
+    idx::put_u32(&mut b, e + 0x18, 7);
+    b[e + 0x1c] = 1;
+    b[e + 0x1e] = 1;
+    assert_eq!(static_fb_region_count(&b).unwrap(), 2);
+    let r = static_fb_region(&b, 1).unwrap();
+    assert_eq!(
+        (r.base, r.limit, r.reserved, r.performance),
+        (0x17_d0a6_0000, 0x17_e5ef_ffff, 0x154a_0000, 7)
+    );
+    assert!(r.support_compressed && !r.support_iso && r.protected);
+    idx::put_u64(&mut b, 0x160 + 8, MIG3_HEAP_LIMIT);
+    let regions = [static_fb_region(&b, 0).unwrap(), r];
+    assert_eq!(
+        partitionable_request(&regions, MIG3_FLOOR),
+        Ok(Some(PartitionableRequest {
+            size: 0x17_b0a0_0000,
+            bottom: 0,
+            top: 0x2006_0000 + 0x154a_0000,
+        }))
+    );
+}
+
+#[test]
+fn mig_partitionable_payload_is_the_stock_struct() {
+    // ctrl2080internal.h:1092-1098; compiled stock layout: size=40 align=8 offsets=0,8,16,24,32 (FIX-MIG12)
+    assert_eq!(PARTITIONABLE_MEM_BYTES, 40);
+    assert_eq!(super::ctrl_ext5::CMD_INTERNAL_0A51, 0x2080_0a51);
+    let mut p = [0xa5u8; PARTITIONABLE_MEM_BYTES];
+    PartitionableRequest {
+        size: 0x1111,
+        bottom: 0x2222,
+        top: 0x3333,
+    }
+    .encode(&mut p);
+    assert_eq!(idx::u64(&p, 0), 0x1111);
+    assert_eq!(idx::u64(&p, 8), 0x2222);
+    assert_eq!(idx::u64(&p, 16), 0x3333);
+    assert_eq!((idx::u64(&p, 24), idx::u64(&p, 32)), (0, 0));
+    idx::put_u64(&mut p, 24, 0x4000_0000);
+    idx::put_u64(&mut p, 32, 0x17_afff_ffff);
+    assert_eq!(
+        partitionable_reply(&p),
+        Some(Extent {
+            base: 0x4000_0000,
+            last: 0x17_afff_ffff,
+        })
+    );
+    // rangeIsEmpty: lo > hi
+    idx::put_u64(&mut p, 32, 0x3fff_ffff);
+    assert_eq!(partitionable_reply(&p), None);
+    idx::put_u64(&mut p, 32, 0x4000_0000);
+    assert!(partitionable_reply(&p).is_some());
+}
+
+#[test]
+fn mig_partitionable_is_sent_once_per_boot_and_only_on_mig_chips() {
+    let regions = [fb(0, MIG3_HEAP_LIMIT, 0)];
+    assert!(mig_capable(0x17, 0) && mig_capable(0x18, 0) && mig_capable(0x1b, 2));
+    for (arch, imp) in [
+        (0x17, 2),
+        (0x19, 2),
+        (0x1a, 0),
+        (0x1b, 3),
+        (0x16, 4),
+        (0x14, 0),
+    ] {
+        assert!(!mig_capable(arch, imp), "{arch:#x} {imp}");
+    }
+    let mut m = Partitionable::default();
+    assert_eq!(m.request(false, &regions, MIG3_FLOOR), Ok(None));
+    assert_eq!(m.programmed(), None);
+    assert!(m.request(true, &regions, MIG3_FLOOR).unwrap().is_some());
+    // a second request in the same boot sends nothing, whatever the first one's outcome
+    assert_eq!(m.request(true, &regions, MIG3_FLOOR), Ok(None));
+    let mut p = [0u8; PARTITIONABLE_MEM_BYTES];
+    idx::put_u64(&mut p, 24, 1);
+    assert_eq!(m.finish(&p), None);
+    assert_eq!(m.programmed(), None);
+    idx::put_u64(&mut p, 32, 0x17_afff_ffff);
+    let want = Extent {
+        base: 1,
+        last: 0x17_afff_ffff,
+    };
+    assert_eq!(m.finish(&p), Some(want));
+    assert_eq!(m.programmed(), Some(want));
+    // a failed computation also uses up the boot's one attempt
+    let mut m = Partitionable::default();
+    assert!(m.request(true, &[], MIG3_FLOOR).is_err());
+    assert_eq!(m.request(true, &regions, MIG3_FLOOR), Ok(None));
+}
+
+#[test]
+fn mig_partitionable_overlap_is_any_shared_byte() {
+    let r = Extent {
+        base: 0x1000,
+        last: 0x1fff,
+    };
+    assert!(!overlaps(r, 0, 0x1000)); // ends where the range starts
+    assert!(overlaps(r, 0, 0x1001)); // one byte in
+    assert!(overlaps(r, 0x1fff, 1));
+    assert!(!overlaps(r, 0x2000, 0x1000)); // starts past the end
+    assert!(!overlaps(r, 0x1800, 0)); // nothing
+    assert!(overlaps(r, 0x800, u64::MAX)); // saturates, no wrap
+                                           // the archived pool against the range stock would compute for it: no overlap
+    let range = Extent {
+        base: 0,
+        last: MIG3_FLOOR - 1,
+    };
+    assert!(!overlaps(range, MIG3_FLOOR, 0x2000_0000));
+    assert!(overlaps(range, MIG3_FLOOR - 0x1000, 0x2000));
+}
+
 #[test]
 fn mig_gi_swizz_extent_uses_absolute_inclusive_segments() {
     let programmed = Extent {

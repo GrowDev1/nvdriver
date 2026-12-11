@@ -317,6 +317,11 @@ pub(crate) struct Ga10xGpu {
     nvenc_overflow: [NvencOverflowSlot; 64],
     /// Boot-time `gpc_clk_offset_mhz` / `mem_clk_offset_mhz` already applied to this GSP-RM session.
     boot_clk_offsets_applied: bool,
+    /// GSP-RM's static info FB region table (580 path; count 0 on 615) as `numFBRegions` says, entries up to 16.
+    fb_region_count: u32,
+    fb_regions: [nv_rs_core::gpu::gsp_gmc::FbRegion; nv_rs_core::gpu::gsp_gmc::FB_REGION_MAX],
+    /// `NV2080_CTRL_CMD_INTERNAL_MEMSYS_SET_PARTITIONABLE_MEM` this boot: MIG stays off without a programmed range.
+    pub mig_mem: nv_rs_core::rmapi::mig_gi::Partitionable,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1384,7 +1389,12 @@ impl Ga10xGpu {
             return Err(EIO);
         }
         let b = unsafe { core::slice::from_raw_parts(self.scratch, SCRATCH_BYTES) };
-        let s = fw::parse_static_info(&b[..fw::static_info::BYTES]).map_err(|_| EIO)?;
+        let b = &b[..fw::static_info::BYTES];
+        let s = fw::parse_static_info(b).map_err(|_| EIO)?;
+        self.fb_region_count = fw::static_fb_region_count(b).unwrap_or(0);
+        for (i, r) in self.fb_regions.iter_mut().enumerate() {
+            *r = fw::static_fb_region(b, i).unwrap_or_default();
+        }
         ga10x_gsp::note(
             self.pci,
             b"static info: FB length, heap base, limit, BAR1 root\0",
@@ -1720,11 +1730,150 @@ impl Ga10xGpu {
                 u64::from(self.mem.ce_stubbed),
             );
         }
+        self.mig_partitionable_mem();
         // events are an optimization (libcuda falls back to its own timeouts): a failure only turns them off
         if let Err(e) = crate::ga10x_events::setup(self) {
             ga10x_gsp::error(self.pci, b"events off (error)\0", e as u64, 0, 0, 0);
         }
         Ok(())
+    }
+
+    /// `kfifoStatePostLoad_GM107` -> `_kmigmgrHandlePostSchedulingEnableCallback` -> `memmgrSetPartitionableMem_IMPL`
+    /// (kernel_mig_manager.c:952-995, mem_mgr.c:2334-2541) on a MIG chip, once per boot, after the state-load steps
+    /// above. The kernel pool is the CPU-RM internal heap; there is no separate top-level scrubber reservation (its
+    /// channel would come from the pool). Any error is logged and leaves MIG off; the boot goes on.
+    #[inline(never)]
+    fn mig_partitionable_mem(&mut self) {
+        use nv_rs_core::rmapi::mig_gi::{self, PARTITIONABLE_MEM_BYTES};
+        let id = self.boot_id();
+        let mig = mig_gi::mig_capable(id.boot42_arch(), id.implementation);
+        if !mig {
+            return;
+        }
+        let count = self.fb_region_count;
+        let shown = (count as usize).min(self.fb_regions.len());
+        ga10x_gsp::note(
+            self.pci,
+            b"mig FB regions (count, internal floor, client last, FB length)\0",
+            u64::from(count),
+            self.mem.int_floor,
+            self.mem.client_last,
+            self.mem.info.fb_length,
+        );
+        for (i, r) in self.fb_regions[..shown].iter().enumerate() {
+            ga10x_gsp::note(
+                self.pci,
+                b"mig FB region (index | protected << 8 | performance << 32, base, limit, reserved)\0",
+                i as u64 | u64::from(r.protected) << 8 | u64::from(r.performance) << 32,
+                r.base,
+                r.limit,
+                r.reserved,
+            );
+        }
+        let [pd1, pd0, pt] = self.mem.bar1_tables;
+        let disp = if self.disp_instmem_pa != 0 {
+            (self.disp_instmem_pa, 0x1_0000)
+        } else {
+            (0, 0)
+        };
+        let ours: [(u64, u64, u64); 6] = [
+            (1, self.mem.int_floor, self.mem.int_top - self.mem.int_floor),
+            (2, pd1.0, pd1.1),
+            (3, pd0.0, pd0.1),
+            (4, pt.0, pt.1),
+            (5, disp.0, disp.1),
+            (6, self.mem.info.bar1_pde, 0x1000),
+        ];
+        ga10x_gsp::note(
+            self.pci,
+            b"mig our ranges: kernel pool (base, bytes), display instmem (base, bytes)\0",
+            ours[0].1,
+            ours[0].2,
+            disp.0,
+            disp.1,
+        );
+        ga10x_gsp::note(
+            self.pci,
+            b"mig our ranges: BAR1 PD1 and up, PD0 (base, bytes)\0",
+            pd1.0,
+            pd1.1,
+            pd0.0,
+            pd0.1,
+        );
+        ga10x_gsp::note(
+            self.pci,
+            b"mig our ranges: BAR1 doorbell PT (base, bytes), BAR1 root (GSP-RM's, base, bytes)\0",
+            pt.0,
+            pt.1,
+            self.mem.info.bar1_pde,
+            0x1000,
+        );
+        // more than 16 is refused as stock refuses it, not truncated
+        let regions = if shown == count as usize {
+            &self.fb_regions[..shown]
+        } else {
+            &[][..]
+        };
+        let request = self.mig_mem.request(mig, regions, self.mem.int_floor);
+        let request = match request {
+            Ok(Some(r)) => r,
+            Ok(None) | Err(_) => {
+                let st = request.err().map_or(0, |s| u64::from(s.0));
+                ga10x_gsp::error(
+                    self.pci,
+                    b"mig partitionable mem (start, end, status)\0",
+                    0,
+                    0,
+                    st,
+                    0,
+                );
+                return;
+            }
+        };
+        ga10x_gsp::note(
+            self.pci,
+            b"mig partitionable mem request (size, bottom reserved, top reserved)\0",
+            request.size,
+            request.bottom,
+            request.top,
+            0,
+        );
+        let mut p = [0u8; PARTITIONABLE_MEM_BYTES];
+        request.encode(&mut p);
+        let (c, s) = (self.mem.info.client, self.mem.info.subdevice);
+        let r = self.rm_control_with_copyback(
+            c,
+            s,
+            nv_rs_core::rmapi::ctrl_ext5::CMD_INTERNAL_0A51,
+            &mut p,
+        );
+        let (range, st) = match r {
+            Ok((0, true)) => match self.mig_mem.finish(&p) {
+                Some(range) => (Some(range), 0),
+                None => (None, u64::from(nv_rs_core::rmapi::status::INVALID_STATE.0)),
+            },
+            Ok((0, false)) => (None, u64::from(nv_rs_core::rmapi::status::INVALID_STATE.0)),
+            Ok((st, _)) => (None, u64::from(st)),
+            Err(e) => (None, e as u64),
+        };
+        let (lo, hi) = (fw::rd64(&p, 0x18).unwrap_or(0), fw::rd64(&p, 0x20).unwrap_or(0));
+        let Some(range) = range else {
+            ga10x_gsp::error(self.pci, b"mig partitionable mem (start, end, status)\0", lo, hi, st, 0);
+            return;
+        };
+        ga10x_gsp::note(self.pci, b"mig partitionable mem (start, end, status)\0", lo, hi, st, 0);
+        for &(what, base, bytes) in &ours {
+            if mig_gi::overlaps(range, base, bytes) {
+                ga10x_gsp::error(
+                    self.pci,
+                    b"mig partitionable mem OVERLAP (what: 1 pool 2 PD1 3 PD0 4 PT 5 display 6 BAR1 root, base, bytes, range end)\0",
+                    what,
+                    base,
+                    bytes,
+                    range.last,
+                );
+            }
+        }
     }
 
     /// Best-effort discovery of PMGR channel mask, TGP policy index, and thermal slowdown/shutdown

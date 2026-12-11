@@ -2407,6 +2407,28 @@ pub fn decode_gid_uuid(length: usize, data: &[u8]) -> Option<[u8; 16]> {
     None
 }
 
+/// `fbRegionInfoParams.numFBRegions` of `GspStaticConfigInfo`, as GSP-RM wrote it.
+pub fn static_fb_region_count(b: &[u8]) -> Result<u32> {
+    rd32(b, static_info::FB_REGIONS)
+}
+
+/// `fbRegionInfoParams.fbRegion[i]` (`NV2080_CTRL_CMD_FB_GET_FB_REGION_FB_REGION_INFO`, ctrl2080fb.h:866-875:
+/// base, limit, reserved, performance at 0x18, supportCompressed, supportISO, bProtected at 0x1c..0x1e).
+pub fn static_fb_region(b: &[u8], i: usize) -> Result<crate::gpu::gsp_gmc::FbRegion> {
+    use static_info::*;
+    let e = FB_REGIONS + 8 + i * FB_REGION_BYTES;
+    Ok(crate::gpu::gsp_gmc::FbRegion {
+        base: rd64(b, e)?,
+        limit: rd64(b, e + 8)?,
+        reserved: rd64(b, e + 0x10)?,
+        performance: rd32(b, e + 0x18)?,
+        tag: 0,
+        support_compressed: rd8(b, e + 0x1c)? != 0,
+        support_iso: rd8(b, e + 0x1d)? != 0,
+        protected: rd8(b, e + 0x1e)? != 0,
+    })
+}
+
 pub fn parse_static_info(b: &[u8]) -> Result<StaticInfo> {
     use static_info::*;
     span(b, 0, BYTES)?;
@@ -2431,13 +2453,12 @@ pub fn parse_static_info(b: &[u8]) -> Result<StaticInfo> {
     let glen = rd32(b, GID + 8)? as usize;
     let data = span(b, GID + 12, 256)?;
     s.uuid = decode_gid_uuid(glen, data);
-    let regions = (rd32(b, FB_REGIONS)? as usize).min(16);
+    let regions = (static_fb_region_count(b)? as usize).min(16);
     let mut best = 0u64;
     for i in 0..regions {
-        let e = FB_REGIONS + 8 + i * FB_REGION_BYTES;
-        let (base, limit, reserved) = (rd64(b, e)?, rd64(b, e + 8)?, rd64(b, e + 16)?);
-        let protected = rd8(b, e + 0x1e)? != 0;
-        if protected || limit <= base {
+        let r = static_fb_region(b, i)?;
+        let (base, limit, reserved) = (r.base, r.limit, r.reserved);
+        if r.protected || limit <= base {
             continue;
         }
         let len = limit - base + 1;
