@@ -163,6 +163,11 @@ check_codec() {
 }
 
 # --- (d) MIG ---
+# The partitionable-memory, FB-region and OVERLAP lines print once, at first open; the MIG phases never see them.
+mig_boot_lines() {
+    dmesg | grep -E 'ga10x: (mig|unload)' | sed 's/^/MIG_BOOT /'
+}
+
 mig_trace_since() {
     dmesg | LC_ALL=C awk -v since="$1" '
         /^\[[[:space:]]*[0-9]+\.[0-9]+\]/ &&
@@ -257,6 +262,7 @@ check_mig() {
 check_power_limit
 check_xid_recovery
 check_codec
+mig_boot_lines
 check_mig
 
 NEW_DMESG=$(dmesg | tail -n +"$((DMESG0 + 1))" 2>/dev/null) || NEW_DMESG=""

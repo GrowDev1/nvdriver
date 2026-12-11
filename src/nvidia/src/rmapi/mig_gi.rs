@@ -27,6 +27,20 @@ pub const fn mig_capable(boot42_arch: u32, boot42_impl: u32) -> bool {
     )
 }
 
+/// RM controls whose GSP RPC transport result is logged as `rt GSP_MIG_RPC`: the internal MIG controls and every
+/// GI (`0xc637`) and CI (`0xc638`) subscription control.
+pub const fn rpc_traced_control(cmd: u32) -> bool {
+    matches!(
+        cmd,
+        0x2080_0174
+            | 0x2080_0a43
+            | 0x2080_0a44
+            | 0x2080_0a53
+            | 0x2080_0aa3..=0x2080_0aa5
+            | 0xc637_0000..=0xc638_ffff
+    )
+}
+
 /// The inputs of `memmgrSetPartitionableMem_IMPL` (mem_mgr.c:2334-2468), PMA path.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct PartitionableRequest {

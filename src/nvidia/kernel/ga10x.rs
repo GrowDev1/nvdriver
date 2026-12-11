@@ -609,13 +609,7 @@ impl Ga10xGpu {
         // Read the command/class before the RPC replaces the request with its reply.
         let mig_id = match function {
             function::GSP_RM_CONTROL => match fw::rd32(s, 8).unwrap_or(0) {
-                id @ (0x2080_0174
-                | 0x2080_0a43
-                | 0x2080_0a44
-                | 0x2080_0a53
-                | 0x2080_0aa3..=0x2080_0aa5
-                | 0xc637_0101
-                | 0xc637_0102) => id,
+                id if nv_rs_core::rmapi::mig_gi::rpc_traced_control(id) => id,
                 _ => 0,
             },
             function::GSP_RM_ALLOC => match fw::rd32(s, 12).unwrap_or(0) {

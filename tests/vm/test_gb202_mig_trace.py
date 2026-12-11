@@ -75,6 +75,31 @@ check_mig
         result, = [line.removeprefix("EXTRA_JSON ") for line in lines if line.startswith("EXTRA_JSON ")]
         return json.loads(result)
 
+    def test_boot_mig_lines_are_dumped_before_the_mig_phases(self):
+        # HW-MIG13 printed none of the first-open lines: the phase filter skips them, the final tail cut them.
+        boot = [
+            "[   20.000001] nvidia_rs 0000:01:00.0: ga10x: mig FB regions (count, internal floor, client last, FB length) 1 17b0a00000 17b09fffff 17e5f00000",
+            "[   20.000002] nvidia_rs 0000:01:00.0: ga10x: mig our ranges: kernel pool (base, bytes), display instmem (base, bytes) 17b0a00000 20000000 0 0",
+            "[   20.000003] nvidia_rs 0000:01:00.0: ga10x: mig partitionable mem (start, end, status) 0 17b09fffff 0 0",
+            "[   20.000004] nvidia_rs 0000:01:00.0: ga10x: mig partitionable mem OVERLAP (what: 1 pool 2 PD1 3 PD0 4 PT 5 display 6 BAR1 root, base, bytes, range end) 1 17b0a00000 20000000 17d0a5ffff",
+        ]
+        noise = [
+            "[   20.000005] nvidia_rs 0000:01:00.0: ga10x: runlists COPY0, COPY1, COPY4; copy engines not exposed (mask) 9 a d 0",
+            "[   20.000006] nvidia_rs: rt RM_CONTROL cmd=0x20800174 status=0x65 size=392",
+        ]
+        text = SCRIPT.read_text(encoding="utf-8")
+        definitions, top = text.split("\ncheck_power_limit\n", 1)
+        self.assertLess(top.index("\nmig_boot_lines\n"), top.index("\ncheck_mig\n"))
+        fixture = "\n".join([noise[0], *boot[:2], noise[1], *boot[2:]])
+        out = subprocess.run(
+            ["sh", "-s"],
+            input=f"{definitions}\ndmesg() {{\ncat <<'DMESG_FIXTURE'\n{fixture}\nDMESG_FIXTURE\n}}\nmig_boot_lines\n",
+            text=True,
+            capture_output=True,
+        )
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertEqual(out.stdout.splitlines(), [f"MIG_BOOT {line}" for line in boot])
+
     def test_create_trace_keeps_gi_and_ci_rpc_order_after_watermark(self):
         # Includes the timeout and ioctl line forms from the round 7 failure.
         trace = [

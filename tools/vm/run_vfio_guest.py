@@ -60,6 +60,9 @@ STOCK_KMODS = [
     ("ecdh_generic", "kernel/crypto/ecdh_generic.ko"),
 ]
 
+# The 120-line tail starts long after first open, so the boot MIG lines and the unload lines are dumped in full too.
+MIG_DMESG_DUMP = "dmesg | grep -E 'ga10x: (mig|unload)' | sed 's/^/NV_RS_VFIO_MIG /'"
+
 def resolve_host_kmod(kbase: Path, rel: str) -> Path | None:
     """Locate a host kernel module whether uncompressed (.ko) or compressed (.ko.zst/.xz/.gz)."""
     for suffix in ("", ".zst", ".xz", ".gz"):
@@ -788,6 +791,7 @@ RC=$?
 echo "NV_RS_VFIO_RUN_END rc=$RC"
 {unload_block}
 dmesg | grep -E 'nvidia_rs|ga10x|NVRM|4752001a|BUG|Oops' | tail -n 120
+{MIG_DMESG_DUMP}
 sync
 poweroff -f
 """

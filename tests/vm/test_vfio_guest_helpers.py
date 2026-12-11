@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import gzip
+import inspect
 import os
 import shutil
 import subprocess
@@ -78,6 +79,29 @@ class TestVfioGuestHelpers(unittest.TestCase):
             )
         )
         self.assertFalse(vfio.check_clean_unload(gsp_ok + "Oops: 0000 [#1]\n", "rust"))
+
+    def test_final_dump_keeps_first_open_mig_and_unload_lines(self) -> None:
+        # HW-MIG13: the 120-line tail began at 166 s, after every first-open MIG line.
+        kept = [
+            "[   20.1] nvidia_rs 0000:01:00.0: ga10x: mig partitionable mem request (size, bottom reserved, top reserved) 17b0a00000 0 20060000 0",
+            "[  166.1] nvidia_rs: ga10x: mig subscription cap (class, id, minor, st) c637 3 1e 0",
+            "[  311.6] nvidia_rs 0000:01:00.0: ga10x: unload: GSP mailbox0 after UNLOADING_GUEST_DRIVER (want 80000000) cb ffffffffffffff92 0 0",
+        ]
+        dropped = [
+            "[   20.2] nvidia_rs 0000:01:00.0: ga10x: rpc timeout (fn, seq, cmdq r|w, msgq r|w) 4c 5f1 3b0000003b 1a0000001a",
+            "[   20.3] nvidia_rs: rt RM_CONTROL cmd=0xc6370101 status=0x65 size=460",
+        ]
+        fixture = "\n".join([dropped[0], kept[0], dropped[1], *kept[1:]])
+        out = subprocess.run(
+            ["sh", "-s"],
+            input=f"dmesg() {{\ncat <<'DMESG_FIXTURE'\n{fixture}\nDMESG_FIXTURE\n}}\n{vfio.MIG_DMESG_DUMP}\n",
+            text=True,
+            capture_output=True,
+            check=True,
+        )
+        self.assertEqual(out.stdout.splitlines(), [f"NV_RS_VFIO_MIG {line}" for line in kept])
+        src = inspect.getsource(vfio.build_initramfs)
+        self.assertLess(src.index("| tail -n 120\n{MIG_DMESG_DUMP}\n"), src.index("poweroff -f\n\"\"\""))
 
     def test_check_no_active_gpu_clients_blocks_held_node_and_allows_free_node(self) -> None:
         with tempfile.TemporaryDirectory() as td:

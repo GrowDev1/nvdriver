@@ -11,8 +11,8 @@ use std::vec::Vec;
 const MIG_SET_BYTES: usize = 0x188;
 
 use super::mig_gi::{
-    mig_capable, overlaps, partitionable_reply, partitionable_request, Partitionable,
-    PartitionableRequest, PARTITIONABLE_MEM_BYTES,
+    mig_capable, overlaps, partitionable_reply, partitionable_request, rpc_traced_control,
+    Partitionable, PartitionableRequest, PARTITIONABLE_MEM_BYTES,
 };
 use crate::gpu::gsp_gmc::FbRegion;
 
@@ -206,6 +206,41 @@ fn mig_partitionable_payload_is_the_stock_struct() {
     assert_eq!(partitionable_reply(&p), None);
     idx::put_u64(&mut p, 32, 0x4000_0000);
     assert!(partitionable_reply(&p).is_some());
+}
+
+#[test]
+fn mig_rpc_trace_covers_every_gi_and_ci_subscription_control() {
+    // HW-MIG13: 14 subscriptions before the CI create, none of their controls visible
+    for cmd in [
+        0x2080_0174,
+        0x2080_0a43,
+        0x2080_0a44,
+        0x2080_0a53,
+        0x2080_0aa3,
+        0x2080_0aa4,
+        0x2080_0aa5,
+        0xc637_0000,
+        0xc637_0101,
+        0xc637_0102,
+        0xc637_0103,
+        0xc637_01a9,
+        0xc637_01aa,
+        0xc638_0101,
+        0xc638_ffff,
+    ] {
+        assert!(rpc_traced_control(cmd), "{cmd:#x}");
+    }
+    for cmd in [
+        0x2080_0175,
+        0x2080_0aa6,
+        0x2080_0aa2,
+        0xc636_ffff,
+        0xc639_0000,
+        0xc640_0101,
+        0x0080_1c01,
+    ] {
+        assert!(!rpc_traced_control(cmd), "{cmd:#x}");
+    }
 }
 
 #[test]
