@@ -163,19 +163,37 @@ check_codec() {
 }
 
 # --- (d) MIG ---
-mig_create_trace() {
+mig_trace_since() {
     dmesg | LC_ALL=C awk -v since="$1" '
         /^\[[[:space:]]*[0-9]+\.[0-9]+\]/ &&
             substr($0, 2, index($0, "]") - 2) + 0 <= since { next }
-        /nvidia_rs.*(rt GSP_MIG_RPC |mig (set-partitions|gi cap|ci cap|subscription)|smc alloc|rt RM_ALLOC class=0xc63[78] |rt RM_CONTROL cmd=0x(20800174|c637010[12]) |rpc timeout \(|gmc: rpc timeout \()/ {
+        /nvidia_rs.*(rt GSP_MIG_RPC |mig (host |set-partitions|gi cap|ci cap|subscription)|smc alloc|rt RM_ALLOC class=0xc63[78] |rt RM_CONTROL cmd=0x(20800174|c637010[12]) |rpc timeout \(|gmc: rpc timeout \()/ {
             print "MIG_TRACE " $0
         }'
+}
+
+mig_step() {
+    mig_phase=$1
+    mig_label=$2
+    shift 2
+    mig_stamp=$(dmesg | LC_ALL=C awk '
+        /^\[[[:space:]]*[0-9]+\.[0-9]+\]/ { stamp = substr($0, 2, index($0, "]") - 2) + 0 }
+        END { printf "%.6f", stamp }')
+    printf 'MIG_TRACE phase %s begin\n' "$mig_phase"
+    RUN mig "$SMI" "$@" >/tmp/smi.o 2>&1
+    mig_rc=$?
+    mig_trace_since "$mig_stamp"
+    sed "s/^/SMI_OUT $mig_label /" /tmp/smi.o
+    printf 'MIG_TRACE phase %s rc=%s\n' "$mig_phase" "$mig_rc"
+    return "$mig_rc"
 }
 
 check_mig() {
     passed=false
     mig_en_rc=1
     mig_lgip_rc=1
+    mig_gi_only_create_rc=1
+    mig_gi_only_delete_rc=1
     mig_cgi_rc=1
     mig_dci_rc=1
     mig_dgi_rc=1
@@ -210,22 +228,19 @@ check_mig() {
     prof_id=$(printf "%s\n" "$LGIP" | awk '{gsub(/\|/," "); if($1~/^[0-9]+$/ && $2=="MIG" && $4~/^[0-9]+$/ && $5~/^[1-9][0-9]*\/[0-9]+$/){print $4; exit}}')
 
     if [ "$CUR" = "Enabled" ] && [ -n "$prof_id" ]; then
-        mig_trace_since=$(dmesg | LC_ALL=C awk '
-            /^\[[[:space:]]*[0-9]+\.[0-9]+\]/ { stamp = substr($0, 2, index($0, "]") - 2) + 0 }
-            END { printf "%.6f", stamp }')
-        RUN mig "$SMI" mig -i 0 -cgi "$prof_id" -C >/tmp/smi.o 2>&1; mig_cgi_rc=$?; sed "s/^/SMI_OUT mig_cgi_rc /" /tmp/smi.o
-        # Capture the create sequence before list/cleanup calls can fill the ring.
-        mig_create_trace "$mig_trace_since"
-        LGI=$(RUN mig "$SMI" mig -i 0 -lgi 2>/dev/null) || LGI=""
-        LCI=$(RUN mig "$SMI" mig -i 0 -lci 2>/dev/null) || LCI=""
-        gi_ok=false
+        mig_step gi-only-create mig_gi_only_create_rc mig -i 0 -cgi "$prof_id"; mig_gi_only_create_rc=$?
+        if [ "$mig_gi_only_create_rc" -eq 0 ] && grep -q '^Successfully created GPU instance ID ' /tmp/smi.o; then
+            mig_step gi-only-delete mig_gi_only_delete_rc mig -i 0 -dgi; mig_gi_only_delete_rc=$?
+        fi
         ci_ok=false
-        printf "%s\n" "$LGI" | grep -q MIG && gi_ok=true
-        printf "%s\n" "$LCI" | grep -q MIG && ci_ok=true
-        RUN mig "$SMI" mig -i 0 -dci >/tmp/smi.o 2>&1; mig_dci_rc=$?; sed "s/^/SMI_OUT mig_dci_rc /" /tmp/smi.o
-        RUN mig "$SMI" mig -i 0 -dgi >/tmp/smi.o 2>&1; mig_dgi_rc=$?; sed "s/^/SMI_OUT mig_dgi_rc /" /tmp/smi.o
-        RUN mig "$SMI" -i 0 -mig 0 >/tmp/smi.o 2>&1; mig_off_rc=$?; sed "s/^/SMI_OUT mig_off_rc /" /tmp/smi.o
-        if [ "$mig_en_rc" -eq 0 ] && [ "$mig_lgip_rc" -eq 0 ] && [ "$mig_cgi_rc" -eq 0 ] && [ "$gi_ok" = true ] && [ "$ci_ok" = true ] && [ "$mig_dci_rc" -eq 0 ] && [ "$mig_dgi_rc" -eq 0 ] && [ "$mig_off_rc" -eq 0 ]; then
+        if [ "$mig_gi_only_delete_rc" -eq 0 ] && grep -q '^Successfully destroyed GPU instance ID ' /tmp/smi.o; then
+            mig_step gi-ci-create mig_cgi_rc mig -i 0 -cgi "$prof_id" -C; mig_cgi_rc=$?
+            grep -q '^Successfully created compute instance ID ' /tmp/smi.o && ci_ok=true
+            mig_step ci-delete mig_dci_rc mig -i 0 -dci; mig_dci_rc=$?
+            mig_step gi-delete mig_dgi_rc mig -i 0 -dgi; mig_dgi_rc=$?
+            mig_step mode-off mig_off_rc -i 0 -mig 0; mig_off_rc=$?
+        fi
+        if [ "$mig_en_rc" -eq 0 ] && [ "$mig_lgip_rc" -eq 0 ] && [ "$mig_cgi_rc" -eq 0 ] && [ "$ci_ok" = true ] && [ "$mig_dci_rc" -eq 0 ] && [ "$mig_dgi_rc" -eq 0 ] && [ "$mig_off_rc" -eq 0 ]; then
             passed=true
         fi
         state="$EN_M"
@@ -234,8 +249,8 @@ check_mig() {
     fi
 
     cleanup_mig
-    extra_json "$(printf '{"check":"mig","passed":%s,"profile_id":"%s","mig_en_rc":%s,"mig_lgip_rc":%s,"mig_cgi_rc":%s,"mig_dci_rc":%s,"mig_dgi_rc":%s,"mig_off_rc":%s,"state":"%s"}' \
-        "$passed" "$prof_id" "$mig_en_rc" "$mig_lgip_rc" "$mig_cgi_rc" "$mig_dci_rc" "$mig_dgi_rc" "$mig_off_rc" "$(printf "%s" "$state" | tr '"' "'")")"
+    extra_json "$(printf '{"check":"mig","passed":%s,"profile_id":"%s","mig_en_rc":%s,"mig_lgip_rc":%s,"mig_gi_only_create_rc":%s,"mig_gi_only_delete_rc":%s,"mig_cgi_rc":%s,"mig_dci_rc":%s,"mig_dgi_rc":%s,"mig_off_rc":%s,"state":"%s"}' \
+        "$passed" "$prof_id" "$mig_en_rc" "$mig_lgip_rc" "$mig_gi_only_create_rc" "$mig_gi_only_delete_rc" "$mig_cgi_rc" "$mig_dci_rc" "$mig_dgi_rc" "$mig_off_rc" "$(printf "%s" "$state" | tr '"' "'")")"
     return 0
 }
 
