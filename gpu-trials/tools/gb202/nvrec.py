@@ -157,7 +157,9 @@ def _compare(ra, rb, ha, hb):
             out.append("%s %#x -> %#x" % (k, ra["fields"][k], rb["fields"][k]))
     for k in ("p0", "p1"):
         wa, wb = _masked(ra[k], ha), _masked(rb[k], hb)
-        diffs = ["+%#x: %s -> %s" % (i * 4, x, y) for i, (x, y) in enumerate(zip(wa, wb)) if x != y]
+        # equal raw bytes are never a difference, even when only one side's handle set masks them
+        diffs = ["+%#x: %s -> %s" % (i * 4, x, y) for i, (x, y) in enumerate(zip(wa, wb))
+                 if x != y and ra[k][i * 4:i * 4 + 4] != rb[k][i * 4:i * 4 + 4]]
         if len(wa) != len(wb):
             diffs.append("length %d -> %d" % (len(ra[k]), len(rb[k])))
         if diffs:

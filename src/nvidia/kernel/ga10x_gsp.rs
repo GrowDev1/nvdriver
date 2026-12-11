@@ -2183,6 +2183,9 @@ impl Ga10xGsp {
                 self.dump(b"rpc timeout regs\0");
                 self.mark_stale(function, seq);
                 self.rpc_timed_out(function, seq, timeout_ms, cmd_r as u32, cmd_w as u32);
+                if self.rpc_health.timeouts == 1 {
+                    self.dump_core();
+                }
                 return Err(ETIMEDOUT);
             }
             // whatever ends the wait early, the request stays known: its reply, if it still comes, is dropped
@@ -3818,6 +3821,32 @@ impl Ga10xGsp {
                 );
             }
         }
+    }
+
+    /// `_kgspLogXid119` on the first timeout in a row: `kflcnCoreDumpNondestructive` level 2 (RISC-V PC, then the
+    /// trace ring, `TRACE_RDIDX` restored) and the LibOS log tails, to show where GSP-RM is blocked.
+    #[inline(never)]
+    fn dump_core(&self) {
+        if !self.tu_falcons() {
+            let rv = GSP + RV;
+            let (r, w, ctl) = (self.rd(rv + 0x404), self.rd(rv + 0x408), self.rd(rv + 0x400));
+            self.error(
+                b"  riscv pc, trace rdidx, wtidx, ctl\0",
+                u64::from(self.rd(rv + 0x3ec)),
+                u64::from(r),
+                u64::from(w),
+                u64::from(ctl),
+            );
+            if let Some(entries) = fw::riscv_tracepc_rdidx(r, w, ctl) {
+                for (n, idx) in entries.enumerate() {
+                    self.wr(rv + 0x404, idx);
+                    let pc = u64::from(self.rd(rv + 0x410)) << 32 | u64::from(self.rd(rv + 0x40c));
+                    self.error(b"  riscv trace (n, pc)\0", n as u64, pc, 0, 0);
+                }
+                self.wr(rv + 0x404, r & 0xff);
+            }
+        }
+        self.dump_libos_logs();
     }
 
     #[inline(never)]

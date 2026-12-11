@@ -1889,6 +1889,33 @@ impl RpcHealth {
     }
 }
 
+/// `kflcnDumpTracepc_GA102`: the `NV_PRISCV_RISCV_TRACE_RDIDX` value that selects each RISC-V trace entry, in
+/// stock's order, from the raw `TRACE_RDIDX`, `TRACE_WTIDX` and `TRACECTL`. None when both index registers read
+/// `0xbadf....` (blocked) or the ring is larger than 64 entries.
+pub fn riscv_tracepc_rdidx(
+    rdidx: u32,
+    wtidx: u32,
+    tracectl: u32,
+) -> Option<impl Iterator<Item = u32>> {
+    if rdidx & 0xbadf_0000 == 0xbadf_0000 && wtidx & 0xbadf_0000 == 0xbadf_0000 {
+        return None;
+    }
+    let size = (rdidx >> 16) & 0xff;
+    if size > 64 {
+        return None;
+    }
+    let (r, w) = (rdidx & 0xff, wtidx >> 24);
+    let count = if w == r && (tracectl >> 30) & 1 == 0 {
+        0
+    } else if w > r {
+        w - r
+    } else {
+        w.wrapping_sub(r).wrapping_add(size)
+    };
+    // stock's `tracePC[64]` would overrun on an index past the ring size; never read more than the ring holds
+    Some((0..count.min(size)).map(move |e| if e > w { w + size - e } else { w - e }))
+}
+
 /// Converts a client `NV2080_ENGINE_TYPE_*` value (`cl2080_notification.h`) into GSP-RM's
 /// internal `RM_ENGINE_TYPE_*` enum (`gpu_engine_type.h` / `gpuGetRmEngineType_IMPL`, 580.126.09)
 /// used to index `GspStaticConfigInfo.engineCaps` / `runlist[]`.
@@ -2746,6 +2773,47 @@ mod tests {
         h.replied();
         assert!(!h.timed_out(3, 3));
         assert!(!h.stalled);
+    }
+
+    #[test]
+    fn riscv_tracepc_walks_the_ring_like_kflcn_dump_tracepc_ga102() {
+        // RDIDX 7:0, MAXIDX 23:16 (ring size), WTIDX 31:24, TRACECTL FULL 30:30 (ga102 dev_riscv_pri.h)
+        let walk = |r: u32, w: u32, ctl: u32| {
+            riscv_tracepc_rdidx(r, w, ctl).map(|i| i.collect::<Vec<u32>>())
+        };
+        let (r, w) = (|i: u32| 64 << 16 | i, |i: u32| i << 24);
+        assert_eq!(walk(r(5), w(5), 0), Some(vec![]));
+        assert_eq!(walk(r(2), w(5), 0), Some(vec![5, 4, 3]));
+        // w behind r: `w - r + size` entries, and `w += size` once the entry passes w
+        assert_eq!(walk(r(60), w(2), 0), Some(vec![2, 1, 0, 63, 62, 61]));
+        let full = walk(r(7), w(7), 1 << 30).unwrap();
+        assert_eq!(
+            (full.len(), full[0], full[7], full[8], full[63]),
+            (64, 7, 0, 63, 8)
+        );
+        assert!(walk(0xbadf_1234, 0xbadf_5678, 0).is_none());
+        assert!(walk(65 << 16, 1 << 24, 0).is_none());
+        // a read index past the ring size never yields more entries than the ring holds
+        assert!(walk(4 << 16 | 9, w(1), 0).unwrap().len() <= 4);
+        // dumped on the first timeout in a row only (stock `timeoutCount == 1`), read index restored
+        let glue = include_str!("../../kernel/ga10x_gsp.rs");
+        assert!(glue
+            .contains("if self.rpc_health.timeouts == 1 {\n                    self.dump_core();"));
+        let body = glue
+            .split("fn dump_core(&self) {")
+            .nth(1)
+            .unwrap()
+            .split("\n    }\n")
+            .next()
+            .unwrap();
+        for s in [
+            "fw::riscv_tracepc_rdidx(r, w, ctl)",
+            "self.wr(rv + 0x404, idx);",
+            "self.wr(rv + 0x404, r & 0xff);",
+            "self.dump_libos_logs();",
+        ] {
+            assert!(body.contains(s), "{s}");
+        }
     }
 
     #[test]

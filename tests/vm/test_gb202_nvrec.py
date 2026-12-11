@@ -149,6 +149,16 @@ class DiffTests(unittest.TestCase):
         self.assertEqual(row[0], "!")
         self.assertIn("p0 +0x8: 00000000 -> 05000000", row[3])
 
+    def test_equal_bytes_are_not_a_difference_when_one_side_masks_them(self):
+        # HW-MIG18 #35: both sides return 4 in DESCRIBE_PARTITIONS; only stock's record has a handle 4
+        out = struct.pack("<IIII", 0x16, 0, 0, 4)
+        a, _ = nvrec.load_text("\n".join([control(1, 1, 4, 0x2, b""), control(2, 1, 2, 0x20800185, out)]))
+        b, _ = nvrec.load_text("\n".join([control(1, 1, 9, 0x2, b""), control(2, 1, 2, 0x20800185, out)]))
+        self.assertEqual([r[0] for r in nvrec.diff(a, b)], ["=", "="])
+        b, _ = nvrec.load_text("\n".join([control(1, 1, 9, 0x2, b""),
+                                          control(2, 1, 2, 0x20800185, struct.pack("<IIII", 0x16, 0, 0, 5))]))
+        self.assertIn("p0 +0xc: hhhhhhhh -> 05000000", nvrec.diff(a, b)[1][3])
+
     def test_user_pointers_inside_params_are_masked(self):
         a, _ = nvrec.load_text(control(1, 1, 2, 0x20800a53, struct.pack("<QI4x", 0x7FFD11110000, 3)))
         b, _ = nvrec.load_text(control(1, 1, 2, 0x20800a53, struct.pack("<QI4x", 0x7FFC22220000, 3)))
@@ -166,9 +176,16 @@ class DiffTests(unittest.TestCase):
         self.assertIn("! A#1 B#1 RM_CONTROL 0xc6370101: status 0x0 -> 0x65", out.stdout)
 
 
-@unittest.skipUnless(platform.system() == "Linux" and shutil.which("bash") and shutil.which("timeout"),
-                     "needs Linux bash and timeout")
+# The guest has no bash: run the script under a POSIX shell so bashisms fail here.
+POSIX_SH = shutil.which("dash") or shutil.which("sh")
+
+
+@unittest.skipUnless(platform.system() == "Linux" and POSIX_SH and shutil.which("timeout"),
+                     "needs Linux sh and timeout")
 class StockScriptTests(unittest.TestCase):
+    def test_shebang_is_posix_sh(self):
+        self.assertEqual((TOOLS / "gb202_mig_stock.sh").read_text(encoding="utf-8").splitlines()[0], "#!/bin/sh")
+
     def run_stock(self, args=(), env=None):
         with tempfile.TemporaryDirectory() as work:
             root = Path(work)
@@ -189,7 +206,7 @@ class StockScriptTests(unittest.TestCase):
             (root / "target/ioctl_rec.so").write_bytes(b"")
             full = dict(os.environ, REPO=work, NVREC_DIR=work, PATH=f"{root / 'bin'}{os.pathsep}{os.environ['PATH']}")
             full.update(env or {})
-            out = subprocess.run(["bash", str(TOOLS / "gb202_mig_stock.sh"), *args], env=full,
+            out = subprocess.run([POSIX_SH, str(TOOLS / "gb202_mig_stock.sh"), *args], env=full,
                                  capture_output=True, text=True)
             calls = (root / "calls").read_text(encoding="utf-8").splitlines()
         self.assertEqual(out.returncode, 0, out.stderr)

@@ -1050,7 +1050,7 @@ static char *nv_rs_compat_devnode(struct device *dev, umode_t *mode)
 
 static DEFINE_MUTEX(nv_rs_sysmem_pool_lock);
 
-u32 nv_rs_mig_cap_acquire(u32 client, u32 object, u64 cap_descriptor);
+u32 nv_rs_mig_cap_acquire(u32 client, u32 object, u32 minor, u64 cap_descriptor);
 void nv_rs_mig_cap_facts(u32 client, u8 *has_session, u8 *dup_open);
 void nv_rs_mig_cap_release_client(u32 client);
 void nv_rs_mig_cap_release_object(u32 client, u32 object);
@@ -1950,11 +1950,11 @@ static void nv_rs_proc_exit(void)
     }
     nv_rs_caps_chrdev_exit();
 }
-/* nvidia-caps minor 1: MIG config. Mode 0400, so only root or a holder of this open file. */
-static bool nv_rs_file_is_mig_config(const struct file *file)
+/* nvidia-caps minor 1 (MIG config, mode 0400) or 2 (MIG monitor). */
+static bool nv_rs_file_is_mig_cap(const struct file *file, u32 minor)
 {
     return file && file->f_op == &nv_rs_caps_fops &&
-           iminor(file_inode(file)) == NV_RS_CAP_MINOR_MIG_CONFIG;
+           iminor(file_inode(file)) == minor;
 }
 
 /* ponytail: 32 sessions. Upgrade path is a heap list. Every call is under nv_rs_rmapi_lock. */
@@ -1962,6 +1962,7 @@ static bool nv_rs_file_is_mig_config(const struct file *file)
 struct nv_rs_mig_session {
     u32 client;
     u32 object;
+    u32 minor;
     int dup_fd;
     struct file *file;
     bool used;
@@ -1981,7 +1982,7 @@ static void nv_rs_mig_close_if_ours(struct nv_rs_mig_session *slot)
         return;
     }
     file = fget(slot->dup_fd);
-    if (file != NULL && file == slot->file && nv_rs_file_is_mig_config(file)) {
+    if (file != NULL && file == slot->file && nv_rs_file_is_mig_cap(file, slot->minor)) {
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 11, 0)
         close_fd(slot->dup_fd);
 #else
@@ -2004,11 +2005,13 @@ static void nv_rs_mig_session_clear(struct nv_rs_mig_session *slot)
     slot->dup_fd = -1;
     slot->client = 0;
     slot->object = 0;
+    slot->minor = 0;
     slot->used = false;
 }
 
-/* Dup the caller's nvidia-caps minor 1 fd. 0x56 if caps are not registered. */
-u32 nv_rs_mig_cap_acquire(u32 client, u32 object, u64 cap_descriptor)
+/* Dup the caller's nvidia-caps `minor` fd, one session per client and minor (stock: one
+ * MIGConfigSession and one MIGMonitorSession per client). 0x56 if caps are not registered. */
+u32 nv_rs_mig_cap_acquire(u32 client, u32 object, u32 minor, u64 cap_descriptor)
 {
     struct file *file;
     int fd, dup_fd, i, free_slot = -1;
@@ -2023,14 +2026,14 @@ u32 nv_rs_mig_cap_acquire(u32 client, u32 object, u64 cap_descriptor)
                 free_slot = i;
             continue;
         }
-        if (nv_rs_mig_sessions[i].client == client)
+        if (nv_rs_mig_sessions[i].client == client && nv_rs_mig_sessions[i].minor == minor)
             return 0x63u;
     }
     if (free_slot < 0)
         return 0x1au;
     fd = (int)cap_descriptor;
     file = fget(fd);
-    if (!nv_rs_file_is_mig_config(file)) {
+    if (!nv_rs_file_is_mig_cap(file, minor)) {
         if (file)
             fput(file);
         return 0x1bu;
@@ -2045,6 +2048,7 @@ u32 nv_rs_mig_cap_acquire(u32 client, u32 object, u64 cap_descriptor)
     fd_install(dup_fd, file);
     nv_rs_mig_sessions[free_slot].client = client;
     nv_rs_mig_sessions[free_slot].object = object;
+    nv_rs_mig_sessions[free_slot].minor = minor;
     nv_rs_mig_sessions[free_slot].dup_fd = dup_fd;
     nv_rs_mig_sessions[free_slot].file = file;
     nv_rs_mig_sessions[free_slot].used = true;
@@ -2061,11 +2065,11 @@ void nv_rs_mig_cap_facts(u32 client, u8 *has_session, u8 *dup_open)
         struct nv_rs_mig_session *slot = &nv_rs_mig_sessions[i];
         struct file *file;
 
-        if (!slot->used || slot->client != client)
+        if (!slot->used || slot->client != client || slot->minor != NV_RS_CAP_MINOR_MIG_CONFIG)
             continue;
         *has_session = 1;
         file = fget(slot->dup_fd);
-        if (file != NULL && file == slot->file && nv_rs_file_is_mig_config(file))
+        if (file != NULL && file == slot->file && nv_rs_file_is_mig_cap(file, slot->minor))
             *dup_open = 1;
         if (file)
             fput(file);
@@ -2214,10 +2218,11 @@ u32 nv_rs_mig_cap_fd_minor(u64 cap_descriptor)
 static inline void nv_rs_proc_init(void) {}
 static inline void nv_rs_proc_exit(void) {}
 
-u32 nv_rs_mig_cap_acquire(u32 client, u32 object, u64 cap_descriptor)
+u32 nv_rs_mig_cap_acquire(u32 client, u32 object, u32 minor, u64 cap_descriptor)
 {
     (void)client;
     (void)object;
+    (void)minor;
     (void)cap_descriptor;
     return 0x56u;
 }

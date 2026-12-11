@@ -1,4 +1,4 @@
-#!/bin/bash
+#!/bin/sh
 # Stock 580.178.04 MIG baseline in the VFIO guest: the same nvidia-smi steps as gb202_extra.sh check_mig, no launcher.
 # NVREC=1, or the argument "nvrec" (run_guest.sh can append arguments but not set env), runs the cgi step
 # under the ioctl recorder $NVREC_SO and prints its record between NVREC_BEGIN and NVREC_END.
@@ -12,17 +12,18 @@ NVREC_DIR=${NVREC_DIR:-/tmp}
 [ "${NVREC:-0}" = 1 ] && dmesg -n 1
 step() {
   lbl=$1; shift
-  rec=()
+  rec=""
   if [ "${NVREC:-0}" = 1 ] && [ "$lbl" = cgi ]; then
     if [ -f "$NVREC_SO" ]; then
       rm -f "$NVREC_DIR/nvrec.$lbl"
-      rec=(env "LD_PRELOAD=$NVREC_SO" "NVREC_OUT=$NVREC_DIR/nvrec.$lbl")
+      # word-split on purpose: no arrays in sh, and the paths have no spaces
+      rec="env LD_PRELOAD=$NVREC_SO NVREC_OUT=$NVREC_DIR/nvrec.$lbl"
     else
       echo "NVREC_ERR $lbl missing $NVREC_SO"
     fi
   fi
-  timeout 120 "${rec[@]}" "$SMI" "$@" > /tmp/s.o 2>&1; rc=$?; sed "s/^/SMI_OUT $lbl /" /tmp/s.o
-  if [ ${#rec[@]} -gt 0 ]; then
+  timeout 120 $rec "$SMI" "$@" > /tmp/s.o 2>&1; rc=$?; sed "s/^/SMI_OUT $lbl /" /tmp/s.o
+  if [ -n "$rec" ]; then
     echo "NVREC_BEGIN $lbl"
     sed "s/^/NVREC $lbl /" "$NVREC_DIR/nvrec.$lbl" 2>/dev/null
     echo "NVREC_END $lbl lines=$(cat "$NVREC_DIR/nvrec.$lbl" 2>/dev/null | wc -l)"

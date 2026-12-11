@@ -18924,3 +18924,18 @@ mod pr10_tests {
         );
     }
 }
+
+// HW-MIG18 #11/#12 (`nvidia-smi mig -cgi 14 -C`, stock 580.178.04): `0xc639` then `0xc640` under the
+// same client, NVOS64 with a params pointer and paramsSize 0, both status 0. migmonitorsessionConstruct
+// is migconfigsessionConstruct with the SMC_MONITOR cap; both are CPU-RM only.
+#[test]
+fn mig_monitor_session_allocs_under_the_client_like_the_config_session() {
+    let mut node = Box::new(Node::new());
+    node.gpus.add(v100(0)).unwrap();
+    node.gpu_open(0).unwrap();
+    let who = caller(0, false, 1);
+    let owner = root(&mut node, &who);
+    let cap = (-1i64).to_le_bytes();
+    assert_eq!(alloc(&mut node, &who, owner, 0xc639, &cap).0, 0);
+    assert_eq!(alloc(&mut node, &who, owner, 0xc640, &cap).0, 0);
+}

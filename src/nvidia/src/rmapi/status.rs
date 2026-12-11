@@ -67,6 +67,18 @@ pub fn mig_config_fd_live_at_use(has_session: bool, dup_open_in_caller: bool) ->
     has_session && dup_open_in_caller
 }
 
+/// nvidia-caps minor a client session class acquires: `0xc639` takes
+/// `NV_RM_CAP_SYS_SMC_CONFIG` (mig/config, 1), `0xc640` takes
+/// `NV_RM_CAP_SYS_SMC_MONITOR` (mig/monitor, 2). Only the config session
+/// counts for [`mig_config_fd_live_at_use`].
+pub fn mig_session_cap_minor(class: u32) -> Option<u32> {
+    match class {
+        0xc639 => Some(1),
+        0xc640 => Some(2),
+        _ => None,
+    }
+}
+
 /// Stock CPU-RM sends SET_PARTITIONS on the kernel client only after the caller
 /// is admin or holds a live MIG config session (`nvidia-caps` minor 1, checked
 /// at this call). GSP-RM answers the userspace client with
@@ -1220,5 +1232,39 @@ mod tests {
         assert!(launch.contains("/proc/driver/nvidia-caps/mig-minors"));
         assert!(launch.contains("/proc/driver/nvidia/capabilities"));
         assert!(launch.contains("live-capabilities"));
+    }
+
+    // HW-MIG18 #12: stock allocs `0xc640` next to `0xc639` in one client (status 0); ours gave 0x56.
+    #[test]
+    fn mig_monitor_session_takes_the_monitor_cap_and_is_not_a_config_session() {
+        assert_eq!(mig_session_cap_minor(0xc639), Some(1));
+        assert_eq!(mig_session_cap_minor(0xc640), Some(2));
+        for class in [0xc637, 0xc638, 0x0000, 0x2080] {
+            assert_eq!(mig_session_cap_minor(class), None, "{class:#x}");
+        }
+        let src = include_str!("../../kernel/gsp_route.rs");
+        assert!(src.contains(
+            "if let Some(minor) = nv_rs_core::rmapi::status::mig_session_cap_minor(class) {"
+        ));
+        assert!(src.contains("nv_rs_mig_cap_acquire(client, object, minor, cap)"));
+        let c = include_str!("../../../../kernel-open/nvidia/rmapi_node.c");
+        assert!(c.contains("#define NV_RS_CAP_MINOR_MIG_CONFIG         1u"));
+        assert!(c.contains("#define NV_RS_CAP_MINOR_MIG_MONITOR        2u"));
+        let acquire = c
+            .split_once("u32 nv_rs_mig_cap_acquire(u32 client, u32 object, u32 minor, u64 cap_descriptor)\n{")
+            .unwrap()
+            .1;
+        let acquire = acquire.split_once("\n}\n").unwrap().0;
+        // one per client and class, not one per client
+        assert!(acquire.contains(
+            "nv_rs_mig_sessions[i].client == client && nv_rs_mig_sessions[i].minor == minor"
+        ));
+        assert!(acquire.contains("if (!nv_rs_file_is_mig_cap(file, minor)) {"));
+        assert!(acquire.contains("nv_rs_mig_sessions[free_slot].minor = minor;"));
+        let facts = c
+            .split_once("void nv_rs_mig_cap_facts(u32 client, u8 *has_session, u8 *dup_open)\n{")
+            .unwrap()
+            .1;
+        assert!(facts.contains("slot->minor != NV_RS_CAP_MINOR_MIG_CONFIG"));
     }
 }

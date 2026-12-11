@@ -34,10 +34,10 @@ unsafe extern "C" {
     fn nv_rs_ga10x_route_trace() -> bool;
     fn nv_rs_os_capable_admin() -> bool;
     fn nv_rs_os_capable_nice() -> bool;
-    /// Dup the caller's MIG config cap fd onto this `0xc639` session. `0` on success.
-    /// `0x56` when the caps device is not registered. Runs under the RM lock.
+    /// Dup the caller's nvidia-caps `minor` fd onto this `0xc639`/`0xc640` session. `0` on
+    /// success. `0x56` when the caps device is not registered. Runs under the RM lock.
     #[cfg(not(test))]
-    fn nv_rs_mig_cap_acquire(client: u32, object: u32, cap_descriptor: u64) -> u32;
+    fn nv_rs_mig_cap_acquire(client: u32, object: u32, minor: u32, cap_descriptor: u64) -> u32;
     /// `has_session` / `dup_open` for `client`, sampled now. Both are `0` or `1`.
     #[cfg(not(test))]
     fn nv_rs_mig_cap_facts(client: u32, has_session: *mut u8, dup_open: *mut u8);
@@ -1014,13 +1014,14 @@ fn release_mig_config_object(client: u32, object: u32) {
     }
 }
 
-/// After the host accepted `0xc639`. A failed cap acquire revokes that object.
+/// After the host accepted `0xc639` or `0xc640`. A failed cap acquire revokes that object.
 fn bind_mig_config_session(
     node: &mut Node,
     os: &mut dyn nv_rs_core::rmapi::memory::OsMemory,
     owner: u64,
     client: u32,
     object: u32,
+    minor: u32,
     params: &[u8],
     top: &mut [u8],
     st_off: usize,
@@ -1033,11 +1034,11 @@ fn bind_mig_config_session(
     let st = {
         #[cfg(not(test))]
         unsafe {
-            nv_rs_mig_cap_acquire(client, object, cap)
+            nv_rs_mig_cap_acquire(client, object, minor, cap)
         }
         #[cfg(test)]
         {
-            let _ = (client, object, cap);
+            let _ = (client, object, minor, cap);
             ST_NOT_SUPPORTED
         }
     };
@@ -3757,10 +3758,12 @@ pub(crate) fn post(
                 return;
             }
             let (client, parent, object, class) = (rd(top, 0), rd(top, 4), rd(top, 8), rd(top, 12));
-            // `0xc639` is CPU-RM only. The host object is already in the table; the cap
-            // dup is taken here, and a failed acquire removes that object before return.
-            if class == 0xc639 {
-                bind_mig_config_session(node, os, owner, client, object, params, top, st_off);
+            // `0xc639`/`0xc640` are CPU-RM only. The host object is already in the table; the
+            // cap dup is taken here, and a failed acquire removes that object before return.
+            if let Some(minor) = nv_rs_core::rmapi::status::mig_session_cap_minor(class) {
+                bind_mig_config_session(
+                    node, os, owner, client, object, minor, params, top, st_off,
+                );
                 return;
             }
             if let Some(st) = post_alloc(node, client, parent, object, class, params, owner) {
