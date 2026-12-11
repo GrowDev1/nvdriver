@@ -9,7 +9,7 @@ SCRIPT = Path(__file__).resolve().parents[2] / "gpu-trials/tools/gb202/gb202_ext
 
 
 class Gb202MigTraceTests(unittest.TestCase):
-    def replay_create(self, trace, rc, gi_only_delete_rc=0, gi_only_delete_confirmed=True):
+    def replay_create(self, trace, rc, gi_only_delete_rc=0, gi_only_delete_confirmed=True, env=""):
         stale = "[  100.000001] nvidia_rs: rt RM_CONTROL cmd=0x20800174 status=0x65 size=392"
         noise = "[  100.000004] nvidia_rs: rt RM_CONTROL cmd=0x20800175 status=0x1b size=1864"
         gi_create = "[  100.000002] nvidia_rs: ga10x: mig gi cap (gpu, swizz, minor, present) 0 3 1e 1"
@@ -24,9 +24,14 @@ class Gb202MigTraceTests(unittest.TestCase):
                 ["sh", "-s"],
                 input=f"""
 dmesg() {{ :; }}
+{env}
 {definitions}
 SMI=$(command -v sh)
 RUN() {{
+    printf '%s\\n' "$*" >> calls
+    for a in "$@"; do
+        case $a in NVREC_OUT=*) printf '%s\\n' 'NVREC1 pid=1 seq=1' 'NVREC1 pid=1 seq=2' > "${{a#NVREC_OUT=}}";; esac
+    done
     case " $* " in
         *" --query-gpu=mig.mode."*) printf '%s\\n' 'Enabled, Enabled';;
         *" -lgip "*) printf '%s\\n' '0 MIG 1g.24gb 14 4/4';;
@@ -59,8 +64,10 @@ check_mig
                 text=True,
                 capture_output=True,
             )
+            self.calls = Path(work, "calls").read_text(encoding="utf-8").splitlines()
         self.assertEqual(out.returncode, 0, out.stderr)
         lines = out.stdout.splitlines()
+        self.lines = lines
         self.assertEqual(
             [line for line in lines if line.startswith("MIG_TRACE [")],
             [f"MIG_TRACE {line}" for line in [gi_create, gi_delete, *trace]],
@@ -125,6 +132,38 @@ check_mig
         result = self.replay_create([], 0, gi_only_delete_confirmed=False)
         self.assertEqual(result["mig_gi_only_delete_rc"], 0)
         self.assertFalse(result["passed"])
+
+    def test_nvrec_records_only_the_ci_create_between_markers(self):
+        for env in ("NVREC=1", "set -- nvrec"):
+            with self.subTest(env=env):
+                result = self.replay_create([], 0, env=f"{env}\nNVREC_SO=./rec.so\nNVREC_DIR=.\n: > rec.so")
+                self.assertTrue(result["passed"])
+                preloaded = [c for c in self.calls if "LD_PRELOAD=" in c]
+                self.assertEqual(len(preloaded), 1, self.calls)
+                self.assertIn("env LD_PRELOAD=./rec.so NVREC_OUT=./nvrec.gi-ci-create ", preloaded[0])
+                self.assertTrue(preloaded[0].endswith(" mig -i 0 -cgi 14 -C"), preloaded[0])
+                begin = self.lines.index("MIG_TRACE phase gi-ci-create begin")
+                end = self.lines.index("MIG_TRACE phase gi-ci-create rc=0")
+                self.assertEqual(
+                    [line for line in self.lines[begin:end] if line.startswith("NVREC")],
+                    [
+                        "NVREC_BEGIN gi-ci-create",
+                        "NVREC gi-ci-create NVREC1 pid=1 seq=1",
+                        "NVREC gi-ci-create NVREC1 pid=1 seq=2",
+                        "NVREC_END gi-ci-create lines=2",
+                    ],
+                )
+
+    def test_nvrec_without_the_shim_runs_unrecorded_and_says_so(self):
+        result = self.replay_create([], 0, env="NVREC=1\nNVREC_SO=./absent.so\nNVREC_DIR=.")
+        self.assertTrue(result["passed"])
+        self.assertFalse([c for c in self.calls if "LD_PRELOAD=" in c])
+        self.assertIn("NVREC_ERR gi-ci-create missing ./absent.so", self.lines)
+
+    def test_default_run_has_no_recorder(self):
+        self.replay_create([], 0)
+        self.assertFalse([c for c in self.calls if "LD_PRELOAD=" in c or "NVREC" in c])
+        self.assertFalse([line for line in self.lines if line.startswith("NVREC")])
 
     def test_successful_run_emits_mig9_acceptance_lines(self):
         trace = [

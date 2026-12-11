@@ -8,6 +8,13 @@ export LD_LIBRARY_PATH="$U580:$U580/lib:${LD_LIBRARY_PATH:-}"
 export PYTHONPATH="$REPO/target/sp312:${PYTHONPATH:-}"
 G=/dev/nvidia-rs-rmapi-gpu0
 L="python3 $REPO/tools/rmapi_namespace_launcher.py --gpu-node 0=$G --bdf 0=0000:01:00.0 --workdir /tmp/ns$$-"
+# NVREC=1, or the argument "nvrec" (run_guest.sh can append arguments but not set env), runs the MIG
+# gi-ci-create step under the ioctl recorder $NVREC_SO and prints its record between NVREC_BEGIN and NVREC_END.
+if [ "${1:-}" = nvrec ]; then
+    NVREC=1
+fi
+NVREC_SO=${NVREC_SO:-$OUT/ioctl_rec.so}
+NVREC_DIR=${NVREC_DIR:-/tmp}
 
 dmesg -n 1 2>/dev/null || true
 DMESG0=$(dmesg | wc -l | tr -d ' \t')
@@ -185,8 +192,23 @@ mig_step() {
         /^\[[[:space:]]*[0-9]+\.[0-9]+\]/ { stamp = substr($0, 2, index($0, "]") - 2) + 0 }
         END { printf "%.6f", stamp }')
     printf 'MIG_TRACE phase %s begin\n' "$mig_phase"
-    RUN mig "$SMI" "$@" >/tmp/smi.o 2>&1
+    mig_rec=""
+    if [ "${NVREC:-0}" = 1 ] && [ "$mig_phase" = gi-ci-create ]; then
+        if [ -f "$NVREC_SO" ]; then
+            rm -f "$NVREC_DIR/nvrec.$mig_phase"
+            mig_rec="env LD_PRELOAD=$NVREC_SO NVREC_OUT=$NVREC_DIR/nvrec.$mig_phase"
+        else
+            printf 'NVREC_ERR %s missing %s\n' "$mig_phase" "$NVREC_SO"
+        fi
+    fi
+    # shellcheck disable=SC2086
+    RUN mig $mig_rec "$SMI" "$@" >/tmp/smi.o 2>&1
     mig_rc=$?
+    if [ -n "$mig_rec" ]; then
+        printf 'NVREC_BEGIN %s\n' "$mig_phase"
+        sed "s/^/NVREC $mig_phase /" "$NVREC_DIR/nvrec.$mig_phase" 2>/dev/null
+        printf 'NVREC_END %s lines=%s\n' "$mig_phase" "$(cat "$NVREC_DIR/nvrec.$mig_phase" 2>/dev/null | wc -l | tr -d ' ')"
+    fi
     mig_trace_since "$mig_stamp"
     sed "s/^/SMI_OUT $mig_label /" /tmp/smi.o
     printf 'MIG_TRACE phase %s rc=%s\n' "$mig_phase" "$mig_rc"
