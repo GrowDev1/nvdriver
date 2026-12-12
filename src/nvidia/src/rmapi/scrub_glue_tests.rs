@@ -1455,3 +1455,110 @@ fn pinned_span_survives_a_waited_teardown() {
     );
     assert_eq!(grant(&mut table, &mut engine), Err(status::NO_MEMORY));
 }
+
+/// R2 HIGH-1. Pinned frees of frames 2, 0, 1 coalesce into slots [1F, 3F) then [0, 1F): the
+/// covering slot comes after the inner one. The heap zero must still submit frame 3, the one
+/// free frame no pin covers, and not report the whole gap as pinned.
+#[test]
+fn heap_zero_clips_pinned_spans_in_any_slot_order() {
+    let mut table = memory::Table::new();
+    let mut engine = Scripted::live();
+    engine.pins.push((0, 3 * PAGE_64K));
+    for frame in [2u64, 0, 1] {
+        channel::scrub_freed_video(&mut table, &mut engine, 7, frame * PAGE_64K, PAGE_64K, 0);
+    }
+    assert!(table.has_pinned(7));
+    assert!(rev10_boot(&mut table, &mut engine));
+    assert_eq!(engine.submitted, [(3 * PAGE_64K, PAGE_64K, 1)]);
+    assert!(table.heap_zeroed(7));
+}
+
+/// R2 HIGH-1, the other edge. A pin on the last frame: the run before it is zeroed, and
+/// the gap that is all pin is skipped, not submitted as an empty or wrapped run.
+#[test]
+fn heap_zero_stops_at_a_pin_on_the_last_frame() {
+    let mut table = memory::Table::new();
+    let mut engine = Scripted::live();
+    engine.pins.push((3 * PAGE_64K, PAGE_64K));
+    channel::scrub_freed_video(&mut table, &mut engine, 7, 3 * PAGE_64K, PAGE_64K, 0);
+    assert!(rev10_boot(&mut table, &mut engine));
+    assert_eq!(engine.submitted, [(0, 3 * PAGE_64K, 1)]);
+    assert!(table.heap_zeroed(7));
+}
+
+/// R2 MED-2, Held at entry. A free while the client may still be writing is blocked, but a
+/// piece under a BAR1 pin is recorded pinned, not parked: recovery must not zero it.
+#[test]
+fn held_free_of_a_pinned_piece_stays_pinned_not_parked() {
+    let (mut table, mut engine) = armed();
+    engine.pins.push((0, PAGE_64K));
+    engine.unclean = true;
+    free_frame(&mut table, &mut engine);
+    assert!(table.video_held(7));
+    assert!(
+        table.has_pinned(7),
+        "blocked pinned piece was not recorded pinned"
+    );
+    assert!(!table.has_parked(7), "blocked pinned piece was parked");
+    engine.unclean = false;
+    assert_eq!(grant(&mut table, &mut engine), Err(status::NO_MEMORY));
+    assert!(
+        !covers(&engine.zeros, 0),
+        "recovery zeroed a pinned frame: {:?}",
+        engine.zeros
+    );
+    assert!(table.has_pinned(7));
+}
+
+/// R2 MED-2, failed zero. A scattered free with one piece under a pin and one piece whose CPU
+/// zero fails blocks the whole free. Recovery zeros the failed piece and leaves the pinned one.
+#[test]
+fn failed_zero_of_a_scattered_free_keeps_the_pinned_piece_pinned() {
+    let (mut table, mut engine) = armed();
+    let v = rev7_scattered_two_frames(&mut table);
+    engine.active = false;
+    engine.pins.push((0, PAGE_64K));
+    engine.fail_zeros = 1;
+    rev7_frees(&mut table, &mut engine, &v);
+    assert!(table.video_held(7));
+    assert!(table.has_pinned(7));
+    assert!(!covers(&engine.zeros, 0));
+    let mut block = video_block();
+    let _ = gpu::grant_client_video(
+        &mut table,
+        &mut engine,
+        7,
+        &mut block,
+        &frame_region(2 * PAGE_64K),
+        false,
+    );
+    assert!(
+        !covers(&engine.zeros, 0),
+        "recovery zeroed the pinned piece: {:?}",
+        engine.zeros
+    );
+    assert!(covers(&engine.zeros, 2 * PAGE_64K));
+    assert!(table.has_pinned(7));
+}
+
+/// R2 LOW-3. A pinned span stays occupied until a grant releases it, so the heap counts must
+/// still include it after the pin itself has retired.
+#[test]
+fn heap_stats_count_a_pinned_span_after_the_pin_retires() {
+    let (mut table, mut engine) = armed();
+    engine.pins.push((0, PAGE_64K));
+    free_frame(&mut table, &mut engine);
+    engine.pins.clear();
+    let heap = memory::Extent {
+        base: 0,
+        last: 4 * PAGE_64K - 1,
+    };
+    assert_eq!(
+        table.video_heap_stats_with_base_and_engine(&mut engine, 7, heap),
+        Ok((PAGE_64K, 3 * PAGE_64K, PAGE_64K))
+    );
+    assert_eq!(
+        table.video_allocated_bytes_with_engine(&mut engine, 7),
+        Ok(PAGE_64K)
+    );
+}

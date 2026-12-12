@@ -3307,6 +3307,18 @@ impl<A: RmAlloc> Table<A> {
                 return Err(status::INSUFFICIENT_RESOURCES);
             }
         }
+        // A pinned span (a free under a pin, held until a grant releases it) occupies
+        // after the pin itself has retired (R2 LOW-3).
+        for span in self.scrub_spans.iter().flatten() {
+            if span.gpu == gpu && span.pinned {
+                if !self.scratch.try_push(Extent {
+                    base: span.base,
+                    last: span.last,
+                }) {
+                    return Err(status::INSUFFICIENT_RESOURCES);
+                }
+            }
+        }
         let scratch = &mut self.scratch;
         if !engine.visit_bar1_pinned_vram(gpu, &mut |base, bytes| {
             if bytes == 0 {
@@ -3781,28 +3793,34 @@ impl<A: RmAlloc> Table<A> {
     /// The first run of `gap` that no pinned span of `gpu` covers. `None`: a pin covers
     /// all of it. A heap zero must not write a pinned frame.
     pub fn clip_pinned(&self, gpu: u32, gap: Extent) -> Option<Extent> {
-        let mut out = gap;
+        // Phase 1: move `base` past every pinned span that covers it, against the ORIGINAL
+        // `gap.last`, until no span covers it. The spans are in slot order, not address
+        // order, so one pass is not enough: a span later in the table can cover the new
+        // `base`. Phase 2: cut `last` at the first pinned span that starts inside the run.
+        // Cutting in phase 1 made the result depend on slot order (R2 HIGH-1).
+        let mut base = gap.base;
         loop {
             let mut moved = false;
             for span in self.scrub_spans.iter().flatten() {
-                if span.gpu != gpu || !span.pinned {
-                    continue;
-                }
-                if span.base <= out.base && span.last >= out.base {
-                    let next = span.last.checked_add(1)?;
-                    if next > out.last {
-                        return None;
-                    }
-                    out.base = next;
+                if span.gpu == gpu && span.pinned && span.base <= base && span.last >= base {
+                    base = span.last.checked_add(1)?;
                     moved = true;
-                } else if span.base > out.base && span.base <= out.last {
-                    out.last = span.base - 1;
                 }
             }
             if !moved {
-                return Some(out);
+                break;
             }
         }
+        if base > gap.last {
+            return None;
+        }
+        let mut last = gap.last;
+        for span in self.scrub_spans.iter().flatten() {
+            if span.gpu == gpu && span.pinned && span.base > base && span.base <= last {
+                last = span.base - 1;
+            }
+        }
+        Some(Extent { base, last })
     }
 
     /// Allocates video memory under scrub-on-free.
@@ -5057,7 +5075,7 @@ impl<A: RmAlloc> Table<A> {
         gpu: u32,
     ) -> Result<u64, NvStatus> {
         engine.retry_bar1_pending_unmaps(gpu);
-        if !engine.has_bar1_pinned_vram(gpu) {
+        if !engine.has_bar1_pinned_vram(gpu) && !self.has_pinned(gpu) {
             return self.video_allocated_bytes(gpu);
         }
         let merged_len = self.collect_occupied_with_engine(engine, gpu)?;
@@ -5103,7 +5121,7 @@ impl<A: RmAlloc> Table<A> {
             return Ok((0, 0, region.base));
         }
         engine.retry_bar1_pending_unmaps(gpu);
-        if !engine.has_bar1_pinned_vram(gpu) {
+        if !engine.has_bar1_pinned_vram(gpu) && !self.has_pinned(gpu) {
             return self.video_heap_stats_with_base(gpu, region);
         }
         let merged_len = self.collect_occupied_with_engine(engine, gpu)?;

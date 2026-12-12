@@ -1305,11 +1305,14 @@ pub fn release_video_scrub(
 
 /// A free that cannot be zeroed now: the client may still be writing, or a zero
 /// failed. Hold the gpu and park every piece, so recovery zeros them before the
-/// next grant. A record that does not land closes the gpu, so a later arm cannot
-/// grant those frames Clean.
+/// next grant. A piece a dynamic BAR1 translation still reaches is pinned, not
+/// parked: recovery must not zero it while the translation is live (R2 MED-2).
+/// A record that does not land closes the gpu, so a later arm cannot grant those
+/// frames Clean.
 #[inline(never)]
 fn note_blocked_free<A: RmAlloc>(
     memory: &mut memory::Table<A>,
+    engine: &dyn Engine,
     gpu: u32,
     offset: u64,
     bytes: u64,
@@ -1327,7 +1330,12 @@ fn note_blocked_free<A: RmAlloc>(
     while i < n {
         let ext = memory.staged_video_extent(i);
         let len = ext.last.saturating_sub(ext.base).saturating_add(1);
-        if !memory.mark_parked(gpu, ext.base, len) {
+        let landed = if engine.bar1_pins_overlap_vram(gpu, ext.base, ext.last) {
+            memory.mark_pinned(gpu, ext.base, len)
+        } else {
+            memory.mark_parked(gpu, ext.base, len)
+        };
+        if !landed {
             memory.disarm_scrub(gpu);
             return;
         }
@@ -1351,7 +1359,7 @@ pub fn scrub_freed_video<A: RmAlloc>(
     // Settle before collect. A free during a hold is parked, not named by the
     // live semaphore. Collecting first would drop a span this free did not submit.
     if matches!(settle_scrub_fault(memory, engine, gpu), ScrubSettle::Held) {
-        note_blocked_free(memory, gpu, offset, bytes, scatter_id);
+        note_blocked_free(memory, engine, gpu, offset, bytes, scatter_id);
         return;
     }
     if let Some(done) = engine.video_scrub_sample(gpu) {
@@ -1399,7 +1407,7 @@ pub fn scrub_freed_video<A: RmAlloc>(
                 if engine.video_scrub_sync_zero(gpu, ext.base, len) != status::OK {
                     // One piece failed. Park the whole free. A mark that does not
                     // land closes the gpu, so a later piece cannot come back Clean.
-                    note_blocked_free(memory, gpu, offset, bytes, scatter_id);
+                    note_blocked_free(memory, engine, gpu, offset, bytes, scatter_id);
                     return;
                 }
                 channel_down = true;
@@ -1412,7 +1420,7 @@ pub fn scrub_freed_video<A: RmAlloc>(
             // every piece. A mark that does not land closes the gpu.
             if len != 0 && engine.video_scrub_sync_zero(gpu, ext.base, len) != status::OK {
                 if memory.scrub_armed(gpu) {
-                    note_blocked_free(memory, gpu, offset, bytes, scatter_id);
+                    note_blocked_free(memory, engine, gpu, offset, bytes, scatter_id);
                 }
                 return;
             }
