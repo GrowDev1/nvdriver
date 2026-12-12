@@ -93,10 +93,13 @@ pub const fn force_64k_for_aperture(aperture_bytes: u64) -> bool {
 /// [`map_static_then_dynamic`] returns `NV_ERR_NO_MEMORY` (`0x51`).
 pub const GA10X_DYNAMIC_TAIL_MAX: u64 = 0x1000_0000;
 
-/// Client video memory kept 1:1 above the probe page so the modeset heap
-/// (`rmapi_node::modeset_vram_alloc`: `[client_base, bar1_mapped)`) holds one 4K scanout
-/// buffer plus a cursor. 3840 x 2160 x 4 bytes is 0x1fb_0000 after 64 KiB rounding; the
-/// largest cursor is 256 x 256 x 4 = 0x4_0000; together 0x1ff_0000 < 32 MiB.
+/// BAR1 coverage kept 1:1 above the probe page so the modeset heap
+/// (`rmapi_node::modeset_vram_alloc`: `[client_base, bar1_mapped)`) can hold one 4K scanout
+/// buffer plus a cursor. Pitch-linear 3840 x 2160 x 4 bytes is 0x1fb_0000 after 64 KiB
+/// rounding (block-linear, 2176 rows: 0x1fe_0000); the largest cursor is 256 x 256 x 4 =
+/// 0x4_0000. The 2 MiB alignment of the prefix adds up to 2 MiB on top. This reserves BAR1
+/// coverage only, not video memory: the heap is shared, first-fit, and a scanout allocation
+/// that finds it taken falls back to system memory.
 pub const GA10X_MODESET_BAR1_RESERVE: u64 = 0x200_0000;
 
 /// First byte of a split GA10x aperture that may become tail: the end of the kernel pool
@@ -110,6 +113,25 @@ pub const fn ga10x_static_floor(int_top: u64, client_base: u64) -> u64 {
     } else {
         client_floor
     }
+}
+
+/// The 1:1 prefix of a GA10x BAR1 that cannot cover video memory, or `None` for a full 1:1
+/// window. The split happens exactly when `bar1_identity_extent` truncates the window
+/// (`bar1_size < fb_length`): a BAR1 equal to or larger than video memory (ReBAR 8/8 or
+/// 16/16 GiB) stays 1:1 as before. GV100's [`should_use_dynamic_bar1`] keeps a 4 MiB margin
+/// because its static map stops at `aperture - 4 MiB`; the GA10x window has no such reserve
+/// (the v3 doorbell slot never splits), so that margin would split full-BAR cards.
+#[inline]
+pub const fn ga10x_static_prefix(
+    bar1_size: u64,
+    fb_length: u64,
+    int_top: u64,
+    client_base: u64,
+) -> Option<u64> {
+    if bar1_size >= fb_length {
+        return None;
+    }
+    short_static_prefix(bar1_size, ga10x_static_floor(int_top, client_base))
 }
 
 /// 2 MiB-aligned 1:1 prefix of a split GA10x aperture: at least `floor` (the end of the
@@ -1961,6 +1983,28 @@ mod tests {
         assert_eq!(BAR1 - prefix, 142 << 20);
         assert_eq!((BAR1 - prefix) >> 21, 71);
         assert_eq!(ga10x_static_floor(0x0800_0000, CLIENT_BASE), 0x0800_0000);
+    }
+
+    /// Only a BAR1 shorter than video memory is split. ReBAR cards whose BAR1 equals video
+    /// memory (RTX A4000 16/16 GiB, 8/8 GiB) and cards with a larger BAR1 keep the whole card
+    /// 1:1, as the base tree did; the GV100 predicate with its 4 MiB margin would split them.
+    #[test]
+    fn ga10x_splits_only_a_bar1_shorter_than_video_memory() {
+        const GIB: u64 = 1 << 30;
+        const BASE: u64 = 0x0510_0000;
+        assert_eq!(ga10x_static_prefix(16 * GIB, 16 * GIB, BASE, BASE), None);
+        assert_eq!(ga10x_static_prefix(8 * GIB, 8 * GIB, BASE, BASE), None);
+        assert!(should_use_dynamic_bar1(16 * GIB, 16 * GIB - 1));
+        assert_eq!(ga10x_static_prefix(32 * GIB, 24 * GIB, BASE, BASE), None);
+        assert_eq!(
+            ga10x_static_prefix(16 * GIB, 16 * GIB + 1, BASE, BASE),
+            Some(16 * GIB - 0x1000_0000)
+        );
+        // A4500: 256 MiB BAR1 over 20 GiB.
+        assert_eq!(
+            ga10x_static_prefix(0x1000_0000, 20 * GIB, BASE, BASE),
+            Some(0x0720_0000)
+        );
     }
 
     /// `kbusGetStaticFbAperture_TU102` with one contiguous range whose limit is past the

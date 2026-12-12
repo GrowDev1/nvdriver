@@ -2305,6 +2305,15 @@ impl Ga10xGpu {
     /// modeset map on GA10x has to move this call outside the node lock first.
     fn close_bar1_tail(&self) {
         if self.mem.bar1_dyn_active() {
+            let (peak, slots) = self.mem.bar1_tail_peak();
+            ga10x_gsp::note(
+                self.pci,
+                b"BAR1 tail peak use (slots in use, slots)\0",
+                peak,
+                slots,
+                0,
+                0,
+            );
             unsafe { nv_rs_rmapi_revoke_runtime_userd(self.gpu_id, false) };
         }
     }
@@ -3076,6 +3085,43 @@ mod tests {
         assert_eq!(unsafe { nv_rs_test_split_bar1_ready_calls(&mut id) }, 1);
         assert_eq!(unsafe { nv_rs_test_split_bar1_close_calls(&mut id, &mut pm_lost) }, 1);
         unsafe { nv_rs_test_split_bar1_arm(false) };
+    }
+
+    /// `bar1_identity` writes 1:1 PD0 entries only below the prefix (A4500: 57 of the 128 entries
+    /// of its one PD0 page), so a tail slot never carries a stale 1:1 translation; without a
+    /// prefix the whole window is 1:1. PD1 gets one entry per PD0 page, PD2 one for PD1.
+    #[test]
+    fn identity_tables_stop_at_the_prefix() {
+        const PD0: u64 = 0x30_0000;
+        const PD1: u64 = 0x31_0000;
+        let mut device = unsafe { Heap::<Ga10xGpu>::zeroed() }.unwrap();
+        let gpu = device.get();
+        gpu.mem.test_split_bar1(0x1000_0000, 20 << 30, 0x0720_0000);
+        let mut writes = [(0u64, 0u64); 192];
+        let mut n = 0usize;
+        let mut record = |at: u64, v: u64| {
+            writes[n] = (at, v);
+            n += 1;
+        };
+
+        let len = gpu.mem.bar1_identity_tables(PD0, PD1, 1, 2, Some(0x0720_0000), 0x1000_0000, &mut record);
+        assert_eq!(len, 0x0720_0000);
+        let pd0_entries = writes[..n].iter().filter(|(at, _)| (PD0..PD0 + 0x1000).contains(at));
+        assert_eq!(pd0_entries.clone().count(), 57);
+        assert!(pd0_entries.clone().all(|(at, v)| *at < PD0 + 57 * 16 && *v != 0));
+        assert_eq!(n, 57 + 2, "one PD1 entry for the PD0 page and one PD2 entry for PD1");
+        assert_eq!((writes[57].0, writes[58].0), (PD1, PD1 + 0x1000));
+        assert!(writes[57].1 != 0 && writes[58].1 != 0);
+
+        n = 0;
+        let mut record = |at: u64, v: u64| {
+            writes[n] = (at, v);
+            n += 1;
+        };
+        let len = gpu.mem.bar1_identity_tables(PD0, PD1, 1, 2, None, 0x1000_0000, &mut record);
+        assert_eq!(len, 0x1000_0000);
+        assert_eq!(n, 128 + 2);
+        gpu.mem.fini();
     }
 
     #[test]

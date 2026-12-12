@@ -168,6 +168,8 @@ pub(crate) struct Ga10xMem {
     bar1_inval: fw::Bar1Invalidate,
     bar1_dyn: bar1_dynamic::DynamicBar1Allocator<KernelAlloc>,
     bar1_slots: [Bar1DynSlot; BAR1_DYN_SLOTS],
+    /// High-water mark of tail slots in use (a page table or a huge mapping), for the teardown log.
+    bar1_slots_peak: u32,
 }
 
 impl Ga10xMem {
@@ -221,6 +223,7 @@ impl Ga10xMem {
         self.bar1_dyn.clear_and_free();
         self.bar1_prefix = 0;
         self.bar1_pd0 = 0;
+        self.bar1_slots_peak = 0;
         self.bar1_slots = [Bar1DynSlot {
             pt64k: 0,
             pt4k: 0,
@@ -783,32 +786,26 @@ impl Ga10xMem {
             self.free(pd1, uppers << 12);
             return Err(ENOMEM);
         };
-        // A short BAR over a large framebuffer keeps a 1:1 prefix and leaves the rest of the
+        // A BAR shorter than the framebuffer keeps a 1:1 prefix and leaves the rest of the
         // aperture as a dynamic tail (`kbusMapFbAperture_GM107`). v3 keeps the full window: the
         // doorbell owns the last 2 MiB. The prefix has to cover the kernel pool (its BAR1 WC map
         // is 1:1), `bar1_check`'s probe page (`bar1_probe_va`: the second client page) and the
         // modeset heap's scanout buffer (`GA10X_MODESET_BAR1_RESERVE`).
-        let video_last = self.info.fb_length.saturating_sub(1);
-        let prefix = if !self.v3 && bar1_dynamic::should_use_dynamic_bar1(self.bar1_size, video_last)
-        {
-            let floor = bar1_dynamic::ga10x_static_floor(self.int_top, self.client_base);
-            bar1_dynamic::short_static_prefix(self.bar1_size, floor).filter(|p| *p < vram)
-        } else {
+        let prefix = if self.v3 {
             None
+        } else {
+            bar1_dynamic::ga10x_static_prefix(
+                self.bar1_size,
+                self.info.fb_length,
+                self.int_top,
+                self.client_base,
+            )
+            .filter(|p| *p < vram)
         };
-        let static_len = prefix.unwrap_or(vram);
-        let mut va = 0u64;
-        while va < static_len {
-            let pte = self.pte(va, false, 0, false, false);
-            self.wr64(pd0 + (va >> 21) * 16, pte);
-            va += 2 << 20;
-        }
-        for i in 0..n_pd0 as u64 {
-            self.wr64(pd1 + 8 * i, self.pde(pd0 + (i << 12)));
-        }
-        for i in 1..uppers {
-            self.wr64(pd1 + (i << 12), self.pde(pd1 + ((i - 1) << 12)));
-        }
+        let static_len =
+            self.bar1_identity_tables(pd0, pd1, n_pd0 as u64, uppers, prefix, vram, &mut |at, v| {
+                self.wr64(at, v)
+            });
         let mut small = None;
         if self.v3 {
             let Some(pt) = self.alloc_top(0x1000, 0x1000) else {
@@ -907,6 +904,35 @@ impl Ga10xMem {
             root,
         );
         Ok(())
+    }
+
+    /// Writes the 1:1 window's tables through `wr`: PD0 entries (2 MiB pages) for `[0, prefix)`
+    /// when there is a prefix, else for `[0, vram)`; then one PD1 entry per PD0 page and the
+    /// upper directories. Returns the 1:1 length. PD0 entries at or above it keep the zero
+    /// `alloc` gave them (invalid), so a tail slot never has a stale 1:1 translation under it.
+    pub(crate) fn bar1_identity_tables(
+        &self,
+        pd0: u64,
+        pd1: u64,
+        n_pd0: u64,
+        uppers: u64,
+        prefix: Option<u64>,
+        vram: u64,
+        wr: &mut impl FnMut(u64, u64),
+    ) -> u64 {
+        let static_len = prefix.unwrap_or(vram);
+        let mut va = 0u64;
+        while va < static_len {
+            wr(pd0 + (va >> 21) * 16, self.pte(va, false, 0, false, false));
+            va += 2 << 20;
+        }
+        for i in 0..n_pd0 {
+            wr(pd1 + 8 * i, self.pde(pd0 + (i << 12)));
+        }
+        for i in 1..uppers {
+            wr(pd1 + (i << 12), self.pde(pd1 + ((i - 1) << 12)));
+        }
+        static_len
     }
 
     /// Zeroes newly allocated video memory (4-byte aligned, typically 4 KiB granular): it may hold
@@ -1974,7 +2000,19 @@ impl Ga10xMem {
             let _ = self.bar1_inval.issue(self, self.info.bar1_pde);
             return Err(status::TIMEOUT);
         }
+        let mut in_use = 0u32;
+        for slot in &self.bar1_slots {
+            if slot.pt64k != 0 || slot.pt4k != 0 || slot.huge {
+                in_use += 1;
+            }
+        }
+        self.bar1_slots_peak = self.bar1_slots_peak.max(in_use);
         Ok(())
+    }
+
+    /// `(high-water mark of tail slots in use, tail slots)`, for the teardown log line.
+    pub(crate) fn bar1_tail_peak(&self) -> (u64, u64) {
+        (u64::from(self.bar1_slots_peak), BAR1_DYN_SLOTS as u64)
     }
 
     fn bar1_slot_index(&self, va: u64) -> Option<usize> {

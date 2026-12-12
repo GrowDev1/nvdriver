@@ -2345,7 +2345,7 @@ mod tests {
     const GPU: u32 = 0x0003_0007;
     const BAR1: u64 = 0x1000_0000;
     const FB: u64 = 20 << 30;
-    const PREFIX: u64 = 0x0520_0000;
+    const PREFIX: u64 = 0x0720_0000;
     /// `tests/kernel-unit/ffi.c`: BAR1 bus address the kernel phys fake adds to the offset.
     const BAR1_PHYS: u64 = 0x6000_0000_0000;
 
@@ -2395,6 +2395,9 @@ mod tests {
 
             os.unmap_video_cookie(GPU, addr_b, cookie_b);
             assert!(!vma(1).2);
+            // Both maps used the one recycled slot: the high-water mark is one slot of 128.
+            let peak = crate::ga10x::get(GPU).map(|g| g.mem.bar1_tail_peak());
+            assert_eq!(peak, Some((1, 128)));
 
             // Inside the prefix: BAR1 offset = video address, plain record, nothing to revoke.
             let (_, cookie) = os.map_video_with_cookie(GPU, 0x1000, 0x1000, false, 13).unwrap();
