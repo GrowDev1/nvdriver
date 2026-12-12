@@ -2296,9 +2296,24 @@ impl Ga10xGpu {
     /// Closes dynamic BAR1 admission for this GPU and zaps every user VMA of a tail VA before
     /// `Ga10xMem::fini` forgets the tail. Same C path as `rmapi_node::deactivate_runtime`;
     /// `nv_rs_rmapi_lock` may be held (`nv_rs_rmapi_lock -> nv_rs_dyn_bar1_revoke_lock`).
+    ///
+    /// Runs under `nv_rs_rmapi_node_lock` (`end_with_restore`). The C path ends in the modeset
+    /// revoke callback, whose `nv_rs_modeset_bar1_unmap` takes `nv_rs_rm_api_lock` and
+    /// `nv_rs_rmapi_node_lock` again: that call must stay unreachable here. It is, because a
+    /// GA10x modeset entry never holds a BAR1 cookie (`rmapi_node::modeset_bar1_map` serves
+    /// `bar1_dynamic_active` GPUs only, and the callback skips cookie-less entries). A dynamic
+    /// modeset map on GA10x has to move this call outside the node lock first.
     fn close_bar1_tail(&self) {
         if self.mem.bar1_dyn_active() {
             unsafe { nv_rs_rmapi_revoke_runtime_userd(self.gpu_id, false) };
+        }
+    }
+
+    /// Admits cookie-tracked user maps of tail VAs once the GPU is published; without it every
+    /// tail map fails with `NV_ERR_INVALID_STATE` (`0x56`). Pairs with [`Self::close_bar1_tail`].
+    fn admit_bar1_tail(&self) {
+        if self.mem.bar1_dyn_active() {
+            unsafe { nv_rs_rmapi_dyn_bar1_ready(self.gpu_id) };
         }
     }
 
@@ -2606,10 +2621,7 @@ fn boot(pci: *mut c_void, gpu_id: u32) -> Result<(), i32> {
                 slot.retire_lost_boot(h, gpu_id, cur_dsn);
                 return Err(EIO);
             }
-            if h.get().mem.bar1_dyn_active() {
-                // Tail VAs are mapped through cookie-tracked records: admit them now.
-                unsafe { nv_rs_rmapi_dyn_bar1_ready(gpu_id) };
-            }
+            h.get().admit_bar1_tail();
             let _ = h.into_raw();
             #[cfg(not(test))]
             drop(publish_guard);
@@ -3030,6 +3042,41 @@ mod tests {
         nv_rs_gpu_pm_suspend_cleanup, reset_native_quarantine_for_test, test_quarantine_lock,
         PM_QUARANTINE_BOOT_IN_PROGRESS, PM_QUARANTINE_NONE, PM_QUARANTINE_PERMANENT,
     };
+
+    // `tests/kernel-unit/ffi.c`: the tail admission calls the split-BAR1 fixture recorded.
+    unsafe extern "C" {
+        fn nv_rs_test_split_bar1_arm(on: bool);
+        fn nv_rs_test_split_bar1_ready_calls(gpu_id: *mut u32) -> u32;
+        fn nv_rs_test_split_bar1_close_calls(gpu_id: *mut u32, pm_lost: *mut bool) -> u32;
+    }
+
+    /// `admit_bar1_tail` and `close_bar1_tail` each call the C tail admission once, with this
+    /// GPU's id (closure is not a PM loss), and only while a tail is live: after
+    /// `Ga10xMem::fini` neither calls out.
+    #[test]
+    fn tail_admission_opens_and_closes_once_per_live_tail() {
+        const GPU: u32 = 0x0003_0009;
+        let mut device = unsafe { Heap::<Ga10xGpu>::zeroed() }.unwrap();
+        let gpu = device.get();
+        gpu.gpu_id = GPU;
+        gpu.mem.test_split_bar1(0x1000_0000, 20 << 30, 0x0720_0000);
+        unsafe { nv_rs_test_split_bar1_arm(true) };
+        let (mut id, mut pm_lost) = (0u32, true);
+
+        gpu.admit_bar1_tail();
+        assert_eq!(unsafe { nv_rs_test_split_bar1_ready_calls(&mut id) }, 1);
+        assert_eq!(id, GPU);
+        gpu.close_bar1_tail();
+        assert_eq!(unsafe { nv_rs_test_split_bar1_close_calls(&mut id, &mut pm_lost) }, 1);
+        assert_eq!((id, pm_lost), (GPU, false));
+
+        gpu.mem.fini();
+        gpu.admit_bar1_tail();
+        gpu.close_bar1_tail();
+        assert_eq!(unsafe { nv_rs_test_split_bar1_ready_calls(&mut id) }, 1);
+        assert_eq!(unsafe { nv_rs_test_split_bar1_close_calls(&mut id, &mut pm_lost) }, 1);
+        unsafe { nv_rs_test_split_bar1_arm(false) };
+    }
 
     #[test]
     fn gr_header_probe_keeps_default_for_a_short_success_reply() {

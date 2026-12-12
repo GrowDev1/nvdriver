@@ -786,11 +786,12 @@ impl Ga10xMem {
         // A short BAR over a large framebuffer keeps a 1:1 prefix and leaves the rest of the
         // aperture as a dynamic tail (`kbusMapFbAperture_GM107`). v3 keeps the full window: the
         // doorbell owns the last 2 MiB. The prefix has to cover the kernel pool (its BAR1 WC map
-        // is 1:1) and `bar1_check`'s probe page (`bar1_probe_va`: the second client page).
+        // is 1:1), `bar1_check`'s probe page (`bar1_probe_va`: the second client page) and the
+        // modeset heap's scanout buffer (`GA10X_MODESET_BAR1_RESERVE`).
         let video_last = self.info.fb_length.saturating_sub(1);
         let prefix = if !self.v3 && bar1_dynamic::should_use_dynamic_bar1(self.bar1_size, video_last)
         {
-            let floor = self.int_top.max(self.client_base.saturating_add(0x2000));
+            let floor = bar1_dynamic::ga10x_static_floor(self.int_top, self.client_base);
             bar1_dynamic::short_static_prefix(self.bar1_size, floor).filter(|p| *p < vram)
         } else {
             None

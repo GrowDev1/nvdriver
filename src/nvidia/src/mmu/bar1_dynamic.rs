@@ -93,6 +93,25 @@ pub const fn force_64k_for_aperture(aperture_bytes: u64) -> bool {
 /// [`map_static_then_dynamic`] returns `NV_ERR_NO_MEMORY` (`0x51`).
 pub const GA10X_DYNAMIC_TAIL_MAX: u64 = 0x1000_0000;
 
+/// Client video memory kept 1:1 above the probe page so the modeset heap
+/// (`rmapi_node::modeset_vram_alloc`: `[client_base, bar1_mapped)`) holds one 4K scanout
+/// buffer plus a cursor. 3840 x 2160 x 4 bytes is 0x1fb_0000 after 64 KiB rounding; the
+/// largest cursor is 256 x 256 x 4 = 0x4_0000; together 0x1ff_0000 < 32 MiB.
+pub const GA10X_MODESET_BAR1_RESERVE: u64 = 0x200_0000;
+
+/// First byte of a split GA10x aperture that may become tail: the end of the kernel pool
+/// (its BAR1 WC map is 1:1), or the client base plus `bar1_check`'s probe page
+/// (`client_base + 0x1000`, 4 KiB) plus [`GA10X_MODESET_BAR1_RESERVE`], whichever is higher.
+#[inline]
+pub const fn ga10x_static_floor(int_top: u64, client_base: u64) -> u64 {
+    let client_floor = client_base.saturating_add(0x2000 + GA10X_MODESET_BAR1_RESERVE);
+    if int_top > client_floor {
+        int_top
+    } else {
+        client_floor
+    }
+}
+
 /// 2 MiB-aligned 1:1 prefix of a split GA10x aperture: at least `floor` (the end of the
 /// kernel's own VRAM and of `bar1_check`'s probe page, which must stay identity-mapped),
 /// at least the mailbox, and no shorter than what leaves [`GA10X_DYNAMIC_TAIL_MAX`] as the
@@ -1898,7 +1917,8 @@ mod tests {
     }
 
     /// The prefix follows the layout floor and the tail takes the rest of the aperture, up to
-    /// `GA10X_DYNAMIC_TAIL_MAX`. A4500: 82 MiB prefix, 174 MiB tail.
+    /// `GA10X_DYNAMIC_TAIL_MAX`. A floor at the probe end: 82 MiB prefix, 174 MiB tail (the
+    /// A4500 floor also carries the modeset reserve, see the next test).
     #[test]
     fn short_static_prefix_tracks_the_floor_and_caps_the_tail() {
         const BAR1: u64 = 0x1000_0000;
@@ -1920,6 +1940,27 @@ mod tests {
         );
         assert_eq!(short_static_prefix(BAR1, BAR1 - BAR1_PAGE_2M + 1), None);
         assert_eq!(short_static_prefix(BAR1, BAR1), None);
+    }
+
+    /// A4500 (256 MiB BAR1, client heap at 81 MiB): the prefix ends at 114 MiB, so the modeset
+    /// heap `[client_base, prefix)` is 33 MiB and holds a 64 KiB-rounded 4K scanout buffer, the
+    /// largest cursor and the probe page; the tail keeps 142 MiB (71 slots). A kernel pool that
+    /// ends above that moves the floor up.
+    #[test]
+    fn a4500_prefix_keeps_a_4k_scanout_buffer_and_a_cursor_in_the_modeset_heap() {
+        const BAR1: u64 = 0x1000_0000;
+        const CLIENT_BASE: u64 = 0x0510_0000;
+        const FB_4K: u64 = 0x1fb_0000; // 3840 * 2160 * 4 = 0x1fa_4000, rounded to 64 KiB
+        const CURSOR: u64 = 0x4_0000; // 256 * 256 * 4
+        let floor = ga10x_static_floor(CLIENT_BASE, CLIENT_BASE);
+        assert_eq!(floor, 0x0710_2000);
+        let prefix = short_static_prefix(BAR1, floor).expect("256 MiB BAR splits");
+        assert_eq!(prefix, 0x0720_0000);
+        assert!(prefix - CLIENT_BASE >= 0x2000 + FB_4K + CURSOR);
+        assert_eq!(prefix - CLIENT_BASE, 33 << 20);
+        assert_eq!(BAR1 - prefix, 142 << 20);
+        assert_eq!((BAR1 - prefix) >> 21, 71);
+        assert_eq!(ga10x_static_floor(0x0800_0000, CLIENT_BASE), 0x0800_0000);
     }
 
     /// `kbusGetStaticFbAperture_TU102` with one contiguous range whose limit is past the

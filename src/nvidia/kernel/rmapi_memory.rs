@@ -1006,6 +1006,21 @@ impl OsMemory for KernelOs {
         length: u64,
         read_only: bool,
     ) -> Result<(u64, u64), NvStatus> {
+        // A split GA10x aperture: the prefix is 1:1 (cookie 0), anything else gets a tail VA
+        // of its own. `bar1_window_offset` alone would hand out a tail VA another cookie owns.
+        #[cfg(not(nv_rs_edu_guest))]
+        if let Some(decided) = ga10x_bar1_cpu(gpu, offset, length, read_only) {
+            let (bar1_off, cookie) = decided?;
+            let mut phys = 0u64;
+            return match unsafe { nv_rs_rmapi_os_kernel_video_phys(gpu, bar1_off, length, &mut phys) }
+            {
+                0 => Ok((phys, cookie)),
+                error => {
+                    ga10x_rollback(gpu, cookie);
+                    Err(NvStatus(error))
+                }
+            };
+        }
         #[cfg(not(nv_rs_edu_guest))]
         if super::bar1_dynamic_active(gpu) {
             let (bar1_offset, cookie) =
@@ -2323,12 +2338,16 @@ mod tests {
         fn nv_rs_test_split_bar1_vma_cookie(i: u32) -> u64;
         fn nv_rs_test_split_bar1_vma_off(i: u32) -> u64;
         fn nv_rs_test_split_bar1_vma_live(i: u32) -> bool;
+        fn nv_rs_test_split_bar1_events() -> u32;
+        fn nv_rs_test_split_bar1_revoke_event() -> u32;
     }
 
     const GPU: u32 = 0x0003_0007;
     const BAR1: u64 = 0x1000_0000;
     const FB: u64 = 20 << 30;
     const PREFIX: u64 = 0x0520_0000;
+    /// `tests/kernel-unit/ffi.c`: BAR1 bus address the kernel phys fake adds to the offset.
+    const BAR1_PHYS: u64 = 0x6000_0000_0000;
 
     fn vma(i: u32) -> (u64, u64, bool) {
         unsafe {
@@ -2412,6 +2431,57 @@ mod tests {
             assert!(live);
             os.unmap_video_cookie(GPU, addr, cookie);
             assert!(!vma(0).2);
+            unsafe { nv_rs_test_split_bar1_arm(false) };
+        });
+    }
+
+    /// The unmap of a tail VA revokes the user VMA first and frees the VA (PTE clear, BAR1
+    /// invalidate: the fixture counts both as events) after it. The other order leaves a
+    /// window in which the VA is free while the VMA still reaches it.
+    #[test]
+    fn ga10x_tail_unmap_revokes_the_user_vma_before_it_frees_the_va() {
+        crate::ga10x::with_test_split_bar1_gpu(GPU, BAR1, FB, PREFIX, || {
+            unsafe { nv_rs_test_split_bar1_arm(true) };
+            let mut os = KernelOs;
+            let (addr, cookie) = os
+                .map_video_with_cookie(GPU, 0x1000_0000, 0x1000, false, 31)
+                .unwrap();
+            assert_ne!(cookie, 0);
+
+            // Re-arm: the event counter starts at 0 for the unmap alone.
+            unsafe { nv_rs_test_split_bar1_arm(true) };
+            os.unmap_video_cookie(GPU, addr, cookie);
+            let (events, revoke) = unsafe {
+                (nv_rs_test_split_bar1_events(), nv_rs_test_split_bar1_revoke_event())
+            };
+            assert_eq!(revoke, 1, "revoke was not the first step of the unmap");
+            assert!(events > 1, "the VA was not freed after the revoke");
+            unsafe { nv_rs_test_split_bar1_arm(false) };
+        });
+    }
+
+    /// A kernel phys-only map (`NVOS33` flag `0x4000`) of video memory above the prefix gets a
+    /// tail VA and a cookie, like every other CPU map; the 1:1 address of that video memory
+    /// belongs to whichever cookie holds the slot. Inside the prefix it stays 1:1, cookie 0.
+    #[test]
+    fn ga10x_kernel_phys_map_above_the_prefix_is_a_tail_cookie() {
+        crate::ga10x::with_test_split_bar1_gpu(GPU, BAR1, FB, PREFIX, || {
+            unsafe { nv_rs_test_split_bar1_arm(true) };
+            let mut os = KernelOs;
+
+            let (phys, cookie) = os
+                .kernel_video_phys_with_cookie(GPU, 0x0800_0000, 0x1000, false)
+                .unwrap();
+            assert_ne!(cookie, 0, "a phys-only map above the prefix has no cookie");
+            let off = phys - BAR1_PHYS;
+            assert!(off >= PREFIX && off < BAR1, "not a tail VA: {off:#x}");
+            assert_ne!(off, 0x0800_0000, "the 1:1 address of the tail was handed out");
+            os.unmap_video_cookie(GPU, phys, cookie);
+
+            let (phys, cookie) = os
+                .kernel_video_phys_with_cookie(GPU, 0x1000, 0x1000, false)
+                .unwrap();
+            assert_eq!((phys, cookie), (BAR1_PHYS + 0x1000, 0));
             unsafe { nv_rs_test_split_bar1_arm(false) };
         });
     }
