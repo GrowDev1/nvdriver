@@ -32,6 +32,10 @@ struct Scripted {
     async_scrubs: Vec<(u64, u64)>,
     /// Every chunk this engine accepted. `chunks` holds only the last submit.
     submitted: Vec<(u64, u64, u32)>,
+    /// VRAM `(base, bytes)` a dynamic BAR1 translation still reaches (#1272).
+    pins: Vec<(u64, u64)>,
+    /// The next `retry_bar1_pending_unmaps` retires every pin.
+    unpin_on_retry: bool,
 }
 
 impl Scripted {
@@ -53,6 +57,8 @@ impl Scripted {
             fail_submit_retire: false,
             async_scrubs: Vec::new(),
             submitted: Vec::new(),
+            pins: Vec::new(),
+            unpin_on_retry: false,
         }
     }
 }
@@ -247,6 +253,17 @@ impl Engine for Scripted {
     }
     fn async_scrub_video_memory(&mut self, _: u32, offset: u64, bytes: u64) {
         self.async_scrubs.push((offset, bytes));
+    }
+    fn retry_bar1_pending_unmaps(&mut self, _: u32) {
+        if self.unpin_on_retry {
+            self.pins.clear();
+        }
+    }
+    fn has_bar1_pinned_vram(&self, _: u32) -> bool {
+        !self.pins.is_empty()
+    }
+    fn visit_bar1_pinned_vram(&self, _: u32, visit: &mut dyn FnMut(u64, u64) -> bool) -> bool {
+        self.pins.iter().all(|&(b, l)| visit(b, l))
     }
 }
 
@@ -1316,4 +1333,125 @@ fn rev10_failed_heap_zero_closes_and_falls_back() {
     engine.fault = None;
     let g = grant(&mut table, &mut engine).unwrap();
     assert!(matches!(g, memory::ScrubGrant::Fallback(_)));
+}
+
+/// #1272 meets scrub-on-free, armed CE: a frame freed while a dynamic BAR1 translation
+/// still reaches it is neither scrubbed nor granted, and no alloc waits on the CE for a
+/// fit only that frame could give. Once the pin retires, the next grant scrubs it on the
+/// CE, once, and it is Clean only after that seq.
+#[test]
+fn bar1_pinned_free_is_held_until_the_pin_retires() {
+    let (mut table, mut engine) = armed();
+    engine.pins.push((0, PAGE_64K));
+    free_frame(&mut table, &mut engine);
+    assert!(engine.submitted.is_empty(), "pinned VRAM went to the CE");
+    assert!(engine.zeros.is_empty(), "pinned VRAM was CPU-zeroed");
+    assert!(table.has_pinned(7));
+    // A placement with no engine in hand, before any grant loaded the pins, sees the
+    // pinned span itself as occupied.
+    let mut block = video_block();
+    assert_eq!(
+        table.video_alloc(7, &mut block, &region()).err(),
+        Some(status::NO_MEMORY)
+    );
+    // A live scrub of another frame must not be waited for: it cannot free frame 0.
+    channel::scrub_freed_video(&mut table, &mut engine, 7, PAGE_64K, PAGE_64K, 0);
+    assert_eq!(engine.submitted, [(PAGE_64K, PAGE_64K, 1)]);
+    assert_eq!(grant(&mut table, &mut engine), Err(status::NO_MEMORY));
+    assert!(
+        engine.waits.is_empty(),
+        "waited on a seq that leaves frame 0 pinned"
+    );
+    assert_eq!(engine.submitted, [(PAGE_64K, PAGE_64K, 1)]);
+    assert!(engine.zeros.is_empty());
+    engine.unpin_on_retry = true;
+    let g = grant(&mut table, &mut engine).unwrap();
+    assert_clean_at(g, 0);
+    assert_eq!(
+        engine.submitted,
+        [(PAGE_64K, PAGE_64K, 1), (0, PAGE_64K, 2)]
+    );
+    assert_eq!(engine.waits, [2]);
+    assert!(engine.zeros.is_empty());
+    assert!(!table.has_pinned(7));
+}
+
+/// A pinned span occupies during a probe too, loaded pin list or not. Its seq is 0, so
+/// without that a reached seq would hide it and the alloc would wait for a fit it cannot get.
+#[test]
+fn pinned_span_occupies_during_a_probe() {
+    let (mut table, _engine) = armed();
+    assert!(table.mark_pinned(7, 0, PAGE_64K));
+    assert!(table.mark_scrubbing(7, PAGE_64K, PAGE_64K, 1));
+    let mut waits = Vec::new();
+    let mut block = video_block();
+    let r = table.alloc_video_scrubbed(7, &mut block, &region(), false, &mut |wait| {
+        if let Some(seq) = wait {
+            waits.push(seq);
+        }
+        Some(wait.unwrap_or(0))
+    });
+    assert_eq!(r, Err(status::NO_MEMORY));
+    assert!(waits.is_empty(), "waited on {waits:?} for a pinned frame");
+}
+
+/// #1272 meets the async path (never armed, master's `async_scrub_video_memory` hook):
+/// the hook is skipped while pinned, as on master, and the frame is not reused. The
+/// next grant after the pin retires runs the hook and may place there (Fallback zeroes).
+#[test]
+fn bar1_pinned_free_on_the_async_path_is_released_by_the_next_grant() {
+    let mut table: memory::Table = memory::Table::new();
+    let mut engine = Scripted::live();
+    engine.active = false;
+    engine.pins.push((0, PAGE_64K));
+    channel::scrub_freed_video(&mut table, &mut engine, 7, 0, PAGE_64K, 0);
+    assert!(
+        engine.async_scrubs.is_empty(),
+        "pinned VRAM went to the async hook"
+    );
+    assert!(table.has_pinned(7));
+    assert!(!table.scrub_armed(7) && !table.scrub_closed(7));
+    assert_eq!(grant(&mut table, &mut engine), Err(status::NO_MEMORY));
+    engine.unpin_on_retry = true;
+    let g = grant(&mut table, &mut engine).unwrap();
+    assert!(
+        matches!(g, memory::ScrubGrant::Fallback(v) if v.offset == 0),
+        "expected Fallback at 0, got {g:?}"
+    );
+    assert_eq!(engine.async_scrubs, [(0, PAGE_64K)]);
+    assert!(!table.has_pinned(7));
+}
+
+/// The load-time heap zero leaves a pinned frame to its own release.
+#[test]
+fn heap_zero_skips_a_pinned_frame() {
+    let mut table = memory::Table::new();
+    let mut engine = Scripted::live();
+    engine.pins.push((PAGE_64K, PAGE_64K));
+    channel::scrub_freed_video(&mut table, &mut engine, 7, PAGE_64K, PAGE_64K, 0);
+    assert!(table.has_pinned(7));
+    assert!(rev10_boot(&mut table, &mut engine));
+    assert_eq!(
+        engine.submitted,
+        [(0, PAGE_64K, 1), (2 * PAGE_64K, 2 * PAGE_64K, 2)]
+    );
+    assert!(table.has_pinned(7));
+}
+
+/// A waited teardown drops the channel's spans, not a pinned one: the next boot keeps
+/// `heap_zeroed`, so a dropped pinned span would come back Clean without a zero.
+#[test]
+fn pinned_span_survives_a_waited_teardown() {
+    let (mut table, mut engine) = armed();
+    engine.pins.push((0, PAGE_64K));
+    free_frame(&mut table, &mut engine);
+    rev6_rearm_teardown(&mut table, &mut engine, Some(0));
+    assert!(!table.scrub_armed(7));
+    assert!(table.has_pinned(7));
+    assert!(engine.zeros.is_empty());
+    assert!(
+        table.arm_scrub(7),
+        "a pinned span must not block the next arm"
+    );
+    assert_eq!(grant(&mut table, &mut engine), Err(status::NO_MEMORY));
 }

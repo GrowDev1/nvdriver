@@ -523,7 +523,7 @@ pub(crate) fn heapsort_by_key<T, K: Ord>(items: &mut [T], key: impl Fn(&T) -> K)
 
 /// A parked span always occupies. A live one occupies until `hide` reaches its seq.
 fn span_occupies(span: &ScrubSpan, hide: Option<u32>) -> bool {
-    span.parked || !span_hidden(hide, span.seq)
+    span.parked || span.pinned || !span_hidden(hide, span.seq)
 }
 
 fn span_hidden(hide: Option<u32>, seq: u32) -> bool {
@@ -1213,6 +1213,10 @@ struct ScrubSpan {
     /// Not a copy-engine push. [`Table::collect_scrubbed`] must not retire it:
     /// the semaphore that would match `seq` belongs to a channel that is already dead.
     parked: bool,
+    /// Freed while a dynamic BAR1 translation still reached it (#1272). Dirty, and not
+    /// zeroed by anything while the pin lasts. It occupies until
+    /// [`Table::next_pinned_span`] hands it back to the free path once the pin is gone.
+    pinned: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -1224,7 +1228,8 @@ enum SpanSelect {
 }
 
 fn span_needs_zero(span: &ScrubSpan, gpu: u32, which: SpanSelect) -> bool {
-    if span.gpu != gpu {
+    // A pinned span is never zeroed here: a BAR1 translation may still reach it.
+    if span.gpu != gpu || span.pinned {
         return false;
     }
     match which {
@@ -1601,6 +1606,9 @@ pub struct System {
     /// What the original answers after it has allocated the pages, which it then gives
     /// back: a display surface without a display engine, or SMMU mapping on the GPU.
     pub refused: Option<NvStatus>,
+    /// Independent `SMMU_ON_GPU=ENABLE` refusal (`NOT_SUPPORTED`), preserved even when
+    /// a display-enabled GPU clears the NISO display refusal (`INVALID_STATE`).
+    pub smmu_refused: bool,
 }
 
 /// The attribute words a memory-class constructor derives from the request flags
@@ -1716,6 +1724,7 @@ pub fn system_for_arch(block: &mut [u8], turing_plus: bool) -> Result<System, Nv
         } else {
             None
         },
+        smmu_refused: params.attr2 >> 8 & 3 == 2,
     };
     params.write(block);
     Ok(request)
@@ -2042,6 +2051,11 @@ pub struct MappingContext {
     pub caching: u32,
 }
 
+/// Capability minors for [`OsMemory::acquire_cap`], matching `NV_RM_CAP_SYS_SMC_*`
+/// (`os/capability.h:34-35`, `os.c:4908-4909, 5030-5039`) and `/dev/nvidia-caps` minors.
+pub const CAP_MINOR_MIG_CONFIG: u32 = 1;
+pub const CAP_MINOR_MIG_MONITOR: u32 = 2;
+
 /// The operating-system side of memory objects: the functions of the open kernel interface
 /// layer the original calls on these paths, plus the two hardware operations of this slice.
 pub trait OsMemory {
@@ -2138,6 +2152,16 @@ pub trait OsMemory {
     fn ctl_fd_owner(&self, _fd: i32) -> Option<u64> {
         None
     }
+    /// Validates and retains a `/dev/nvidia-caps` file descriptor for `minor`
+    /// (`osRmCapAcquire` / `nv_cap_validate_and_dup_fd`, `os.c:4992-5073`, `nv-caps.c:506-559`).
+    /// Returns `Err(status::NOT_SUPPORTED)` when `nvidia-caps` is not registered so callers can
+    /// fall back to the admin-only check (`mig_config_session.c:71-78`).
+    fn acquire_cap(&mut self, _minor: u32, _fd: i32) -> Result<u64, NvStatus> {
+        Err(status::NOT_SUPPORTED)
+    }
+    /// Releases a capability token previously returned by [`Self::acquire_cap`]
+    /// (`osRmCapRelease`, `os.c:4894-4905`). Token `0` is a no-op.
+    fn release_cap(&mut self, _token: u64) {}
     /// Hardware: a CPU mapping of video memory through BAR1 (`kbusMapFbAperture`); the
     /// address `NV_ESC_RM_MAP_MEMORY` returns.
     fn map_video(
@@ -2147,6 +2171,19 @@ pub trait OsMemory {
         length: u64,
         descriptor: i32,
     ) -> Result<u64, NvStatus>;
+    /// Dynamic-BAR1-aware variant of [`Self::map_video`] returning `(address, bar1_cookie)`
+    /// (`bar1_cookie == 0` on static-identity GPUs).
+    fn map_video_with_cookie(
+        &mut self,
+        gpu: u32,
+        offset: u64,
+        length: u64,
+        _read_only: bool,
+        descriptor: i32,
+    ) -> Result<(u64, u64), NvStatus> {
+        self.map_video(gpu, offset, length, descriptor)
+            .map(|addr| (addr, 0))
+    }
     /// Hardware: a CPU mapping of discontiguous (`scatter_id != 0`) video memory segments
     /// through BAR1 into a single contiguous user VMA.
     fn map_video_scatter(
@@ -2156,6 +2193,17 @@ pub trait OsMemory {
         _descriptor: i32,
     ) -> Result<u64, NvStatus> {
         Err(status::NOT_SUPPORTED)
+    }
+    /// Dynamic-BAR1-aware variant of [`Self::map_video_scatter`] returning `(address, bar1_cookie)`.
+    fn map_video_scatter_with_cookie(
+        &mut self,
+        gpu: u32,
+        extents: &[Extent],
+        _read_only: bool,
+        descriptor: i32,
+    ) -> Result<(u64, u64), NvStatus> {
+        self.map_video_scatter(gpu, extents, descriptor)
+            .map(|addr| (addr, 0))
     }
     /// Hardware: the end of such a mapping.
     fn map_pascal_userd(
@@ -2171,12 +2219,34 @@ pub trait OsMemory {
     }
     fn unmap_pascal_userd(&mut self, _cookie: u64) {}
     fn unmap_video(&mut self, gpu: u32, address: u64);
+    /// Dynamic-BAR1-aware variant of [`Self::unmap_video`] receiving the immutable `bar1_cookie`
+    /// so `NV_ESC_RM_UPDATE_DEVICE_MAPPING_INFO` (`0x5e`) rewriting `address` never loses teardown state.
+    fn unmap_video_cookie(&mut self, gpu: u32, address: u64, _bar1_cookie: u64) {
+        self.unmap_video(gpu, address);
+    }
     /// Hardware: a *kernel* CPU mapping of video memory through BAR1, for a kernel client
     /// with no device-node file (`nvidia-modeset`). The address is a kernel virtual
     /// address, unlike [`Self::map_video`], which returns the BAR1 physical address for a
     /// user `mmap`. A provider without one answers NOT_SUPPORTED (the default).
     fn kernel_map_video(&mut self, _gpu: u32, _offset: u64, _length: u64) -> Result<u64, NvStatus> {
         Err(status::NOT_SUPPORTED)
+    }
+    /// Dynamic-BAR1-aware variant of [`Self::kernel_map_video`] returning `(va, bar1_cookie)`.
+    fn kernel_map_video_with_cookie(
+        &mut self,
+        gpu: u32,
+        offset: u64,
+        length: u64,
+        _read_only: bool,
+    ) -> Result<(u64, u64), NvStatus> {
+        self.kernel_map_video(gpu, offset, length)
+            .map(|addr| (addr, 0))
+    }
+    /// Live `(avail_bytes, max_contiguous_avail_bytes)` of a dynamic BAR1 aperture for
+    /// `0x2080_1301` / `0x2080_1303` (`BAR1_AVAIL_SIZE` / `BAR1_MAX_CONTIGUOUS_AVAIL_SIZE`),
+    /// or `None` when BAR1 uses a static 1:1 identity map.
+    fn bar1_aperture_stats(&self, _gpu: u32) -> Option<(u64, u64)> {
+        None
     }
     /// Hardware: the end of a kernel BAR1 mapping made by [`Self::kernel_map_video`].
     fn kernel_unmap_video(&mut self, _gpu: u32, _address: u64) {}
@@ -2327,6 +2397,17 @@ pub trait OsMemory {
         _length: u64,
     ) -> Result<u64, NvStatus> {
         Err(status::NOT_SUPPORTED)
+    }
+    /// Dynamic-BAR1-aware variant of [`Self::kernel_video_phys`] returning `(phys, bar1_cookie)`.
+    fn kernel_video_phys_with_cookie(
+        &mut self,
+        gpu: u32,
+        offset: u64,
+        length: u64,
+        _read_only: bool,
+    ) -> Result<(u64, u64), NvStatus> {
+        self.kernel_video_phys(gpu, offset, length)
+            .map(|addr| (addr, 0))
     }
     /// Reads an 8-byte little-endian value from a system-memory allocation at `offset`.
     fn kernel_read_u64(&self, _pages: OsToken, _offset: u64) -> Option<u64> {
@@ -2559,6 +2640,9 @@ pub enum VideoShare {
 pub struct Mapping {
     pub client: u32,
     pub memory: u32,
+    /// GPU owning this mapping (needed to release dynamic BAR1 cookies on channel USERD unmap/free
+    /// where no `memory::Object` exists in `Table`).
+    pub gpu: u32,
     /// The address the request returned; `NV_ESC_RM_UNMAP_MEMORY` names the mapping by it.
     pub address: u64,
     pub video: bool,
@@ -2572,6 +2656,34 @@ pub struct Mapping {
     pub kernel_io: bool,
     /// GPU file's unique USERD VMA key; zero for other mappings.
     pub userd_cookie: u64,
+    /// Immutable dynamic BAR1 VA reservation cookie (`0` for static-identity or non-video mappings).
+    /// Stored separately from `address` so `NV_ESC_RM_UPDATE_DEVICE_MAPPING_INFO` (`0x5e`) never
+    /// corrupts BAR1 teardown.
+    pub bar1_cookie: u64,
+}
+
+impl Mapping {
+    /// True when this video/BAR1 mapping owns a kernel `ioremap` virtual address that must be
+    /// released with [`OsMemory::kernel_unmap_io`].
+    pub const fn has_kernel_io(&self) -> bool {
+        (self.kernel && !self.phys_only) || self.kernel_io
+    }
+}
+
+/// Releases one video/BAR1 CPU mapping in strict hardware teardown order: unmap any kernel
+/// `ioremap_wc` virtual mapping BEFORE releasing dynamic BAR1 PTEs and VA space.
+pub fn release_video_mapping(os: &mut dyn OsMemory, gpu: u32, mapping: &Mapping) {
+    if mapping.userd_cookie != 0 {
+        os.unmap_pascal_userd(mapping.userd_cookie);
+        return;
+    }
+    let target_gpu = if gpu != 0 { gpu } else { mapping.gpu };
+    if mapping.has_kernel_io() {
+        os.kernel_unmap_io(mapping.address);
+    }
+    if mapping.bar1_cookie != 0 || !mapping.kernel {
+        os.unmap_video_cookie(target_gpu, mapping.address, mapping.bar1_cookie);
+    }
 }
 
 /// One dynamic GPU VA mapping created by `NV_ESC_RM_MAP_MEMORY_DMA` (`0x57`) on an
@@ -2663,6 +2775,11 @@ pub struct Table<A: RmAlloc = DefaultAlloc> {
     scrub_block_len: usize,
     /// Probe: spans whose fence this value has reached are left out of `scrub_block`.
     scrub_hide: Option<u32>,
+    /// VRAM ranges a live or quarantined dynamic BAR1 translation still reaches on
+    /// `bar1_pins_gpu` (#1272), loaded by [`Self::load_bar1_pins`]. They are occupied for
+    /// every placement on that gpu, Clean or Fallback, until the next load replaces them.
+    bar1_pins: DynVec<Extent, A>,
+    bar1_pins_gpu: u32,
     #[cfg(test)]
     pub pin_export_calls: usize,
 }
@@ -2754,6 +2871,8 @@ impl<A: RmAlloc> Table<A> {
             scrub_block: DynVec::new(),
             scrub_block_len: 0,
             scrub_hide: None,
+            bar1_pins: DynVec::new(),
+            bar1_pins_gpu: 0,
             #[cfg(test)]
             pin_export_calls: 0,
         }
@@ -3174,6 +3293,36 @@ impl<A: RmAlloc> Table<A> {
         self.video_cache_valid = true;
         Ok(())
     }
+    #[inline(never)]
+    fn collect_occupied_with_engine(
+        &mut self,
+        engine: &dyn super::channel::Engine,
+        gpu: u32,
+    ) -> Result<usize, NvStatus> {
+        self.ensure_video_cache(gpu)?;
+        self.scratch.clear();
+        for i in 0..self.video_cache_len {
+            let ext = self.video_cache.as_slice()[i];
+            if !self.scratch.try_push(ext) {
+                return Err(status::INSUFFICIENT_RESOURCES);
+            }
+        }
+        let scratch = &mut self.scratch;
+        if !engine.visit_bar1_pinned_vram(gpu, &mut |base, bytes| {
+            if bytes == 0 {
+                return true;
+            }
+            scratch.try_push(Extent {
+                base,
+                last: base.saturating_add(bytes - 1),
+            })
+        }) {
+            return Err(status::INSUFFICIENT_RESOURCES);
+        }
+        sort_extents_by_base(self.scratch.as_mut_slice());
+        Ok(merge_sorted_extents(self.scratch.as_mut_slice()))
+    }
+
     /// Allocates a video-memory extent (or scatter chain for non-contiguous requests) using
     /// the cached sorted merged occupied extents for `gpu`.
     pub fn video_alloc(
@@ -3221,6 +3370,62 @@ impl<A: RmAlloc> Table<A> {
             params.write(block);
         }
         result
+    }
+    /// Architecture-aware [`Self::video_alloc`] that first retries any deferred dynamic BAR1
+    /// hardware unmaps on `engine` and prevents reallocating any VRAM range still referenced
+    /// by a live or unretired-quarantined dynamic BAR1 hardware translation (#1272). The
+    /// pins stay loaded, so every placement [`Self::video_alloc_for_arch`] makes for `gpu`
+    /// until the next load, Clean or Fallback, keeps clear of them.
+    #[inline(never)]
+    pub fn video_alloc_for_arch_with_engine(
+        &mut self,
+        engine: &mut dyn super::channel::Engine,
+        gpu: u32,
+        block: &mut [u8],
+        region: &VideoRegion,
+        turing_plus: bool,
+    ) -> Result<Video, NvStatus> {
+        engine.retry_bar1_pending_unmaps(gpu);
+        self.load_bar1_pins(engine, gpu)?;
+        self.video_alloc_for_arch(gpu, block, region, turing_plus)
+    }
+
+    /// Replaces the loaded BAR1 pins with `gpu`'s current ones. Fails closed when the
+    /// visit stops early or the list cannot grow: a missing pin would let a placement
+    /// reuse VRAM a stale translation still reaches.
+    #[inline(never)]
+    pub fn load_bar1_pins(
+        &mut self,
+        engine: &dyn super::channel::Engine,
+        gpu: u32,
+    ) -> Result<(), NvStatus> {
+        self.bar1_pins.clear();
+        self.bar1_pins_gpu = gpu;
+        if !engine.has_bar1_pinned_vram(gpu) {
+            return Ok(());
+        }
+        let pins = &mut self.bar1_pins;
+        if !engine.visit_bar1_pinned_vram(gpu, &mut |base, bytes| {
+            if bytes == 0 {
+                return true;
+            }
+            pins.try_push(Extent {
+                base,
+                last: base.saturating_add(bytes - 1),
+            })
+        }) {
+            self.bar1_pins.clear();
+            return Err(status::INSUFFICIENT_RESOURCES);
+        }
+        Ok(())
+    }
+
+    fn bar1_pin_count(&self, gpu: u32) -> usize {
+        if self.bar1_pins_gpu == gpu {
+            self.bar1_pins.len()
+        } else {
+            0
+        }
     }
 
     /// Arms scrub-on-free for `gpu`. A later free of its video memory is SCRUBBING until the
@@ -3333,7 +3538,8 @@ impl<A: RmAlloc> Table<A> {
     pub fn drop_scrub_channel(&mut self, gpu: u32) {
         let mut i = 0;
         while i < self.scrub_spans.len() {
-            let drop = self.scrub_spans[i].is_some_and(|span| span.gpu == gpu);
+            // A pinned span is not a push on this channel. It stays dirty and occupied.
+            let drop = self.scrub_spans[i].is_some_and(|span| span.gpu == gpu && !span.pinned);
             if drop {
                 self.scrub_spans.clear_slot(i);
             }
@@ -3469,24 +3675,39 @@ impl<A: RmAlloc> Table<A> {
     /// Adjacent spans with the same gpu and seq are coalesced.
     /// Nothing is dropped to make room: a full table returns false.
     pub fn mark_scrubbing(&mut self, gpu: u32, base: u64, len: u64, seq: u32) -> bool {
-        self.mark_span(gpu, base, len, seq, false)
+        self.mark_span(gpu, base, len, seq, false, false)
     }
 
     /// Records a free the live semaphore must not retire. Recovery zeros it.
     /// Seq 0 is already reached by any completed `done`, so the span stays only
     /// because [`Self::collect_scrubbed`] skips `parked`.
     pub fn mark_parked(&mut self, gpu: u32, base: u64, len: u64) -> bool {
-        self.mark_span(gpu, base, len, 0, true)
+        self.mark_span(gpu, base, len, 0, true, false)
     }
 
-    fn mark_span(&mut self, gpu: u32, base: u64, len: u64, seq: u32, parked: bool) -> bool {
+    /// Records a free a dynamic BAR1 translation still reaches (#1272). Recorded in every
+    /// scrub state: the frames are dirty whatever the channel does, and nothing may zero
+    /// or grant them until [`Self::next_pinned_span`] releases them.
+    pub fn mark_pinned(&mut self, gpu: u32, base: u64, len: u64) -> bool {
+        self.mark_span(gpu, base, len, 0, false, true)
+    }
+
+    fn mark_span(
+        &mut self,
+        gpu: u32,
+        base: u64,
+        len: u64,
+        seq: u32,
+        parked: bool,
+        pinned: bool,
+    ) -> bool {
         if len == 0 {
             return false;
         }
         // A dropped gpu is not armed. Parked frees still have to be recorded so the
         // next boot can zero them. A live seq still requires the armed bit.
         let dropped_park = parked && self.scrub_dropped(gpu) && !self.scrub_closed(gpu);
-        if !self.scrub_armed(gpu) && !dropped_park {
+        if !pinned && !self.scrub_armed(gpu) && !dropped_park {
             return false;
         }
         let Some(last) = base.checked_add(len - 1) else {
@@ -3495,7 +3716,10 @@ impl<A: RmAlloc> Table<A> {
         let mut i = 0;
         while i < self.scrub_spans.len() {
             if let Some(span) = self.scrub_spans[i].as_mut() {
-                let same = span.gpu == gpu && span.parked == parked && (parked || span.seq == seq);
+                let same = span.gpu == gpu
+                    && span.parked == parked
+                    && span.pinned == pinned
+                    && (parked || pinned || span.seq == seq);
                 if same {
                     let touches =
                         base <= span.last.saturating_add(1) && span.base <= last.saturating_add(1);
@@ -3519,8 +3743,66 @@ impl<A: RmAlloc> Table<A> {
                 last,
                 seq,
                 parked,
+                pinned,
             })
             .is_some()
+    }
+
+    /// The first pinned span of `gpu` at slot `from` or later, as `(slot, extent)`.
+    pub fn next_pinned_span(&self, gpu: u32, from: usize) -> Option<(usize, Extent)> {
+        let mut i = from;
+        while i < self.scrub_spans.len() {
+            if let Some(span) = self.scrub_spans[i].filter(|s| s.gpu == gpu && s.pinned) {
+                return Some((
+                    i,
+                    Extent {
+                        base: span.base,
+                        last: span.last,
+                    },
+                ));
+            }
+            i += 1;
+        }
+        None
+    }
+
+    /// Forgets the span at `slot`. The caller zeros or frees its frames.
+    pub fn clear_scrub_span(&mut self, slot: usize) {
+        self.scrub_spans.clear_slot(slot);
+    }
+
+    pub fn has_pinned(&self, gpu: u32) -> bool {
+        self.scrub_spans
+            .iter()
+            .flatten()
+            .any(|span| span.gpu == gpu && span.pinned)
+    }
+
+    /// The first run of `gap` that no pinned span of `gpu` covers. `None`: a pin covers
+    /// all of it. A heap zero must not write a pinned frame.
+    pub fn clip_pinned(&self, gpu: u32, gap: Extent) -> Option<Extent> {
+        let mut out = gap;
+        loop {
+            let mut moved = false;
+            for span in self.scrub_spans.iter().flatten() {
+                if span.gpu != gpu || !span.pinned {
+                    continue;
+                }
+                if span.base <= out.base && span.last >= out.base {
+                    let next = span.last.checked_add(1)?;
+                    if next > out.last {
+                        return None;
+                    }
+                    out.base = next;
+                    moved = true;
+                } else if span.base > out.base && span.base <= out.last {
+                    out.last = span.base - 1;
+                }
+            }
+            if !moved {
+                return Some(out);
+            }
+        }
     }
 
     /// Allocates video memory under scrub-on-free.
@@ -3648,7 +3930,7 @@ impl<A: RmAlloc> Table<A> {
         let mut i = 0;
         while i < self.scrub_spans.len() {
             let drop = self.scrub_spans[i].is_some_and(|span| {
-                span.gpu == gpu && !span.parked && scrub_seq_reached(done, span.seq)
+                span.gpu == gpu && !span.parked && !span.pinned && scrub_seq_reached(done, span.seq)
             });
             if drop {
                 self.scrub_spans.clear_slot(i);
@@ -3711,7 +3993,7 @@ impl<A: RmAlloc> Table<A> {
     fn next_pending_seq(&self, gpu: u32, after: Option<u32>) -> Option<u32> {
         let mut best: Option<u32> = None;
         for span in self.scrub_spans.iter().flatten() {
-            if span.gpu != gpu || span.parked {
+            if span.gpu != gpu || span.parked || span.pinned {
                 continue;
             }
             if after.is_some_and(|done| scrub_seq_reached(done, span.seq)) {
@@ -3755,11 +4037,13 @@ impl<A: RmAlloc> Table<A> {
     #[inline(never)]
     fn rebuild_scrub_occupied(&mut self, gpu: u32) -> Result<bool, NvStatus> {
         let hide = self.scrub_hide;
-        let mut visible = false;
+        let mut visible = self.bar1_pin_count(gpu) != 0;
         for span in self.scrub_spans.iter().flatten() {
+            if visible {
+                break;
+            }
             if span.gpu == gpu && span_occupies(span, hide) {
                 visible = true;
-                break;
             }
         }
         if !visible {
@@ -3790,6 +4074,17 @@ impl<A: RmAlloc> Table<A> {
                         return Err(status::INSUFFICIENT_RESOURCES);
                     }
                 }
+            }
+            i += 1;
+        }
+        // VRAM a dynamic BAR1 translation still reaches (#1272) is occupied as well.
+        // Per-element copy, as above, so LLVM does not emit memcpy.
+        let pins = self.bar1_pin_count(gpu);
+        i = 0;
+        while i < pins {
+            let ext = core::hint::black_box(self.bar1_pins.as_slice()[i]);
+            if !self.scrub_block.try_push(ext) {
+                return Err(status::INSUFFICIENT_RESOURCES);
             }
             i += 1;
         }
@@ -4698,41 +4993,21 @@ impl<A: RmAlloc> Table<A> {
         self.obj_index.remove(obj.client, obj.handle, slot);
         Some(obj)
     }
-    /// Total distinct bytes of video memory currently allocated on `gpu` using the cached
-    /// sorted merged occupied extents (duped or IPC-aliased handles are counted once).
-    pub fn video_allocated_bytes(&mut self, gpu: u32) -> Result<u64, NvStatus> {
-        self.ensure_video_cache(gpu)?;
+    fn sum_extents_bytes(extents: &[Extent]) -> u64 {
         let mut total = 0u64;
-        for &ext in &self.video_cache.as_slice()[..self.video_cache_len] {
+        for &ext in extents {
             total = total.saturating_add(ext.last.saturating_sub(ext.base).saturating_add(1));
         }
-        Ok(total)
+        total
     }
-    /// Returns `(allocated_bytes, largest_free_bytes)` within `region` on `gpu` using the
-    /// cached sorted merged occupied extents (duped or IPC-aliased handles, scatter segments,
-    /// and export pins are counted once).
-    pub fn video_heap_stats(&mut self, gpu: u32, region: Extent) -> Result<(u64, u64), NvStatus> {
-        self.video_heap_stats_with_base(gpu, region)
-            .map(|(used, largest_free, _)| (used, largest_free))
-    }
-    /// Returns `(allocated_bytes, largest_free_bytes, largest_free_base)` within `region`
-    /// on `gpu` using the cached sorted merged occupied extents. When the heap is empty,
-    /// `largest_free_base == region.base`.
-    pub fn video_heap_stats_with_base(
-        &mut self,
-        gpu: u32,
-        region: Extent,
-    ) -> Result<(u64, u64, u64), NvStatus> {
-        if region.base > region.last {
-            return Ok((0, 0, region.base));
-        }
-        self.ensure_video_cache(gpu)?;
+
+    fn heap_stats_for_extents(extents: &[Extent], region: Extent) -> (u64, u64, u64) {
         let mut cursor = region.base;
         let mut used = 0u64;
         let mut largest_free = 0u64;
         let mut largest_free_base = region.base;
         let mut exhausted = false;
-        for &ext in &self.video_cache.as_slice()[..self.video_cache_len] {
+        for &ext in extents {
             if ext.last < cursor {
                 continue;
             }
@@ -4762,7 +5037,80 @@ impl<A: RmAlloc> Table<A> {
                 largest_free_base = cursor;
             }
         }
-        Ok((used, largest_free, largest_free_base))
+        (used, largest_free, largest_free_base)
+    }
+
+    /// Total distinct bytes of video memory currently allocated on `gpu` using the cached
+    /// sorted merged occupied extents (duped or IPC-aliased handles are counted once).
+    pub fn video_allocated_bytes(&mut self, gpu: u32) -> Result<u64, NvStatus> {
+        self.ensure_video_cache(gpu)?;
+        Ok(Self::sum_extents_bytes(
+            &self.video_cache.as_slice()[..self.video_cache_len],
+        ))
+    }
+    /// Like [`Self::video_allocated_bytes`], retrying pending dynamic BAR1 unmaps and counting
+    /// any VRAM range still pinned by a live or quarantined dynamic BAR1 hardware translation.
+    #[inline(never)]
+    pub fn video_allocated_bytes_with_engine(
+        &mut self,
+        engine: &mut dyn super::channel::Engine,
+        gpu: u32,
+    ) -> Result<u64, NvStatus> {
+        engine.retry_bar1_pending_unmaps(gpu);
+        if !engine.has_bar1_pinned_vram(gpu) {
+            return self.video_allocated_bytes(gpu);
+        }
+        let merged_len = self.collect_occupied_with_engine(engine, gpu)?;
+        Ok(Self::sum_extents_bytes(
+            &self.scratch.as_slice()[..merged_len],
+        ))
+    }
+    /// Returns `(allocated_bytes, largest_free_bytes)` within `region` on `gpu` using the
+    /// cached sorted merged occupied extents (duped or IPC-aliased handles, scatter segments,
+    /// and export pins are counted once).
+    pub fn video_heap_stats(&mut self, gpu: u32, region: Extent) -> Result<(u64, u64), NvStatus> {
+        self.video_heap_stats_with_base(gpu, region)
+            .map(|(used, largest_free, _)| (used, largest_free))
+    }
+    /// Returns `(allocated_bytes, largest_free_bytes, largest_free_base)` within `region`
+    /// on `gpu` using the cached sorted merged occupied extents. When the heap is empty,
+    /// `largest_free_base == region.base`.
+    pub fn video_heap_stats_with_base(
+        &mut self,
+        gpu: u32,
+        region: Extent,
+    ) -> Result<(u64, u64, u64), NvStatus> {
+        if region.base > region.last {
+            return Ok((0, 0, region.base));
+        }
+        self.ensure_video_cache(gpu)?;
+        Ok(Self::heap_stats_for_extents(
+            &self.video_cache.as_slice()[..self.video_cache_len],
+            region,
+        ))
+    }
+    /// Like [`Self::video_heap_stats_with_base`], retrying pending dynamic BAR1 unmaps and
+    /// accounting for any VRAM range still pinned by a live or quarantined dynamic BAR1
+    /// hardware translation.
+    #[inline(never)]
+    pub fn video_heap_stats_with_base_and_engine(
+        &mut self,
+        engine: &mut dyn super::channel::Engine,
+        gpu: u32,
+        region: Extent,
+    ) -> Result<(u64, u64, u64), NvStatus> {
+        if region.base > region.last {
+            return Ok((0, 0, region.base));
+        }
+        engine.retry_bar1_pending_unmaps(gpu);
+        if !engine.has_bar1_pinned_vram(gpu) {
+            return self.video_heap_stats_with_base(gpu, region);
+        }
+        let merged_len = self.collect_occupied_with_engine(engine, gpu)?;
+        Ok(Self::heap_stats_for_extents(
+            &self.scratch.as_slice()[..merged_len],
+            region,
+        ))
     }
     /// Calls `each(client, bytes, share)` for every video memory object on `gpu`: what
     /// `_gpuCollectMemInfo` adds up for `NV2080_CTRL_CMD_GPU_GET_PID_INFO`. `bytes` is the
@@ -4925,6 +5273,22 @@ impl<A: RmAlloc> Table<A> {
             if let Some(mapping) = slot {
                 if mapping.client == client && mapping.memory == memory {
                     ended(mapping);
+                    *slot = None;
+                }
+            }
+        }
+    }
+
+    /// Releases all dynamic BAR1 mappings recorded for `gpu` before runtime BAR1 hardware is
+    /// torn down (`deactivate_runtime`): unmaps any live kernel `ioremap_wc` virtual mapping,
+    /// releases each mapping's dynamic BAR1 cookie via [`release_video_mapping`], and removes the
+    /// stale dynamic BAR1 mapping records so later unmap/free neither double-`iounmap`s nor
+    /// leaves orphaned dynamic BAR1 spans blocking teardown.
+    pub fn release_bar1_mappings_for_gpu(&mut self, os: &mut dyn OsMemory, gpu: u32) {
+        for slot in self.mappings.iter_mut() {
+            if let Some(mapping) = slot {
+                if mapping.gpu == gpu && mapping.bar1_cookie != 0 {
+                    release_video_mapping(os, gpu, mapping);
                     *slot = None;
                 }
             }

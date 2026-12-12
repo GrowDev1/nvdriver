@@ -126,7 +126,7 @@ impl CeScrubber {
 /// Releases all kernel-side resources once GSP-RM no longer holds `SCRUB_CLIENT`.
 #[inline(never)]
 fn release_resources(g: &mut Ga10xGpu) {
-    objs::vas_release_handle(g, SCRUB_CLIENT, SCRUB_VAS);
+    objs::release_kernel_vas(g, SCRUB_CLIENT, SCRUB_VAS);
     if g.scrub.inst_pa != 0 {
         g.mem.free(g.scrub.inst_pa, 0x1000);
         g.scrub.inst_pa = 0;
@@ -310,7 +310,7 @@ fn drain_for(g: &mut Ga10xGpu, chunks: u32) -> Result<(), i32> {
 
 #[inline(never)]
 fn init_inner(g: &mut Ga10xGpu) -> Result<(), i32> {
-    let (chan_class, copy_class) = g.ce_classes().ok_or(EINVAL)?;
+    let (chan_class, copy_class) = g.scrub_ce_classes().ok_or(EINVAL)?;
     let exposed = g.mem.exposed_engines();
     let (engine, runlist) =
         ce::select_async_ce_engine(&g.runlist, &g.runlist_valid, |e| exposed.contains(e))
@@ -369,7 +369,7 @@ fn init_inner(g: &mut Ga10xGpu) -> Result<(), i32> {
         }
     }
 
-    let (st, root) = objs::vas_kernel_side(g, SCRUB_CLIENT, SCRUB_VAS, 0)?;
+    let (st, root) = objs::vas_kernel_side(g, SCRUB_CLIENT, SCRUB_DEVICE, SCRUB_VAS, 0)?;
     if st != 0 {
         return Err(EIO);
     }

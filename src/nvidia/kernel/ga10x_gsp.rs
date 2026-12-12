@@ -41,6 +41,8 @@ unsafe extern "C" {
     fn nv_rs_clock_store_free(pointer: *mut c_void) -> i32;
     fn nv_rs_firmware_release(handle: *mut c_void);
     fn nv_rs_provenance_begin(pci: *mut c_void, generation: u64) -> u64;
+    fn nv_rs_provenance_aux(pci: *mut c_void, attempt: u64, role: u32,
+                            source: u32, data: *const u8, size: usize);
     fn nv_rs_provenance_staged(pci: *mut c_void, attempt: u64, role: u32,
                                handle: *const c_void, version: *const u8, version_len: u32);
     fn nv_rs_gsp_radix3_alloc(
@@ -1398,6 +1400,7 @@ impl Ga10xGsp {
         let (data, size, handle) = self.request_fw_path(path)?;
         let blob = unsafe { core::slice::from_raw_parts(data, size) };
         let res = self.booter_build_from_blob(which, blob, true);
+        if res.is_ok() { self.observe_aux(1 + u32::from(which), 1, blob); }
         unsafe { nv_rs_firmware_release(handle) };
         res
     }
@@ -1509,6 +1512,7 @@ impl Ga10xGsp {
             self.boot_code = u.code_offset;
             self.boot_data = u.data_offset;
             self.boot_manifest = u.manifest_offset;
+            self.observe_aux(0, 0, u.image);
             return Ok(());
         }
         let path = nv_rs_core::gpu::gsp_ucode::bootloader_firmware_name(self.fw_family);
@@ -1524,6 +1528,7 @@ impl Ga10xGsp {
             self.boot_manifest = manifest_off;
             Ok(())
         })();
+        if res.is_ok() { self.observe_aux(0, 1, bytes); }
         unsafe { nv_rs_firmware_release(handle) };
         res
     }
@@ -1536,6 +1541,13 @@ impl Ga10xGsp {
             nv_rs_core::gpu::gsp_image::GspFwRelease::V580_196_07 => b"580.196.07",
             _ => b"580.178.04",
         }
+    }
+
+    fn observe_aux(&self, role: u32, source: u32, bytes: &[u8]) {
+        if self.provenance_id == 0 { return; }
+        // Observation only; never change the existing preparation result.
+        unsafe { nv_rs_provenance_aux(self.pci, self.provenance_id, role, source,
+                                      bytes.as_ptr(), bytes.len()) };
     }
 
     fn begin_provenance(&mut self) {
@@ -1562,25 +1574,24 @@ impl Ga10xGsp {
         let chip = self.boot_id;
         let product = u64::from(pci.vendor) << 16 | u64::from(pci.device);
         let subsystem = u64::from(pci.subsystem_vendor) << 16 | u64::from(pci.subsystem_device);
-        self.note(b"provenance v1 identity (attempt, chip, product, subsystem)\0",
+        self.note(b"provenance v2 identity (attempt, chip, product, subsystem)\0",
                   id, u64::from(chip.chip_id), product, subsystem);
-        self.note(b"provenance v1 revisions (attempt, boot42 revisions, pci rev, gmc)\0",
+        self.note(b"provenance v2 revisions (attempt, boot42 revisions, pci rev, gmc)\0",
                   id, u64::from(chip.major_rev << 8 | chip.minor_rev << 4 | chip.minor_ext_rev),
                   u64::from(pci.revision), u64::from(self.gmc));
-        self.note(b"provenance v1 engine report (attempt, caps0, caps1, caps2)\0",
+        self.note(b"provenance v2 engine report (attempt, caps0, caps1, caps2)\0",
                   id, u64::from(info.engine_caps[0]), u64::from(info.engine_caps[1]), u64::from(info.engine_caps[2]));
-        self.note(b"provenance v1 memory (attempt, fb bytes, heap base, heap limit)\0",
+        self.note(b"provenance v2 memory (attempt, fb bytes, heap base, heap limit)\0",
                   id, info.fb_length, info.heap_base, info.heap_limit);
-        self.note(b"provenance v1 bars (attempt, bar0 bytes, bar1 bytes, bar2 bytes)\0",
+        self.note(b"provenance v2 bars (attempt, bar0 bytes, bar1 bytes, bar2 bytes)\0",
                   id, pci.bar_len[0], pci.bar_len[1], pci.bar_len[2]);
-        self.note(b"provenance v1 limits (attempt, pma bytes, max user va, split vas)\0",
+        self.note(b"provenance v2 limits (attempt, pma bytes, max user va, split vas)\0",
                   id, info.pma_total, pci.max_user_va, u64::from(info.split_vas));
     }
 
     #[inline(never)]
     fn gsprm_load(&mut self) -> Result<(), i32> {
         use nv_rs_core::gpu::gsp_image::{self, GspFwRelease};
-        self.begin_provenance();
         if self.gmc {
             return self.gsprm_load_gmc();
         }
@@ -2726,7 +2737,15 @@ impl Ga10xGsp {
         }
         let elem = unsafe { core::slice::from_raw_parts_mut(self.elem, fw::MAX_ELEMENT_BYTES) };
         let msg = &mut elem[ELEM_PAYLOAD..ELEM_PAYLOAD + max];
-        fw::zero(msg);
+        // Only zero the unused tail of the final 4 KiB queue element (`send_command` copies
+        // whole `ELEMENT_SIZE_MIN` slices up to `padded`).
+        let total = ELEM_PAYLOAD + RPC_HEADER_BYTES + payload.len();
+        let elem_min = msgq_gmc::ELEMENT_SIZE_MIN as usize;
+        let padded = total.div_ceil(elem_min) * elem_min;
+        let tail_end = (padded - ELEM_PAYLOAD).min(max);
+        if RPC_HEADER_BYTES + payload.len() < tail_end {
+            fw::zero(&mut msg[RPC_HEADER_BYTES + payload.len()..tail_end]);
+        }
         let hdr = if function == func::CONTINUATION_RECORD {
             RpcHeader::continuation(payload.len() as u32, seq)
         } else {
@@ -2769,6 +2788,10 @@ impl Ga10xGsp {
         end: u64,
     ) -> Result<(u32, usize), i32> {
         use nv_rs_core::gpu::gsp_rpc::RPC_HEADER_BYTES;
+        // Spin-poll first (`kgspRecvPoll_IMPL` spins with `osSpinLoop()`) for up to 20 ms so
+        // runtime alloc/control/ctx RPCs complete without scheduler `usleep_range` wakeup
+        // latency, then fall back to `sleep_us(20)` on long stalls/boot waits.
+        let spin_end = now_ns() + 20_000_000;
         loop {
             match self.drain_gmc(function, seq, end, &mut DrainOut::default()) {
                 Ok(true) => break,
@@ -2778,7 +2801,8 @@ impl Ga10xGsp {
                     return Err(e);
                 }
             }
-            if now_ns() > end {
+            let now = now_ns();
+            if now > end {
                 self.error(
                     b"gmc: rpc timeout (function, sequence)\0",
                     u64::from(function),
@@ -2790,7 +2814,13 @@ impl Ga10xGsp {
                 self.mark_stale(function, seq);
                 return Err(ETIMEDOUT);
             }
-            sleep_us(20);
+            if now < spin_end {
+                for _ in 0..8 {
+                    core::hint::spin_loop();
+                }
+            } else {
+                sleep_us(20);
+            }
         }
         let elem = unsafe { core::slice::from_raw_parts(self.elem, fw::MAX_ELEMENT_BYTES) };
         // the reply is read from its own record only: a length past the record or max_rpc_size is malformed
@@ -3605,6 +3635,22 @@ impl Ga10xGsp {
         }
         self.bootloader_load()?;
         self.gsprm_load()?;
+        if self.provenance_id != 0 {
+            // Final release chosen, including any successful fallback and
+            // transactional GA10x booter replacement. No stale pair is logged.
+            let fmc = self.is_fmc_boot();
+            if !fmc {
+                self.observe_aux(3, 2, rom_slice(self.vbios));
+                if self.tu_falcons() || self.fw_family == GspFirmwareChipFamily::Ga10x {
+                    if let Some((load, unload)) = booters_for(self.fw_family, self.release) {
+                        self.observe_aux(1, 0, load);
+                        self.observe_aux(2, 0, unload);
+                    }
+                }
+            }
+            self.note(b"provenance v2 auxiliary set (attempt, required roles, reserved, reserved)\0",
+                      self.provenance_id, if fmc { 1 } else { 15 }, 0, 0);
+        }
         self.libos_init()?;
         if !self.gmc {
             // 615: GSP_SET_SYSTEM_INFO and SET_REGISTRY are deprecated; the data goes with GMCAPI GSP_INIT
@@ -4686,7 +4732,7 @@ impl Ga10xGsp {
     ) -> Result<bool, i32> {
         use gsp_gmc::StatusRecord;
         loop {
-            if now_ns() > end {
+            if out.records > 0 && now_ns() > end {
                 return Ok(false);
             }
             let t = match self.recv_gmc().inspect_err(|_| out.rx_failed = true)? {
@@ -5383,6 +5429,49 @@ pub(crate) fn with_test_enodev_transport<T>(published: bool, run: impl FnOnce(&m
 }
 
 #[cfg(test)]
+pub(crate) fn with_test_rm_replies<T>(
+    replies: &[(u32, &[u8])],
+    run: impl FnOnce(&mut Ga10xGsp) -> T,
+) -> T {
+    let total_pages = 32u64;
+    let queues = fw::Queues::new(total_pages * GSP_PAGE);
+    let mut shm = std::vec![0u32; queues.total_bytes() as usize / 4];
+    let mut elem = std::vec![0u8; fw::MAX_ELEMENT_BYTES];
+    let mut state = alloc_state().unwrap();
+    let gsp = state.get();
+    gsp.queues = queues;
+    gsp.shm_cpu = shm.as_mut_ptr().cast();
+    gsp.shm_bytes = queues.total_bytes() as usize;
+    gsp.elem = elem.as_mut_ptr();
+    gsp.running = true;
+
+    let mut wptr = 0u32;
+    for (idx, &(function, payload)) in replies.iter().enumerate() {
+        let mut framed = std::vec![0u8; fw::MAX_ELEMENT_BYTES];
+        let len = fw::frame_element_abi(&mut framed, function, payload, idx as u32, idx as u32, RPC_ABI)
+            .unwrap();
+        let hdr = fw::element_header_bytes(RPC_ABI);
+        fw::wr32(&mut framed, hdr + 16, 0).unwrap(); // rpc_result = 0 (reply)
+        fw::wr32(&mut framed, hdr + 20, 0).unwrap(); // rpc_result_private = 0
+        fw::wr32(&mut framed, 32, 0).unwrap();
+        let mut sum = 0u64;
+        for w in 0..len / 8 {
+            sum ^= fw::rd64(&framed, w * 8).unwrap();
+        }
+        fw::wr32(&mut framed, 32, ((sum >> 32) ^ sum) as u32).unwrap();
+        let pages = (len as u64).div_ceil(GSP_PAGE) as u32;
+        assert!(wptr + pages < queues.count);
+        gsp.shm_write(queues.msgq_entry(wptr), &framed[..len]).unwrap();
+        wptr += pages;
+    }
+    gsp.shm_wr32(queues.msgq_write_ptr(), wptr).unwrap();
+
+    let result = run(gsp);
+    assert_eq!(gsp.shm_rd32(queues.msgq_read_ptr()), wptr);
+    result
+}
+
+#[cfg(test)]
 #[test]
 fn stale_prelaunch_cleanup_retains_programmed_flush_dma() {
     let mut state = alloc_state().unwrap();
@@ -5488,6 +5577,7 @@ pub(crate) fn boot(
         }
     })?;
     g.dma_open = true;
+    g.begin_provenance();
     // Turing turns bus mastering on only once FWSEC-FRTS is about to run (`fwsec_frts`), so a refusal before it
     // leaves the device as it was
     let r = if !fw::is_turing(family) {
