@@ -2113,8 +2113,9 @@ fn free_managed_backing_pages(pages: usize, ptr_array: *mut *mut c_void) {
     }
 }
 
-/// Flushes `tree`'s TLB before managed backing goes back to Linux. False: not confirmed (`nv_rs_rmapi_lock` busy, or
-/// a GA10x flush timed out), so the backing stays `pending_free` for the next drain.
+/// Flushes `tree`'s TLB before managed backing goes back to Linux. False: not confirmed
+/// (`nv_rs_rmapi_lock` busy, a GA10x flush timed out, or this GPU has no flush that succeeded),
+/// so the backing stays `pending_free` for the next drain.
 fn managed_tlb_flushed(tree: &SysmemPageTree, rmapi_lock_held: bool) -> bool {
     #[cfg(test)]
     {
@@ -4057,22 +4058,58 @@ mod tests {
             "unconfirmed flush cleared pending backing"
         );
         assert!(retry);
-    }
 
-    #[test]
-    fn clean_gsp_stop_reclaims_managed_backing_without_a_flush() {
-        const GPU: u32 = 0x00e1;
-        let _guard = RealFlushGuard;
-        crate::ga10x::reset_slots_for_test();
+        // A FREE slot is not a confirmed flush. Same rule.
+        release_real_flush_fixture();
         crate::ga10x::set_gsp_slot_for_test(GPU, true);
         REAL_GPU_TLB_FLUSH.with(|flag| flag.set(true));
         let pages = stage_pending_managed(GPU);
-        assert!(!unsafe { nv_rs_uvm_drain_deferred_frees() });
+        let retry = unsafe { nv_rs_uvm_drain_deferred_frees() };
+        assert!(
+            pending_page_kept(pages),
+            "unconfirmed flush cleared pending backing"
+        );
+        assert!(retry);
+    }
+
+    static mut FILE_CLOSE_FIXTURE: UvmFile = UvmFile::new();
+
+    /// Unconfirmed flush keeps the page. `nv_rs_uvm_file_release` returns it only once the tree
+    /// is retired: `release_file` ends in `drain_deferred_tlb_and_frees`, which frees pending
+    /// backing when no active tree still fails its flush. A completed close reaches
+    /// `SysmemPageTree::destroy` only after that flush is confirmed, so release while the tree
+    /// is still active must keep the page.
+    #[test]
+    fn unconfirmed_flush_keeps_backing_and_file_close_releases_it() {
+        const GPU: u32 = 0x00e1;
+        let _guard = RealFlushGuard;
+        crate::ga10x::reset_slots_for_test();
+        REAL_GPU_TLB_FLUSH.with(|flag| flag.set(true));
+        let pages = stage_pending_managed(GPU);
+        assert!(unsafe { nv_rs_uvm_drain_deferred_frees() });
+        assert!(
+            pending_page_kept(pages),
+            "unconfirmed flush cleared pending backing"
+        );
+
+        unsafe { nv_rs_uvm_file_release(ptr::addr_of_mut!(FILE_CLOSE_FIXTURE)) };
+        assert!(
+            pending_page_kept(pages),
+            "file release freed backing while its tree was still active"
+        );
+
+        {
+            let trees = unsafe { &mut *ptr::addr_of_mut!(PAGE_TREES) };
+            let pools = unsafe { &mut *ptr::addr_of_mut!(SEM_POOLS) };
+            trees.as_mut_slice()[0].destroy(pools);
+        }
+        unsafe { nv_rs_uvm_file_release(ptr::addr_of_mut!(FILE_CLOSE_FIXTURE)) };
         let ranges = unsafe { &*ptr::addr_of!(MANAGED_RANGES) };
         let freed = ranges.as_slice()[0];
-        assert!(!freed.pending_free && freed.cpu_pages.is_null());
+        assert!(
+            !freed.pending_free && freed.cpu_pages.is_null(),
+            "file close did not release backing"
+        );
         assert!(!TLB_FLUSH_PENDING.load(core::sync::atomic::Ordering::Acquire));
-        assert!(TLB_FLUSHES.with(|flushes| flushes.borrow().is_empty()));
-        let _ = pages;
     }
 }

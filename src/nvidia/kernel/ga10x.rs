@@ -2661,31 +2661,6 @@ pub(crate) fn mark_suspend_teardown_skipped(gpu_id: u32) {
     }
 }
 
-/// Whether `gpu_id`'s GSP-RM slot has finished teardown and was not left running.
-/// Caller holds the RM API node lock. False when no slot has this id, or any slot for it is
-/// still booting, active, ending, or quarantined: `finish_teardown` publishes `FREE` with
-/// release only after `dma_leaked` and the HBM baseline are stored.
-pub(crate) fn gsp_stopped_cleanly(gpu_id: u32) -> bool {
-    if gpu_id == 0 {
-        return false;
-    }
-    let mut stopped = false;
-    for s in SLOTS.iter() {
-        if s.gpu_id.load(Ordering::Relaxed) != gpu_id {
-            continue;
-        }
-        let state = s.state.load(Ordering::Acquire);
-        if state != FREE
-            || s.dma_leaked.load(Ordering::Relaxed)
-            || s.pending_hbm_baseline.load(Ordering::Relaxed) != 0
-        {
-            return false;
-        }
-        stopped = true;
-    }
-    stopped
-}
-
 /// Whether `gpu_id`'s GSP-RM ended without a confirmed stop (`teardown` kept its system memory)
 /// or had suspend teardown skipped while active/booting: system memory it was given may still be
 /// written.
