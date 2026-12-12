@@ -2674,7 +2674,9 @@ pub(crate) unsafe fn deactivate_runtime(pci: *mut core::ffi::c_void) -> Result<(
 
 /// Issues an exact GV100 GPU MMU TLB invalidate (`0x100cb8/0x100cec/0x100cbc`) + FB flush
 /// on `gpu_id` (or all active GPUs if `gpu_id == 0`). Caller must hold `nv_rs_rmapi_lock`.
-/// False: the FB flush or TLB invalidate of a GA10x GPU timed out, so it may still walk entries just cleared.
+/// False: a GA10x flush timed out, or this GPU is not on that path and the pre-GSP flush did
+/// not succeed, so it may still walk entries just cleared. A GSP-RM slot that has finished
+/// teardown without leaving DMA running is success: nothing is left to invalidate.
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn flush_gpu_tlb(gpu_id: u32, pdb_phys: u64) -> bool {
     unsafe {
@@ -2688,8 +2690,11 @@ pub(crate) unsafe fn flush_gpu_tlb(gpu_id: u32, pdb_phys: u64) -> bool {
         match crate::gsp_route::ga10x_flush(gpu_id) {
             Some(ok) => ok,
             None => {
-                let _ = flush_gpu_tlb_checked(gpu_id, pdb_phys);
-                true
+                flush_gpu_tlb_checked(gpu_id, pdb_phys).is_ok()
+                    || ((&mut *ptr::addr_of_mut!(LIVE_ENGINES))
+                        .by_gpu_mut(gpu_id)
+                        .is_none()
+                        && crate::ga10x::gsp_stopped_cleanly(gpu_id))
             }
         }
     }

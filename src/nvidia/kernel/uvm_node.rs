@@ -2117,7 +2117,14 @@ fn free_managed_backing_pages(pages: usize, ptr_array: *mut *mut c_void) {
 /// a GA10x flush timed out), so the backing stays `pending_free` for the next drain.
 fn managed_tlb_flushed(tree: &SysmemPageTree, rmapi_lock_held: bool) -> bool {
     #[cfg(test)]
-    return tests::managed_tlb_flush(tree.gpu_id, rmapi_lock_held);
+    {
+        if tests::REAL_GPU_TLB_FLUSH.with(core::cell::Cell::get) {
+            // The drain holds the RM API lock. `flush_gpu_tlb_trylock` needs a host stub this
+            // crate does not link, and the tests do not take that path.
+            return unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys) };
+        }
+        return tests::managed_tlb_flush(tree.gpu_id, rmapi_lock_held);
+    }
     #[cfg(not(test))]
     unsafe {
         if rmapi_lock_held {
@@ -3864,6 +3871,9 @@ mod tests {
         static TLB_FLUSHES: core::cell::RefCell<std::vec::Vec<(u32, bool)>> =
             const { core::cell::RefCell::new(std::vec::Vec::new()) };
         static TLB_FLUSH_OK: core::cell::Cell<bool> = const { core::cell::Cell::new(true) };
+        /// When set, [`managed_tlb_flushed`] calls `flush_gpu_tlb` instead of the stub.
+        pub(super) static REAL_GPU_TLB_FLUSH: core::cell::Cell<bool> =
+            const { core::cell::Cell::new(false) };
     }
 
     /// [`managed_tlb_flushed`]: records the flush and returns what the test set.
@@ -3959,5 +3969,110 @@ mod tests {
             cpu_pages,
         };
         (ranges.push(range).unwrap(), cpu_pages)
+    }
+
+    /// Drops the real-flush flag, releases a page the drain kept, and clears the globals these tests use.
+    struct RealFlushGuard;
+    impl Drop for RealFlushGuard {
+        fn drop(&mut self) {
+            release_real_flush_fixture();
+        }
+    }
+
+    fn release_real_flush_fixture() {
+        REAL_GPU_TLB_FLUSH.with(|flag| flag.set(false));
+        TLB_FLUSH_OK.with(|ok| ok.set(true));
+        TLB_FLUSHES.with(|flushes| flushes.borrow_mut().clear());
+        arm_managed_flush_worker();
+        let _ = unsafe { nv_rs_uvm_drain_deferred_frees() };
+        let ranges = unsafe { &mut *ptr::addr_of_mut!(MANAGED_RANGES) };
+        ranges.clear_and_free();
+        let trees = unsafe { &mut *ptr::addr_of_mut!(PAGE_TREES) };
+        let mut pools = SemaphorePoolTable::new();
+        for tree in trees.as_mut_slice() {
+            if tree.active {
+                tree.destroy(&mut pools);
+            }
+        }
+        trees.clear_and_free();
+        crate::ga10x::reset_slots_for_test();
+        TLB_FLUSH_PENDING.store(false, core::sync::atomic::Ordering::Release);
+    }
+
+    /// An active tree plus one managed page already waiting on a confirmed flush.
+    fn stage_pending_managed(gpu_id: u32) -> *mut *mut c_void {
+        let trees = unsafe { &mut *ptr::addr_of_mut!(PAGE_TREES) };
+        let ranges = unsafe { &mut *ptr::addr_of_mut!(MANAGED_RANGES) };
+        assert!(trees.is_empty() && ranges.is_empty());
+        let mut tree = SysmemPageTree::new();
+        tree.active = true;
+        tree.owner = 1;
+        tree.gpu_id = gpu_id;
+        assert_eq!(tree.alloc_page(0), Some(0));
+        tree.root_phys = 0x1000;
+        assert_eq!(trees.push(tree), Some(0));
+        let (slot, pages) = push_managed_page(ranges, 1, 0x2_0000_0000);
+        let range = &mut ranges.as_mut_slice()[slot];
+        range.active = false;
+        range.pending_free = true;
+        TLB_FLUSH_PENDING.store(true, core::sync::atomic::Ordering::Release);
+        arm_managed_flush_worker();
+        TLB_FLUSHES.with(|flushes| flushes.borrow_mut().clear());
+        pages
+    }
+
+    fn pending_page_kept(pages: *mut *mut c_void) -> bool {
+        let ranges = unsafe { &*ptr::addr_of!(MANAGED_RANGES) };
+        let kept = ranges.as_slice()[0];
+        kept.pending_free
+            && kept.cpu_pages == pages
+            && TLB_FLUSH_PENDING.load(core::sync::atomic::Ordering::Acquire)
+            && TLB_FLUSHES.with(|flushes| flushes.borrow().is_empty())
+    }
+
+    #[test]
+    fn unconfirmed_none_flush_keeps_tlb_pending_and_managed_backing() {
+        const GPU: u32 = 0x00e1;
+        let _guard = RealFlushGuard;
+        crate::ga10x::reset_slots_for_test();
+        REAL_GPU_TLB_FLUSH.with(|flag| flag.set(true));
+
+        // No GA10x slot: `ga10x_flush` is `None`, and there is no pre-GSP engine to flush.
+        let pages = stage_pending_managed(GPU);
+        let retry = unsafe { nv_rs_uvm_drain_deferred_frees() };
+        assert!(
+            pending_page_kept(pages),
+            "unconfirmed flush cleared pending backing"
+        );
+        assert!(retry);
+
+        // Slot left ACTIVE (`ENDING`) and the stop is not finished. Same rule.
+        release_real_flush_fixture();
+        crate::ga10x::set_gsp_slot_for_test(GPU, false);
+        REAL_GPU_TLB_FLUSH.with(|flag| flag.set(true));
+        let pages = stage_pending_managed(GPU);
+        let retry = unsafe { nv_rs_uvm_drain_deferred_frees() };
+        assert!(
+            pending_page_kept(pages),
+            "unconfirmed flush cleared pending backing"
+        );
+        assert!(retry);
+    }
+
+    #[test]
+    fn clean_gsp_stop_reclaims_managed_backing_without_a_flush() {
+        const GPU: u32 = 0x00e1;
+        let _guard = RealFlushGuard;
+        crate::ga10x::reset_slots_for_test();
+        crate::ga10x::set_gsp_slot_for_test(GPU, true);
+        REAL_GPU_TLB_FLUSH.with(|flag| flag.set(true));
+        let pages = stage_pending_managed(GPU);
+        assert!(!unsafe { nv_rs_uvm_drain_deferred_frees() });
+        let ranges = unsafe { &*ptr::addr_of!(MANAGED_RANGES) };
+        let freed = ranges.as_slice()[0];
+        assert!(!freed.pending_free && freed.cpu_pages.is_null());
+        assert!(!TLB_FLUSH_PENDING.load(core::sync::atomic::Ordering::Acquire));
+        assert!(TLB_FLUSHES.with(|flushes| flushes.borrow().is_empty()));
+        let _ = pages;
     }
 }
