@@ -20,7 +20,15 @@
 use core::ffi::c_void;
 
 use crate::ga10x_gsp::{Bytes, Regs, EINVAL, EIO, ENOMEM, ENOSPC, ETIMEDOUT};
+use crate::rmapi_node::kernel_alloc::KernelAlloc;
+use nv_rs_abi::NvStatus;
 use nv_rs_core::gpu::ga10x_gsp::{self as fw, VfTlbInvalidate};
+use nv_rs_core::mmu::bar1_dynamic::{
+    self, dual_pde_words, huge_pde_words, leaf_pte, Bar1Chunk, Bar1PageSize, Bar1PteOp,
+    BAR1_PAGE_2M, BAR1_PAGE_4K, BAR1_SPARSE_ENTRY,
+};
+use nv_rs_core::rmapi::slab::DynVec;
+use nv_rs_core::rmapi::status;
 use nv_rs_core::uvm::mmu_v3;
 
 unsafe extern "C" {
@@ -106,6 +114,19 @@ pub(crate) const SPARSE_PDE: u64 = 0x8;
 /// `VOL = TRUE (1 << 3)`. Reads return 0 and writes are silently dropped without MMU fault.
 pub(crate) const SPARSE_PTE: u64 = 0x8;
 
+/// 2 MiB slots in the dynamic tail (`GA10X_DYNAMIC_TAIL` / 2 MiB).
+const BAR1_DYN_SLOTS: usize = 64;
+
+/// One 2 MiB slot of the dynamic BAR1 tail. All-zero means empty.
+#[derive(Clone, Copy)]
+struct Bar1DynSlot {
+    pt64k: u64,
+    pt4k: u64,
+    big: u32,
+    small: u32,
+    huge: bool,
+}
+
 /// The memory side of one GA10x GPU. Valid all-zero.
 pub(crate) struct Ga10xMem {
     pub regs: Regs,
@@ -140,6 +161,13 @@ pub(crate) struct Ga10xMem {
     /// Direct-mapped CPU-side cache of `(root, va >> 29, pd0_pa)` avoiding 3 BAR1 WC reads
     /// (`PD3 -> PD2 -> PD1`) on repeated maps/unmaps in the same 512 MiB region.
     pd0_cache: [(u64, u64, u64); 64],
+    /// 1:1 prefix when the dynamic tail is live. 0 means the published window is entirely 1:1.
+    /// Zeroed memory is inactive: [`DynamicBar1Allocator::init_above_static`] sets the counters.
+    bar1_prefix: u64,
+    bar1_pd0: u64,
+    bar1_inval: fw::Bar1Invalidate,
+    bar1_dyn: bar1_dynamic::DynamicBar1Allocator<KernelAlloc>,
+    bar1_slots: [Bar1DynSlot; BAR1_DYN_SLOTS],
 }
 
 impl Ga10xMem {
@@ -190,6 +218,16 @@ impl Ga10xMem {
     }
 
     pub fn fini(&mut self) {
+        self.bar1_dyn.clear_and_free();
+        self.bar1_prefix = 0;
+        self.bar1_pd0 = 0;
+        self.bar1_slots = [Bar1DynSlot {
+            pt64k: 0,
+            pt4k: 0,
+            big: 0,
+            small: 0,
+            huge: false,
+        }; BAR1_DYN_SLOTS];
         for entry in &mut self.pd0_cache {
             *entry = core::hint::black_box((0, 0, 0));
         }
@@ -707,7 +745,7 @@ impl Ga10xMem {
         let kind = fw::Bar1Invalidate::from_boot(chip);
         // The last 2 MiB go to the doorbell in version 3 (`kfifoConstructUsermodeMemdescs_GH100`): `vram` is what is left.
         let doorbell_bytes = if self.v3 { fw::BAR1_DOORBELL_SLOT } else { 0 };
-        let Some((len, n_pd0, vram)) =
+        let Some((_len, n_pd0, vram)) =
             fw::bar1_identity_extent(self.bar1_size, self.info.fb_length)
                 .and_then(|(len, n)| Some((len, n, len.checked_sub(doorbell_bytes)?)))
                 .filter(|e| e.2 != 0)
@@ -745,8 +783,20 @@ impl Ga10xMem {
             self.free(pd1, uppers << 12);
             return Err(ENOMEM);
         };
+        // A short BAR over a large framebuffer keeps a 1:1 prefix and leaves the rest of the
+        // aperture as a dynamic tail (`kbusMapFbAperture_GM107`). v3 keeps the full window: the
+        // doorbell owns the last 2 MiB. The prefix has to cover `client_base` or `bar1_check` fails.
+        let video_last = self.info.fb_length.saturating_sub(1);
+        let prefix = if !self.v3 && bar1_dynamic::should_use_dynamic_bar1(self.bar1_size, video_last)
+        {
+            bar1_dynamic::short_static_prefix(self.bar1_size)
+                .filter(|p| *p > self.client_base && *p < vram)
+        } else {
+            None
+        };
+        let static_len = prefix.unwrap_or(vram);
         let mut va = 0u64;
-        while va < len {
+        while va < static_len {
             let pte = self.pte(va, false, 0, false, false);
             self.wr64(pd0 + (va >> 21) * 16, pte);
             va += 2 << 20;
@@ -782,11 +832,29 @@ impl Ga10xMem {
             self.wr64(pd0 + (vram >> 21) * 16 + 8, small_pde);
             small = Some(pt);
         }
+        if prefix.is_some()
+            && self
+                .bar1_dyn
+                .init_above_static(
+                    self.bar1_size,
+                    static_len,
+                    bar1_dynamic::force_64k_for_aperture(self.bar1_size),
+                )
+                .is_err()
+        {
+            self.free(pd0, (n_pd0 as u64) << 12);
+            self.free(pd1, uppers << 12);
+            if let Some(pt) = small {
+                self.free(pt, 0x1000);
+            }
+            return Err(ENOMEM);
+        }
         let entry = self.pde(pd1 + ((uppers - 1) << 12));
         let r = kind.replace_bar1_root(self, root, old, entry, self.info.fb_length, || {
-            self.bar1_check(vram)
+            self.bar1_check(static_len)
         });
         if let Err((e, rollback)) = r {
+            self.bar1_dyn.clear_and_free();
             // without the invalidate the GPU may still walk these tables: then they stay allocated
             if rollback.is_ok() {
                 self.free(pd0, (n_pd0 as u64) << 12);
@@ -805,7 +873,12 @@ impl Ga10xMem {
             );
             return Err(e);
         }
-        self.bar1_mapped = vram;
+        self.bar1_mapped = static_len;
+        if prefix.is_some() {
+            self.bar1_pd0 = pd0;
+            self.bar1_prefix = static_len;
+            self.bar1_inval = kind;
+        }
         self.bar1_doorbell = if self.v3 { vram } else { 0 };
         if self.int_top <= vram {
             let wc_rc = unsafe {
@@ -826,7 +899,7 @@ impl Ga10xMem {
         crate::ga10x_gsp::note(
             self.regs.0,
             b"BAR1 window: VRAM 1:1 (bytes, PD1, PD0, root)\0",
-            len,
+            static_len,
             pd1,
             pd0,
             root,
@@ -1732,6 +1805,347 @@ impl Ga10xMem {
             ExposurePolicy::LegacySplit
         };
         ExposedEngines::from_report(&self.info.engine_caps, policy)
+    }
+
+    pub(crate) fn bar1_dyn_active(&self) -> bool {
+        self.bar1_dyn.is_active() && self.bar1_pd0 != 0
+    }
+
+    /// Static window first. A dynamic hit installs PTEs and returns `(bar1_offset, cookie)`.
+    /// Cookie `0` is the 1:1 prefix (`bar1_offset == vram`).
+    pub(crate) fn map_bar1(
+        &mut self,
+        vram: u64,
+        len: u64,
+        read_only: bool,
+    ) -> Result<(u64, u64), NvStatus> {
+        let mut chunks: DynVec<Bar1Chunk, KernelAlloc> = DynVec::new();
+        let mut ops: DynVec<Bar1PteOp, KernelAlloc> = DynVec::new();
+        let mapped = bar1_dynamic::map_static_then_dynamic(
+            &mut self.bar1_dyn,
+            self.bar1_prefix,
+            vram,
+            len,
+            read_only,
+            &mut chunks,
+            &mut ops,
+        );
+        let (off, cookie) = match mapped {
+            Ok(v) => v,
+            Err(err) => {
+                chunks.clear_and_free();
+                ops.clear_and_free();
+                return Err(err);
+            }
+        };
+        if cookie == 0 {
+            chunks.clear_and_free();
+            ops.clear_and_free();
+            return Ok((off, 0));
+        }
+        if let Err(err) = self.install_bar1_ops(ops.as_slice()) {
+            self.bar1_dyn.rollback_uninstalled(cookie);
+            chunks.clear_and_free();
+            ops.clear_and_free();
+            return Err(err);
+        }
+        chunks.clear_and_free();
+        ops.clear_and_free();
+        Ok((off, cookie))
+    }
+
+    /// Scatter form. Cookie `0` means every extent is inside the 1:1 prefix.
+    pub(crate) fn map_bar1_extents(
+        &mut self,
+        extents: &[(u64, u64)],
+        read_only: bool,
+    ) -> Result<(u64, DynVec<Bar1Chunk, KernelAlloc>), NvStatus> {
+        let mut chunks: DynVec<Bar1Chunk, KernelAlloc> = DynVec::new();
+        let mut ops: DynVec<Bar1PteOp, KernelAlloc> = DynVec::new();
+        let cookie = match bar1_dynamic::map_extents_static_then_dynamic(
+            &mut self.bar1_dyn,
+            self.bar1_prefix,
+            extents,
+            read_only,
+            &mut chunks,
+            &mut ops,
+        ) {
+            Ok(cookie) => cookie,
+            Err(err) => {
+                chunks.clear_and_free();
+                ops.clear_and_free();
+                return Err(err);
+            }
+        };
+        if cookie == 0 {
+            chunks.clear_and_free();
+            ops.clear_and_free();
+            return Ok((0, DynVec::new()));
+        }
+        if let Err(err) = self.install_bar1_ops(ops.as_slice()) {
+            self.bar1_dyn.rollback_uninstalled(cookie);
+            chunks.clear_and_free();
+            ops.clear_and_free();
+            return Err(err);
+        }
+        ops.clear_and_free();
+        Ok((cookie, chunks))
+    }
+
+    /// `true` when `cookie` belonged to this GPU (including a host-OOM unmap that left the VA pinned).
+    pub(crate) fn drop_bar1_cookie(&mut self, cookie: u64) -> bool {
+        if !self.bar1_dyn.is_active() {
+            return false;
+        }
+        let mut unmap: DynVec<Bar1PteOp, KernelAlloc> = DynVec::new();
+        match self.bar1_dyn.begin_unmap(cookie, &mut unmap) {
+            Ok(false) => {
+                unmap.clear_and_free();
+                false
+            }
+            Err(_) => {
+                unmap.clear_and_free();
+                true
+            }
+            Ok(true) => {
+                let mut hw_ok = true;
+                let n = unmap.len();
+                let mut i = 0;
+                while i < n {
+                    if !self.unmap_bar1_op(unmap.as_slice()[i]) {
+                        hw_ok = false;
+                    }
+                    i += 1;
+                }
+                if hw_ok && self.bar1_inval.issue(self, self.info.bar1_pde).is_ok() {
+                    self.bar1_dyn.finish_unmap_va(unmap.as_slice());
+                }
+                unmap.clear_and_free();
+                true
+            }
+        }
+    }
+
+    fn install_bar1_ops(&mut self, ops: &[Bar1PteOp]) -> Result<(), NvStatus> {
+        let mut i = 0;
+        while i < ops.len() {
+            if let Err(err) = self.install_bar1_op(ops[i]) {
+                let mut j = 0;
+                while j < i {
+                    let _ = self.unmap_bar1_op(ops[j]);
+                    j += 1;
+                }
+                let _ = self.bar1_inval.issue(self, self.info.bar1_pde);
+                return Err(err);
+            }
+            i += 1;
+        }
+        if !ops.is_empty() && self.bar1_inval.issue(self, self.info.bar1_pde).is_err() {
+            for op in ops {
+                let _ = self.unmap_bar1_op(*op);
+            }
+            let _ = self.bar1_inval.issue(self, self.info.bar1_pde);
+            return Err(status::TIMEOUT);
+        }
+        Ok(())
+    }
+
+    fn bar1_slot_index(&self, va: u64) -> Option<usize> {
+        if self.bar1_prefix == 0 || va < self.bar1_prefix {
+            return None;
+        }
+        let idx = ((va - self.bar1_prefix) >> 21) as usize;
+        (idx < BAR1_DYN_SLOTS).then_some(idx)
+    }
+
+    fn write_bar1_pde(&self, va: u64, lo: u64, hi: u64, sparse_first: bool) {
+        let at = self.bar1_pd0 + (va >> 29) * 0x1000 + ((va >> 21) & 0xff) * 16;
+        if sparse_first {
+            self.wr64(at, lo);
+            self.wr64(at + 8, hi);
+        } else {
+            self.wr64(at + 8, hi);
+            self.wr64(at, lo);
+        }
+    }
+
+    fn ensure_bar1_pt(&mut self, idx: usize, big: bool) -> Result<u64, NvStatus> {
+        let cur = if big {
+            self.bar1_slots[idx].pt64k
+        } else {
+            self.bar1_slots[idx].pt4k
+        };
+        if cur != 0 {
+            return Ok(cur);
+        }
+        let pa = self.alloc(0x1000, 0x1000).ok_or(status::NO_MEMORY)?;
+        if big {
+            self.bar1_slots[idx].pt64k = pa;
+        } else {
+            self.bar1_slots[idx].pt4k = pa;
+        }
+        Ok(pa)
+    }
+
+    fn install_bar1_op(&mut self, op: Bar1PteOp) -> Result<(), NvStatus> {
+        match op.page_size {
+            Bar1PageSize::M2 => {
+                let mut va = op.bar1_va;
+                let mut phys = op.vram_phys_aligned;
+                let end = op.bar1_va.saturating_add(op.mapped_bytes);
+                while va < end {
+                    let idx = self.bar1_slot_index(va).ok_or(status::INVALID_STATE)?;
+                    let slot = self.bar1_slots[idx];
+                    if slot.huge || slot.big != 0 || slot.small != 0 {
+                        return Err(status::INVALID_STATE);
+                    }
+                    let (lo, hi) = huge_pde_words(phys, op.read_only);
+                    self.write_bar1_pde(va, lo, hi, false);
+                    self.bar1_slots[idx].huge = true;
+                    va += BAR1_PAGE_2M;
+                    phys += BAR1_PAGE_2M;
+                }
+            }
+            Bar1PageSize::K64 => {
+                let mut va = op.bar1_va;
+                let mut phys = op.vram_phys_aligned;
+                let end = op.bar1_va.saturating_add(op.mapped_bytes);
+                while va < end {
+                    let idx = self.bar1_slot_index(va).ok_or(status::INVALID_STATE)?;
+                    if self.bar1_slots[idx].huge {
+                        return Err(status::INVALID_STATE);
+                    }
+                    let grp = ((va >> 16) & 0x1f) as u32;
+                    let pt64k = self.ensure_bar1_pt(idx, true)?;
+                    self.wr64(pt64k + u64::from(grp) * 8, leaf_pte(phys, op.read_only));
+                    self.bar1_slots[idx].big |= 1u32 << grp;
+                    let slot = self.bar1_slots[idx];
+                    let (lo, hi) = dual_pde_words(Some(slot.pt64k), (slot.small != 0).then_some(slot.pt4k));
+                    self.write_bar1_pde(va, lo, hi, false);
+                    va += 0x1_0000;
+                    phys += 0x1_0000;
+                }
+            }
+            Bar1PageSize::K4 => {
+                let pages = op.mapped_bytes.div_ceil(BAR1_PAGE_4K);
+                if pages == 0 {
+                    return Err(status::INVALID_ARGUMENT);
+                }
+                let num_groups = op.va_bytes >> 16;
+                let mut grp_off = 0u64;
+                while grp_off < num_groups {
+                    let va = op.bar1_va + (grp_off << 16);
+                    let idx = self.bar1_slot_index(va).ok_or(status::INVALID_STATE)?;
+                    if self.bar1_slots[idx].huge {
+                        return Err(status::INVALID_STATE);
+                    }
+                    let grp = ((va >> 16) & 0x1f) as u32;
+                    let pt4k = self.ensure_bar1_pt(idx, false)?;
+                    let mut p = 0u64;
+                    while p < 16 {
+                        let page = ((grp_off << 4) + p) % pages;
+                        let pte = leaf_pte(op.vram_phys_aligned + page * BAR1_PAGE_4K, op.read_only);
+                        self.wr64(pt4k + (u64::from(grp) * 16 + p) * 8, pte);
+                        p += 1;
+                    }
+                    self.bar1_slots[idx].small |= 1u32 << grp;
+                    let slot = self.bar1_slots[idx];
+                    let (lo, hi) =
+                        dual_pde_words((slot.big != 0).then_some(slot.pt64k), Some(slot.pt4k));
+                    self.write_bar1_pde(va, lo, hi, false);
+                    if slot.pt64k != 0 {
+                        self.wr64(slot.pt64k + u64::from(grp) * 8, 0);
+                    }
+                    grp_off += 1;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn unmap_bar1_op(&mut self, op: Bar1PteOp) -> bool {
+        match op.page_size {
+            Bar1PageSize::M2 => {
+                let mut va = op.bar1_va;
+                let end = op.bar1_va.saturating_add(op.va_bytes);
+                let mut ok = true;
+                while va < end {
+                    let Some(idx) = self.bar1_slot_index(va) else {
+                        ok = false;
+                        va += BAR1_PAGE_2M;
+                        continue;
+                    };
+                    if self.bar1_slots[idx].big == 0 && self.bar1_slots[idx].small == 0 {
+                        self.bar1_slots[idx].huge = false;
+                        self.write_bar1_pde(va, BAR1_SPARSE_ENTRY, 0, true);
+                    }
+                    va += BAR1_PAGE_2M;
+                }
+                ok
+            }
+            Bar1PageSize::K64 => self.unmap_bar1_groups(op, true),
+            Bar1PageSize::K4 => self.unmap_bar1_groups(op, false),
+        }
+    }
+
+    fn unmap_bar1_groups(&mut self, op: Bar1PteOp, big: bool) -> bool {
+        let num_groups = op.va_bytes >> 16;
+        let mut grp_off = 0u64;
+        let mut ok = true;
+        while grp_off < num_groups {
+            let va = op.bar1_va + (grp_off << 16);
+            let Some(idx) = self.bar1_slot_index(va) else {
+                ok = false;
+                grp_off += 1;
+                continue;
+            };
+            if self.bar1_slots[idx].huge {
+                grp_off += 1;
+                continue;
+            }
+            let grp = ((va >> 16) & 0x1f) as u32;
+            if big {
+                let pt = self.bar1_slots[idx].pt64k;
+                if pt != 0 {
+                    self.wr64(pt + u64::from(grp) * 8, BAR1_SPARSE_ENTRY);
+                }
+                self.bar1_slots[idx].big &= !(1u32 << grp);
+            } else {
+                let pt = self.bar1_slots[idx].pt4k;
+                if pt != 0 {
+                    let mut p = 0u64;
+                    while p < 16 {
+                        self.wr64(pt + (u64::from(grp) * 16 + p) * 8, BAR1_SPARSE_ENTRY);
+                        p += 1;
+                    }
+                }
+                self.bar1_slots[idx].small &= !(1u32 << grp);
+            }
+            self.release_bar1_slot(idx, va);
+            grp_off += 1;
+        }
+        ok
+    }
+
+    fn release_bar1_slot(&mut self, idx: usize, va: u64) {
+        let slot = self.bar1_slots[idx];
+        if slot.huge || slot.big != 0 || slot.small != 0 {
+            let (lo, hi) = dual_pde_words(
+                (slot.big != 0).then_some(slot.pt64k),
+                (slot.small != 0).then_some(slot.pt4k),
+            );
+            self.write_bar1_pde(va, lo, hi, false);
+            return;
+        }
+        if slot.pt64k != 0 {
+            self.free(slot.pt64k, 0x1000);
+            self.bar1_slots[idx].pt64k = 0;
+        }
+        if slot.pt4k != 0 {
+            self.free(slot.pt4k, 0x1000);
+            self.bar1_slots[idx].pt4k = 0;
+        }
+        self.write_bar1_pde(va, BAR1_SPARSE_ENTRY, 0, true);
     }
 }
 

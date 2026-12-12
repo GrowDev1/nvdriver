@@ -237,6 +237,98 @@ fn bar1_window_offset(gpu: u32, offset: u64, length: u64) -> Result<u64, NvStatu
 }
 
 #[cfg(not(nv_rs_edu_guest))]
+fn ga10x_bar1_cpu(
+    gpu: u32,
+    vram: u64,
+    len: u64,
+    read_only: bool,
+) -> Option<Result<(u64, u64), NvStatus>> {
+    let g = crate::ga10x::get(gpu)?;
+    if !g.mem.bar1_dyn_active() {
+        return None;
+    }
+    Some(g.mem.map_bar1(vram, len, read_only))
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+fn ga10x_rollback(gpu: u32, cookie: u64) {
+    if cookie != 0
+        && let Some(g) = crate::ga10x::get(gpu)
+    {
+        g.mem.drop_bar1_cookie(cookie);
+    }
+}
+
+/// BAR1 extents for a GA10x scatter that missed the 1:1 prefix. `None`: not this path.
+/// Cookie `0`: every extent is inside the prefix (use the caller's extents).
+#[cfg(not(nv_rs_edu_guest))]
+fn ga10x_prepare_scatter(
+    gpu: u32,
+    extents: &[Extent],
+    read_only: bool,
+) -> Option<Result<(u64, KernelVec<Extent>), NvStatus>> {
+    let g = crate::ga10x::get(gpu)?;
+    if !g.mem.bar1_dyn_active() {
+        return None;
+    }
+    let mut pairs = KernelVec::new();
+    for ext in extents {
+        if ext.last < ext.base {
+            pairs.clear_and_free();
+            return Some(Err(status::INVALID_ARGUMENT));
+        }
+        let Some(seg_len) = (ext.last - ext.base).checked_add(1) else {
+            pairs.clear_and_free();
+            return Some(Err(status::INVALID_ARGUMENT));
+        };
+        if pairs.push((ext.base, seg_len)).is_none() {
+            pairs.clear_and_free();
+            return Some(Err(status::NO_MEMORY));
+        }
+    }
+    let mapped = g.mem.map_bar1_extents(pairs.as_slice(), read_only);
+    pairs.clear_and_free();
+    let (cookie, mut chunks) = match mapped {
+        Ok(v) => v,
+        Err(err) => return Some(Err(err)),
+    };
+    if cookie == 0 {
+        chunks.clear_and_free();
+        return Some(Ok((0, KernelVec::new())));
+    }
+    let mut translated = KernelVec::new();
+    let mut i = 0;
+    while i < chunks.len() {
+        let chunk = chunks.as_slice()[i];
+        let Some(last) = chunk.bar1_offset.checked_add(chunk.length.saturating_sub(1)) else {
+            chunks.clear_and_free();
+            translated.clear_and_free();
+            g.mem.drop_bar1_cookie(cookie);
+            return Some(Err(status::INVALID_ADDRESS));
+        };
+        if translated
+            .push(Extent {
+                base: chunk.bar1_offset,
+                last,
+            })
+            .is_none()
+        {
+            chunks.clear_and_free();
+            translated.clear_and_free();
+            g.mem.drop_bar1_cookie(cookie);
+            return Some(Err(status::NO_MEMORY));
+        }
+        i += 1;
+    }
+    chunks.clear_and_free();
+    if translated.is_empty() {
+        g.mem.drop_bar1_cookie(cookie);
+        return Some(Err(status::INVALID_STATE));
+    }
+    Some(Ok((cookie, translated)))
+}
+
+#[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
 fn map_video_dynamic_user(
     gpu: u32,
@@ -479,6 +571,17 @@ impl OsMemory for KernelOs {
         descriptor: i32,
     ) -> Result<(u64, u64), NvStatus> {
         #[cfg(not(nv_rs_edu_guest))]
+        if let Some(decided) = ga10x_bar1_cpu(gpu, offset, length, read_only) {
+            let (bar1_off, cookie) = decided?;
+            return match self.map_video(gpu, bar1_off, length, descriptor) {
+                Ok(addr) => Ok((addr, cookie)),
+                Err(err) => {
+                    ga10x_rollback(gpu, cookie);
+                    Err(err)
+                }
+            };
+        }
+        #[cfg(not(nv_rs_edu_guest))]
         if super::bar1_dynamic_active(gpu) {
             return map_video_dynamic_user(gpu, &[(offset, length)], read_only, descriptor);
         }
@@ -505,6 +608,17 @@ impl OsMemory for KernelOs {
         length: u64,
         read_only: bool,
     ) -> Result<(u64, u64), NvStatus> {
+        #[cfg(not(nv_rs_edu_guest))]
+        if let Some(decided) = ga10x_bar1_cpu(gpu, offset, length, read_only) {
+            let (bar1_off, cookie) = decided?;
+            return match self.kernel_map_video(gpu, bar1_off, length) {
+                Ok(addr) => Ok((addr, cookie)),
+                Err(err) => {
+                    ga10x_rollback(gpu, cookie);
+                    Err(err)
+                }
+            };
+        }
         #[cfg(not(nv_rs_edu_guest))]
         if super::bar1_dynamic_active(gpu) {
             let (bar1_offset, cookie) =
@@ -587,6 +701,25 @@ impl OsMemory for KernelOs {
         descriptor: i32,
     ) -> Result<(u64, u64), NvStatus> {
         #[cfg(not(nv_rs_edu_guest))]
+        if let Some(prepared) = ga10x_prepare_scatter(gpu, extents, read_only) {
+            let (cookie, mut translated) = prepared?;
+            if cookie == 0 {
+                translated.clear_and_free();
+                return self
+                    .map_video_scatter(gpu, extents, descriptor)
+                    .map(|addr| (addr, 0));
+            }
+            let mapped = self.map_video_scatter(gpu, translated.as_slice(), descriptor);
+            translated.clear_and_free();
+            return match mapped {
+                Ok(addr) => Ok((addr, cookie)),
+                Err(err) => {
+                    ga10x_rollback(gpu, cookie);
+                    Err(err)
+                }
+            };
+        }
+        #[cfg(not(nv_rs_edu_guest))]
         if super::bar1_dynamic_active(gpu) {
             let mut pairs = KernelVec::new();
             for ext in extents {
@@ -655,10 +788,13 @@ impl OsMemory for KernelOs {
     fn unmap_video_cookie(&mut self, gpu: u32, _address: u64, bar1_cookie: u64) {
         #[cfg(not(nv_rs_edu_guest))]
         if bar1_cookie != 0 {
-            // Revoke user VMA and any unconsumed fd context synchronously BEFORE freeing
-            // dynamic BAR1 PTEs/VA so no stale CPU VMA can alias a recycled BAR1 VA span.
-            unsafe { nv_rs_rmapi_os_revoke_bar1_cookie(gpu, bar1_cookie) };
-            super::bar1_dynamic_unmap(gpu, bar1_cookie);
+            let ga10x = crate::ga10x::get(gpu).is_some_and(|g| g.mem.drop_bar1_cookie(bar1_cookie));
+            if !ga10x {
+                // Revoke user VMA and any unconsumed fd context synchronously BEFORE freeing
+                // dynamic BAR1 PTEs/VA so no stale CPU VMA can alias a recycled BAR1 VA span.
+                unsafe { nv_rs_rmapi_os_revoke_bar1_cookie(gpu, bar1_cookie) };
+                super::bar1_dynamic_unmap(gpu, bar1_cookie);
+            }
         }
         #[cfg(nv_rs_edu_guest)]
         let _ = (gpu, bar1_cookie);
