@@ -263,7 +263,6 @@ UNEXPECTED_KERNEL_CALL(u32, nv_rs_current_uid, void)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_current_nice, void)
 UNEXPECTED_KERNEL_CALL(bool, nv_rs_current_has_desktop_cap, void)
 UNEXPECTED_KERNEL_CALL(void, nv_rs_current_comm, uint8_t *, size_t)
-UNEXPECTED_KERNEL_CALL(int, nv_rs_ga10x_bar0_fill32, void *, u64, u32, u32)
 UNEXPECTED_KERNEL_CALL(void, nv_rs_gsp_radix3_abandon_pci, void *)
 UNEXPECTED_KERNEL_CALL(void, nv_rs_gsp_radix3_free, void *)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_runtime_request_gr_reset, void *)
@@ -290,13 +289,105 @@ UNEXPECTED_KERNEL_CALL(int, nv_rs_pci_bar1_wc_write_vram_ptes, void *, u64, u64,
 UNEXPECTED_KERNEL_CALL(int, nv_rs_pci_bar1_write32, void *, u64, u32)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_pci_bar1_zero, void *, u64, u64)
 UNEXPECTED_KERNEL_CALL(u32, nv_rs_pci_gpu_id, void *)
-UNEXPECTED_KERNEL_CALL(int, nv_rs_pci_read32_irq, void *, u64, u32 *)
+/* Split-BAR1 fixture (`ga10x::with_test_split_bar1_gpu`): while armed, BAR0 reads return 0
+ * (every poll is done at once), BAR0 and window writes are accepted, and the user video
+ * maps are recorded as the VMAs they would create. `revoke` zaps a record by cookie; a plain
+ * `nv_rs_rmapi_os_map_video` record carries cookie 0 and can never be zapped. */
+static bool split_bar1_armed;
+static struct {
+    u64 cookie;
+    u64 bar1_off;
+    bool live;
+} split_bar1_vmas[8];
+static u32 split_bar1_vma_count;
+
+void nv_rs_test_split_bar1_arm(bool on)
+{
+    split_bar1_armed = on;
+    split_bar1_vma_count = 0;
+}
+u32 nv_rs_test_split_bar1_vmas(void) { return split_bar1_vma_count; }
+u64 nv_rs_test_split_bar1_vma_cookie(u32 i) { return i < split_bar1_vma_count ? split_bar1_vmas[i].cookie : ~0ull; }
+u64 nv_rs_test_split_bar1_vma_off(u32 i) { return i < split_bar1_vma_count ? split_bar1_vmas[i].bar1_off : ~0ull; }
+bool nv_rs_test_split_bar1_vma_live(u32 i) { return i < split_bar1_vma_count && split_bar1_vmas[i].live; }
+
+static u32 split_bar1_record(u64 cookie, u64 bar1_off, u64 *address)
+{
+    if (!split_bar1_armed) {
+        fputs("unexpected kernel call: user video map\n", stderr);
+        abort();
+    }
+    if (split_bar1_vma_count == 8)
+        abort();
+    split_bar1_vmas[split_bar1_vma_count].cookie = cookie;
+    split_bar1_vmas[split_bar1_vma_count].bar1_off = bar1_off;
+    split_bar1_vmas[split_bar1_vma_count].live = true;
+    *address = 0x7f00000000ull + ((u64)split_bar1_vma_count << 20);
+    split_bar1_vma_count++;
+    return 0;
+}
+
+int nv_rs_pci_read32_irq(void *pci, u64 offset, u32 *value)
+{
+    if (pci || !split_bar1_armed) {
+        fputs("unexpected kernel call: nv_rs_pci_read32_irq\n", stderr);
+        abort();
+    }
+    (void)offset;
+    *value = 0;
+    return 0;
+}
 // The GSP queue fixture only rings the command doorbell.
 int nv_rs_pci_write32_irq(void *pci, u64 offset, u32 value)
 {
+    if (split_bar1_armed)
+        return 0;
     if (pci || offset != 0x110c00 || value)
         abort();
     return 0;
+}
+int nv_rs_ga10x_bar0_fill32(void *pci, u64 offset, u32 value, u32 words)
+{
+    if (pci || !split_bar1_armed || !words) {
+        fputs("unexpected kernel call: nv_rs_ga10x_bar0_fill32\n", stderr);
+        abort();
+    }
+    (void)offset;
+    (void)value;
+    return 0;
+}
+struct nv_rs_extent {
+    u64 base;
+    u64 last;
+};
+u32 nv_rs_rmapi_os_map_video(u32 gpu_id, u64 offset, u64 length, int descriptor, u64 *address)
+{
+    (void)gpu_id;
+    (void)length;
+    (void)descriptor;
+    return split_bar1_record(0, offset, address);
+}
+u32 nv_rs_rmapi_os_map_video_dyn(u32 gpu_id, const struct nv_rs_extent *extents, size_t count,
+                                 bool read_only, u64 bar1_cookie, int descriptor, u64 *address)
+{
+    (void)gpu_id;
+    (void)read_only;
+    (void)descriptor;
+    if (!extents || !count || !bar1_cookie)
+        abort();
+    return split_bar1_record(bar1_cookie, extents[0].base, address);
+}
+void nv_rs_rmapi_os_revoke_bar1_cookie(u32 gpu_id, u64 bar1_cookie)
+{
+    (void)gpu_id;
+    if (!split_bar1_armed) {
+        fputs("unexpected kernel call: nv_rs_rmapi_os_revoke_bar1_cookie\n", stderr);
+        abort();
+    }
+    for (u32 i = 0; i < split_bar1_vma_count; i++) {
+        if (bar1_cookie && split_bar1_vmas[i].cookie == bar1_cookie)
+            split_bar1_vmas[i].live = false;
+    }
 }
 UNEXPECTED_KERNEL_CALL(void, nv_rs_rmapi_os_abandon_pages, u64)
 UNEXPECTED_KERNEL_CALL(u32, nv_rs_rmapi_os_acquire_cap, u32, int, u64 *)
@@ -326,11 +417,9 @@ UNEXPECTED_KERNEL_CALL(u32, nv_rs_rmapi_os_lock_user_pages, u64, u64, bool, u64 
 UNEXPECTED_KERNEL_CALL(u32, nv_rs_rmapi_os_map_doorbell, u32, u64, u64, int, u64 *)
 UNEXPECTED_KERNEL_CALL(u32, nv_rs_rmapi_os_map_pascal_userd, u32, u64, u64, int, u64, u32, u64 *, u64 *)
 UNEXPECTED_KERNEL_CALL(u32, nv_rs_rmapi_os_map_register, u32, u64, u64, bool, int, u64 *)
-UNEXPECTED_KERNEL_CALL(u32, nv_rs_rmapi_os_map_video, u32, u64, u64, int, u64 *)
-UNEXPECTED_KERNEL_CALL(u32, nv_rs_rmapi_os_map_video_dyn, u32, const struct nv_rs_extent *, size_t, bool, u64, int, u64 *)
 UNEXPECTED_KERNEL_CALL(u32, nv_rs_rmapi_os_map_video_scatter, u32, u64, const struct nv_rs_extent *, size_t, int, u64 *)
-UNEXPECTED_KERNEL_CALL(void, nv_rs_rmapi_os_revoke_bar1_cookie, u32, u64)
 UNEXPECTED_KERNEL_CALL(void, nv_rs_rmapi_dyn_bar1_ready, u32)
+UNEXPECTED_KERNEL_CALL(void, nv_rs_rmapi_revoke_runtime_userd, u32, bool)
 UNEXPECTED_KERNEL_CALL(bool, nv_rs_rmapi_dyn_bar1_is_live, u32)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_rmapi_os_acquire_kms_pages, u64, u64, void **, u32 *, u64 *)
 UNEXPECTED_KERNEL_CALL(u32, nv_rs_rmapi_os_page_dma_batch, u32, u64, u64, u64, u64 *)

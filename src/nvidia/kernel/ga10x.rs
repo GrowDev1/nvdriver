@@ -37,6 +37,10 @@ unsafe extern "C" {
     fn nv_rs_runtime_park(pci: *mut c_void) -> i32;
     fn nv_rs_rm_api_lock();
     fn nv_rs_rm_api_unlock();
+    /// Opens dynamic BAR1 admission (`nv_rs_rmapi_os_map_video_dyn`) for a published GPU.
+    fn nv_rs_rmapi_dyn_bar1_ready(gpu_id: u32);
+    /// Closes admission and zaps every dynamic BAR1 user VMA of the GPU.
+    fn nv_rs_rmapi_revoke_runtime_userd(gpu_id: u32, pm_lost: bool);
     fn nv_rs_rmapi_node_lock();
     fn nv_rs_rmapi_node_unlock();
     fn nv_rs_acpi_sync_initial(pci: *mut c_void);
@@ -2237,6 +2241,7 @@ impl Ga10xGpu {
             self.mem.free(self.disp_instmem_pa, 0x1_0000);
             self.disp_instmem_pa = 0;
         }
+        self.close_bar1_tail();
         self.mem.fini();
         let mut dma_leaked = false;
         let mut pending_hbm_baseline = 0u32;
@@ -2279,12 +2284,22 @@ impl Ga10xGpu {
     #[inline(never)]
     fn quarantine_skipped_teardown(&mut self) {
         crate::ga10x_events::stop(self, false);
+        self.close_bar1_tail();
         self.mem.fini();
         if !self.gsp.is_null() {
             unsafe { &mut *self.gsp }.release_os();
         }
         ga10x_gsp::free(self.scratch);
         self.scratch = ptr::null_mut();
+    }
+
+    /// Closes dynamic BAR1 admission for this GPU and zaps every user VMA of a tail VA before
+    /// `Ga10xMem::fini` forgets the tail. Same C path as `rmapi_node::deactivate_runtime`;
+    /// `nv_rs_rmapi_lock` may be held (`nv_rs_rmapi_lock -> nv_rs_dyn_bar1_revoke_lock`).
+    fn close_bar1_tail(&self) {
+        if self.mem.bar1_dyn_active() {
+            unsafe { nv_rs_rmapi_revoke_runtime_userd(self.gpu_id, false) };
+        }
     }
 
     fn abandon_dma(&mut self) -> bool {
@@ -2590,6 +2605,10 @@ fn boot(pci: *mut c_void, gpu_id: u32) -> Result<(), i32> {
             if !slot.publish_booted(h.get(), pci, cur_dsn, suspend_gen) {
                 slot.retire_lost_boot(h, gpu_id, cur_dsn);
                 return Err(EIO);
+            }
+            if h.get().mem.bar1_dyn_active() {
+                // Tail VAs are mapped through cookie-tracked records: admit them now.
+                unsafe { nv_rs_rmapi_dyn_bar1_ready(gpu_id) };
             }
             let _ = h.into_raw();
             #[cfg(not(test))]
@@ -2951,6 +2970,39 @@ pub(crate) fn with_test_control_gpu<T>(gpu_id: u32, gsp: &mut Ga10xGsp, run: imp
     let slot = &SLOTS[0];
     assert_eq!(slot.state.load(Ordering::Acquire), FREE);
     let _active = ActiveSlot(slot);
+    slot.gpu.store(gpu, Ordering::Relaxed);
+    slot.gpu_id.store(gpu_id, Ordering::Relaxed);
+    slot.state.store(ACTIVE, Ordering::Release);
+    run()
+}
+
+/// A published GA10x GPU with no GSP and a split BAR1 (`Ga10xMem::test_split_bar1`), so
+/// `rmapi_memory` tests can drive `crate::ga10x::get(gpu_id)` through the tail allocator.
+#[cfg(test)]
+pub(crate) fn with_test_split_bar1_gpu<T>(
+    gpu_id: u32,
+    bar1_size: u64,
+    fb_length: u64,
+    prefix: u64,
+    run: impl FnOnce() -> T,
+) -> T {
+    let _guard     = crate::gsp_bringup::test_quarantine_lock();
+    let mut device = unsafe { Heap::<Ga10xGpu>::zeroed() }.unwrap();
+    let gpu        = device.get();
+    gpu.gpu_id = gpu_id;
+    gpu.mem.test_split_bar1(bar1_size, fb_length, prefix);
+
+    struct ActiveSlot(&'static Slot, *mut Ga10xGpu);
+    impl Drop for ActiveSlot {
+        fn drop(&mut self) {
+            self.0.gpu.store(ptr::null_mut(), Ordering::Relaxed);
+            self.0.state.store(FREE, Ordering::Release);
+            unsafe { &mut *self.1 }.mem.fini();
+        }
+    }
+    let slot = &SLOTS[0];
+    assert_eq!(slot.state.load(Ordering::Acquire), FREE);
+    let _active = ActiveSlot(slot, gpu);
     slot.gpu.store(gpu, Ordering::Relaxed);
     slot.gpu_id.store(gpu_id, Ordering::Relaxed);
     slot.state.store(ACTIVE, Ordering::Release);

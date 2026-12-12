@@ -86,36 +86,48 @@ pub const fn force_64k_for_aperture(aperture_bytes: u64) -> bool {
     aperture_bytes <= BAR1_FORCE_64K_THRESHOLD
 }
 
-/// BAR1 bytes kept as a dynamic tail when a GA10x aperture cannot cover VRAM.
+/// Most BAR1 bytes kept as a dynamic tail when a GA10x aperture cannot cover VRAM.
 ///
-/// ponytail: one fixed tail. CPU maps of VRAM above the 1:1 prefix have to fit in this
-/// tail or [`map_static_then_dynamic`] returns `NV_ERR_NO_MEMORY` (`0x51`). A larger tail
-/// shortens the prefix until `bar1_check`'s probe (the client heap, ~81 MiB on A4500)
-/// falls outside the identity map and boot fails.
-pub const GA10X_DYNAMIC_TAIL: u64 = 0x0800_0000;
+/// The tail is the aperture above the 1:1 prefix, capped here so the kernel's 2 MiB slot
+/// table stays small. CPU maps of VRAM above the prefix have to fit in the tail or
+/// [`map_static_then_dynamic`] returns `NV_ERR_NO_MEMORY` (`0x51`).
+pub const GA10X_DYNAMIC_TAIL_MAX: u64 = 0x1000_0000;
 
-/// 2 MiB-aligned 1:1 prefix that leaves [`GA10X_DYNAMIC_TAIL`] for dynamic BAR1 VA.
-/// `None` when the aperture is too small to split.
+/// 2 MiB-aligned 1:1 prefix of a split GA10x aperture: at least `floor` (the end of the
+/// kernel's own VRAM and of `bar1_check`'s probe page, which must stay identity-mapped),
+/// at least the mailbox, and no shorter than what leaves [`GA10X_DYNAMIC_TAIL_MAX`] as the
+/// tail. `None` when less than one 2 MiB slot would be left for the tail.
 #[inline]
-pub const fn short_static_prefix(aperture_bytes: u64) -> Option<u64> {
-    if aperture_bytes <= GA10X_DYNAMIC_TAIL {
-        return None;
-    }
-    let prefix = (aperture_bytes - GA10X_DYNAMIC_TAIL) & !(BAR1_PAGE_2M - 1);
-    if prefix == 0 {
-        None
+pub const fn short_static_prefix(aperture_bytes: u64, floor: u64) -> Option<u64> {
+    let floor = if floor > BAR1_MAILBOX_RESERVED {
+        floor
     } else {
-        Some(prefix)
+        BAR1_MAILBOX_RESERVED
+    };
+    let Some(min_prefix) = align_up(floor, BAR1_PAGE_2M) else {
+        return None;
+    };
+    let capped = align_down(
+        aperture_bytes.saturating_sub(GA10X_DYNAMIC_TAIL_MAX),
+        BAR1_PAGE_2M,
+    );
+    let prefix = if capped > min_prefix {
+        capped
+    } else {
+        min_prefix
+    };
+    match prefix.checked_add(BAR1_PAGE_2M) {
+        Some(end) if end <= aperture_bytes => Some(prefix),
+        _ => None,
     }
 }
 
-/// Stock `kbusGetStaticFbAperture_TU102` for a 1:1 window of `static_bytes`.
+/// Stock `kbusGetStaticFbAperture_TU102` for one contiguous range and a 1:1 window of
+/// `static_bytes`.
 ///
-/// `Ok(true)`: the range sits in the window (BAR1 offset = VRAM offset).
-/// `Ok(false)`: the static call would return `NV_ERR_NOT_SUPPORTED` (`0x56`) and the
-/// dynamic heap should take it, including a tail that sticks out by at most 2 MiB past
-/// the 2 MiB-rounded window. `Err(INVALID_ARGUMENT)`: the range crosses that window
-/// by more than the 2 MiB tail.
+/// `Ok(true)`: the range sits in the window (BAR1 offset = VRAM offset). `Ok(false)`: the
+/// static call would return `NV_ERR_NOT_SUPPORTED` (`0x56`) and the dynamic heap takes the
+/// range, as it does for a range that starts inside the window and ends past it.
 pub fn static_window_covers(static_bytes: u64, vram_phys: u64, len: u64) -> Result<bool, NvStatus> {
     let Some(end) = vram_phys.checked_add(len) else {
         return Err(status::INVALID_ARGUMENT);
@@ -123,17 +135,7 @@ pub fn static_window_covers(static_bytes: u64, vram_phys: u64, len: u64) -> Resu
     if len == 0 {
         return Err(status::INVALID_ARGUMENT);
     }
-    if static_bytes != 0 && end <= static_bytes {
-        return Ok(true);
-    }
-    if static_bytes != 0 && vram_phys < static_bytes {
-        let rounded = align_down(static_bytes, BAR1_PAGE_2M);
-        let overshoot = end.saturating_sub(rounded);
-        if vram_phys < rounded || overshoot > BAR1_PAGE_2M {
-            return Err(status::INVALID_ARGUMENT);
-        }
-    }
-    Ok(false)
+    Ok(static_bytes != 0 && end <= static_bytes)
 }
 
 /// `kbusMapFbAperture_GM107`: the static window first, then one dynamic BAR1 VA.
@@ -175,8 +177,9 @@ pub fn map_static_then_dynamic<A: RmAlloc>(
 }
 
 /// Scatter form of [`map_static_then_dynamic`]. Cookie `0` means every extent is inside
-/// the static window (`out_*` empty). A mix of inside and outside is `INVALID_ARGUMENT`.
-/// Dynamic extents may split (`allow_discontig`).
+/// the static window (`out_*` empty). When any extent misses the window the whole scatter
+/// goes to the dynamic heap, as `kbusMapFbAperture_GM107` does when the static call does
+/// not cover a memdesc. Dynamic extents may split (`allow_discontig`).
 pub fn map_extents_static_then_dynamic<A: RmAlloc>(
     alloc: &mut DynamicBar1Allocator<A>,
     static_bytes: u64,
@@ -188,19 +191,11 @@ pub fn map_extents_static_then_dynamic<A: RmAlloc>(
     if extents.is_empty() {
         return Err(status::INVALID_ARGUMENT);
     }
-    let mut any_static = false;
-    let mut any_dyn = false;
+    let mut all_static = true;
     for &(phys, len) in extents {
-        if static_window_covers(static_bytes, phys, len)? {
-            any_static = true;
-        } else {
-            any_dyn = true;
-        }
+        all_static &= static_window_covers(static_bytes, phys, len)?;
     }
-    if any_static && any_dyn {
-        return Err(status::INVALID_ARGUMENT);
-    }
-    if any_static {
+    if all_static {
         out_chunks.clear();
         out_new_spans.clear();
         return Ok(0);
@@ -1840,11 +1835,15 @@ mod tests {
     /// A4500: 256 MiB BAR1, VRAM past that window. The static prefix stays 1:1 (peer/dmabuf
     /// and the BAR1 probe). The second context's page at 256 MiB gets a dynamic VA inside
     /// the PCI BAR, not the raw video-memory address `validate_bar1_map` rejects with `0x1f`.
+    /// A4500 layout: the client heap (and the probe page) starts at 81 MiB, so the kernel pool
+    /// and the probe end at `0x0510_2000`.
+    const A4500_FLOOR: u64 = 0x0510_2000;
+
     #[test]
     fn second_context_above_a_256_mib_bar1_lands_inside_the_window() {
         const BAR1: u64 = 0x1000_0000;
-        let prefix = short_static_prefix(BAR1).expect("256 MiB BAR splits");
-        assert_eq!(prefix, 0x0800_0000);
+        let prefix = short_static_prefix(BAR1, A4500_FLOOR).expect("256 MiB BAR splits");
+        assert_eq!(prefix, 0x0520_0000);
         let mut alloc = DynamicBar1Allocator::<DefaultAlloc>::new();
         alloc
             .init_above_static(BAR1, prefix, force_64k_for_aperture(BAR1))
@@ -1896,5 +1895,120 @@ mod tests {
         assert_ne!(cookie, 0);
         assert!(!ops.is_empty());
         assert_eq!(ops.as_slice()[0].page_size, Bar1PageSize::K4);
+    }
+
+    /// The prefix follows the layout floor and the tail takes the rest of the aperture, up to
+    /// `GA10X_DYNAMIC_TAIL_MAX`. A4500: 82 MiB prefix, 174 MiB tail.
+    #[test]
+    fn short_static_prefix_tracks_the_floor_and_caps_the_tail() {
+        const BAR1: u64 = 0x1000_0000;
+        assert_eq!(short_static_prefix(BAR1, A4500_FLOOR), Some(0x0520_0000));
+        assert_eq!(BAR1 - 0x0520_0000, 174 << 20);
+        // No floor: the mailbox is still kept 1:1.
+        assert_eq!(short_static_prefix(BAR1, 0), Some(BAR1_PAGE_2M));
+        // A floor above a 2 MiB boundary rounds up to the next one.
+        assert_eq!(short_static_prefix(BAR1, 0x0520_0001), Some(0x0540_0000));
+        // A 1 GiB aperture keeps 768 MiB 1:1 so the tail stays at the cap.
+        assert_eq!(
+            short_static_prefix(0x4000_0000, A4500_FLOOR),
+            Some(0x3000_0000)
+        );
+        // Less than one 2 MiB slot of tail: no split.
+        assert_eq!(
+            short_static_prefix(BAR1, BAR1 - BAR1_PAGE_2M),
+            Some(BAR1 - BAR1_PAGE_2M)
+        );
+        assert_eq!(short_static_prefix(BAR1, BAR1 - BAR1_PAGE_2M + 1), None);
+        assert_eq!(short_static_prefix(BAR1, BAR1), None);
+    }
+
+    /// `kbusGetStaticFbAperture_TU102` with one contiguous range whose limit is past the
+    /// static size returns `NV_ERR_NOT_SUPPORTED`, and `kbusMapFbAperture_GM107` maps it
+    /// dynamically. A range that starts inside the prefix and ends past it does the same here.
+    #[test]
+    fn a_contiguous_range_that_straddles_the_prefix_maps_dynamically() {
+        const BAR1: u64 = 0x1000_0000;
+        let prefix = short_static_prefix(BAR1, A4500_FLOOR).unwrap();
+        assert_eq!(
+            static_window_covers(prefix, prefix - 0x1000, 0x2000),
+            Ok(false)
+        );
+        assert_eq!(
+            static_window_covers(prefix, prefix - 0x1000, 0x1000),
+            Ok(true)
+        );
+        assert_eq!(
+            static_window_covers(prefix, 0, 0x30_0000 + prefix),
+            Ok(false)
+        );
+        assert_eq!(
+            static_window_covers(prefix, prefix - 0x1000, 0),
+            Err(status::INVALID_ARGUMENT)
+        );
+
+        let mut alloc = DynamicBar1Allocator::<DefaultAlloc>::new();
+        alloc
+            .init_above_static(BAR1, prefix, force_64k_for_aperture(BAR1))
+            .unwrap();
+        let mut chunks = DynVec::<Bar1Chunk, DefaultAlloc>::new();
+        let mut ops = DynVec::<Bar1PteOp, DefaultAlloc>::new();
+        let (off, cookie) = map_static_then_dynamic(
+            &mut alloc,
+            prefix,
+            prefix - 0x1000,
+            0x2000,
+            false,
+            &mut chunks,
+            &mut ops,
+        )
+        .unwrap();
+        assert_ne!(cookie, 0);
+        assert!(off >= prefix && off < BAR1);
+        assert_eq!(chunks.len(), 1);
+        assert_eq!(chunks.as_slice()[0].length, 0x2000);
+    }
+
+    /// A scatter with one extent inside the prefix and one outside goes to the dynamic heap
+    /// as a whole: every chunk lands in the tail, none keeps its 1:1 address.
+    #[test]
+    fn a_scatter_partly_inside_the_prefix_maps_every_extent_dynamically() {
+        const BAR1: u64 = 0x1000_0000;
+        let prefix = short_static_prefix(BAR1, A4500_FLOOR).unwrap();
+        let mut alloc = DynamicBar1Allocator::<DefaultAlloc>::new();
+        alloc
+            .init_above_static(BAR1, prefix, force_64k_for_aperture(BAR1))
+            .unwrap();
+        let mut chunks = DynVec::<Bar1Chunk, DefaultAlloc>::new();
+        let mut ops = DynVec::<Bar1PteOp, DefaultAlloc>::new();
+
+        // All inside: static, nothing reserved.
+        let cookie = map_extents_static_then_dynamic(
+            &mut alloc,
+            prefix,
+            &[(0x1000, 0x1000), (0x3000, 0x1000)],
+            false,
+            &mut chunks,
+            &mut ops,
+        )
+        .unwrap();
+        assert_eq!(cookie, 0);
+        assert!(chunks.is_empty());
+
+        let cookie = map_extents_static_then_dynamic(
+            &mut alloc,
+            prefix,
+            &[(0x1000, 0x1000), (BAR1, 0x1000)],
+            false,
+            &mut chunks,
+            &mut ops,
+        )
+        .unwrap();
+        assert_ne!(cookie, 0);
+        assert_eq!(chunks.len(), 2);
+        for chunk in chunks.as_slice() {
+            assert!(chunk.bar1_offset >= prefix && chunk.bar1_offset < BAR1);
+            assert_eq!(chunk.length, 0x1000);
+        }
+        assert!(!ops.is_empty());
     }
 }

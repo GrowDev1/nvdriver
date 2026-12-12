@@ -114,8 +114,8 @@ pub(crate) const SPARSE_PDE: u64 = 0x8;
 /// `VOL = TRUE (1 << 3)`. Reads return 0 and writes are silently dropped without MMU fault.
 pub(crate) const SPARSE_PTE: u64 = 0x8;
 
-/// 2 MiB slots in the dynamic tail (`GA10X_DYNAMIC_TAIL` / 2 MiB).
-const BAR1_DYN_SLOTS: usize = 64;
+/// 2 MiB slots in the dynamic tail (`GA10X_DYNAMIC_TAIL_MAX` / 2 MiB).
+const BAR1_DYN_SLOTS: usize = (bar1_dynamic::GA10X_DYNAMIC_TAIL_MAX >> 21) as usize;
 
 /// One 2 MiB slot of the dynamic BAR1 tail. All-zero means empty.
 #[derive(Clone, Copy)]
@@ -785,12 +785,13 @@ impl Ga10xMem {
         };
         // A short BAR over a large framebuffer keeps a 1:1 prefix and leaves the rest of the
         // aperture as a dynamic tail (`kbusMapFbAperture_GM107`). v3 keeps the full window: the
-        // doorbell owns the last 2 MiB. The prefix has to cover `client_base` or `bar1_check` fails.
+        // doorbell owns the last 2 MiB. The prefix has to cover the kernel pool (its BAR1 WC map
+        // is 1:1) and `bar1_check`'s probe page (`bar1_probe_va`: the second client page).
         let video_last = self.info.fb_length.saturating_sub(1);
         let prefix = if !self.v3 && bar1_dynamic::should_use_dynamic_bar1(self.bar1_size, video_last)
         {
-            bar1_dynamic::short_static_prefix(self.bar1_size)
-                .filter(|p| *p > self.client_base && *p < vram)
+            let floor = self.int_top.max(self.client_base.saturating_add(0x2000));
+            bar1_dynamic::short_static_prefix(self.bar1_size, floor).filter(|p| *p < vram)
         } else {
             None
         };
@@ -880,7 +881,7 @@ impl Ga10xMem {
             self.bar1_inval = kind;
         }
         self.bar1_doorbell = if self.v3 { vram } else { 0 };
-        if self.int_top <= vram {
+        if self.int_top <= static_len {
             let wc_rc = unsafe {
                 nv_rs_pci_bar1_wc_map(self.regs.0, self.int_floor, self.int_top - self.int_floor)
             };
@@ -1809,6 +1810,31 @@ impl Ga10xMem {
 
     pub(crate) fn bar1_dyn_active(&self) -> bool {
         self.bar1_dyn.is_active() && self.bar1_pd0 != 0
+    }
+
+    /// Host fixture: a split BAR1 (`prefix` 1:1, the rest dynamic) over a `fb_length` framebuffer,
+    /// with a 64-page kernel pool for page tables. Register and window writes go to the test's
+    /// permissive `nv_rs_pci_*_irq` fakes. Not a boot: no `bar1_identity`, no `bar1_check`.
+    #[cfg(test)]
+    pub(crate) fn test_split_bar1(&mut self, bar1_size: u64, fb_length: u64, prefix: u64) {
+        self.regs = Regs(core::ptr::null_mut());
+        self.info.fb_length = fb_length;
+        self.info.bar1_pde = 0x1000;
+        self.bar1_size = bar1_size;
+        self.int_floor = 0x10_0000;
+        self.int_pages = 64;
+        self.int_top = self.int_floor + ((self.int_pages as u64) << 12);
+        self.map = crate::ga10x_gsp::alloc_zeroed(self.int_pages / 8).cast::<u64>();
+        assert!(!self.map.is_null());
+        self.client_base = 0x0510_0000;
+        self.client_last = fb_length - 1;
+        self.bar1_mapped = prefix;
+        self.bar1_prefix = prefix;
+        self.bar1_pd0 = 0x20_0000;
+        self.bar1_inval = fw::Bar1Invalidate::AllPdbs;
+        self.bar1_dyn
+            .init_above_static(bar1_size, prefix, bar1_dynamic::force_64k_for_aperture(bar1_size))
+            .unwrap();
     }
 
     /// Static window first. A dynamic hit installs PTEs and returns `(bar1_offset, cookie)`.

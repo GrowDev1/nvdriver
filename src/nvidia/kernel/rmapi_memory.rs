@@ -338,13 +338,34 @@ fn map_video_dynamic_user(
 ) -> Result<(u64, u64), NvStatus> {
     let mut bar1_extents = AutoKernelVec::new();
     let cookie = super::bar1_dynamic_map(gpu, pairs, read_only, true, &mut bar1_extents.0)?;
+    match user_map_dyn_extents(gpu, bar1_extents.0.as_slice(), read_only, cookie, descriptor) {
+        Ok(address) => Ok((address, cookie)),
+        Err(err) => {
+            super::bar1_dynamic_unmap(gpu, cookie);
+            Err(err)
+        }
+    }
+}
+
+/// Attaches a cookie-tracked user mapping of dynamic BAR1 extents to the file `descriptor`
+/// names. The record carries `bar1_cookie`, so `nv_rs_rmapi_os_revoke_bar1_cookie` can zap
+/// every VMA of it before the VA is reused. Every dynamic BAR1 user map (GV100 or GA10x)
+/// goes through here; a plain `nv_rs_rmapi_os_map_video` record cannot be revoked.
+#[cfg(not(nv_rs_edu_guest))]
+fn user_map_dyn_extents(
+    gpu: u32,
+    bar1_extents: &[Extent],
+    read_only: bool,
+    cookie: u64,
+    descriptor: i32,
+) -> Result<u64, NvStatus> {
     let mut address = 0u64;
     // SAFETY: `bar1_extents` is live for the call duration; caller holds the RM API node mutex.
     let rc = unsafe {
         nv_rs_rmapi_os_map_video_dyn(
             gpu,
-            bar1_extents.0.as_slice().as_ptr(),
-            bar1_extents.0.len(),
+            bar1_extents.as_ptr(),
+            bar1_extents.len(),
             read_only,
             cookie,
             descriptor,
@@ -352,9 +373,8 @@ fn map_video_dynamic_user(
         )
     };
     if rc == 0 {
-        Ok((address, cookie))
+        Ok(address)
     } else {
-        super::bar1_dynamic_unmap(gpu, cookie);
         Err(NvStatus(rc))
     }
 }
@@ -573,7 +593,15 @@ impl OsMemory for KernelOs {
         #[cfg(not(nv_rs_edu_guest))]
         if let Some(decided) = ga10x_bar1_cpu(gpu, offset, length, read_only) {
             let (bar1_off, cookie) = decided?;
-            return match self.map_video(gpu, bar1_off, length, descriptor) {
+            if cookie == 0 {
+                return self.map_video(gpu, bar1_off, length, descriptor).map(|addr| (addr, 0));
+            }
+            // A tail VA is recycled after unmap: the record must be revocable by cookie.
+            let ext = Extent {
+                base: bar1_off,
+                last: bar1_off.saturating_add(length.saturating_sub(1)),
+            };
+            return match user_map_dyn_extents(gpu, &[ext], read_only, cookie, descriptor) {
                 Ok(addr) => Ok((addr, cookie)),
                 Err(err) => {
                     ga10x_rollback(gpu, cookie);
@@ -709,7 +737,8 @@ impl OsMemory for KernelOs {
                     .map_video_scatter(gpu, extents, descriptor)
                     .map(|addr| (addr, 0));
             }
-            let mapped = self.map_video_scatter(gpu, translated.as_slice(), descriptor);
+            let mapped =
+                user_map_dyn_extents(gpu, translated.as_slice(), read_only, cookie, descriptor);
             translated.clear_and_free();
             return match mapped {
                 Ok(addr) => Ok((addr, cookie)),
@@ -788,11 +817,11 @@ impl OsMemory for KernelOs {
     fn unmap_video_cookie(&mut self, gpu: u32, _address: u64, bar1_cookie: u64) {
         #[cfg(not(nv_rs_edu_guest))]
         if bar1_cookie != 0 {
-            let ga10x = crate::ga10x::get(gpu).is_some_and(|g| g.mem.drop_bar1_cookie(bar1_cookie));
-            if !ga10x {
-                // Revoke user VMA and any unconsumed fd context synchronously BEFORE freeing
-                // dynamic BAR1 PTEs/VA so no stale CPU VMA can alias a recycled BAR1 VA span.
-                unsafe { nv_rs_rmapi_os_revoke_bar1_cookie(gpu, bar1_cookie) };
+            // Revoke user VMA and any unconsumed fd context synchronously BEFORE freeing
+            // dynamic BAR1 PTEs/VA so no stale CPU VMA can alias a recycled BAR1 VA span.
+            // Both allocators (GV100 engine, GA10x tail) hand out VAs that get recycled.
+            unsafe { nv_rs_rmapi_os_revoke_bar1_cookie(gpu, bar1_cookie) };
+            if !crate::ga10x::get(gpu).is_some_and(|g| g.mem.drop_bar1_cookie(bar1_cookie)) {
                 super::bar1_dynamic_unmap(gpu, bar1_cookie);
             }
         }
@@ -2281,4 +2310,109 @@ pub unsafe extern "C" fn nv_rs_uvm_dma_release_storage() {
     let slots = unsafe { &mut *ptr::addr_of_mut!(UVM_CPU_DMA_SLOTS) };
     ledger.reset();
     slots.clear_and_free();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // `tests/kernel-unit/ffi.c`: the user video maps the fixture recorded as VMAs.
+    unsafe extern "C" {
+        fn nv_rs_test_split_bar1_arm(on: bool);
+        fn nv_rs_test_split_bar1_vmas() -> u32;
+        fn nv_rs_test_split_bar1_vma_cookie(i: u32) -> u64;
+        fn nv_rs_test_split_bar1_vma_off(i: u32) -> u64;
+        fn nv_rs_test_split_bar1_vma_live(i: u32) -> bool;
+    }
+
+    const GPU: u32 = 0x0003_0007;
+    const BAR1: u64 = 0x1000_0000;
+    const FB: u64 = 20 << 30;
+    const PREFIX: u64 = 0x0520_0000;
+
+    fn vma(i: u32) -> (u64, u64, bool) {
+        unsafe {
+            (
+                nv_rs_test_split_bar1_vma_cookie(i),
+                nv_rs_test_split_bar1_vma_off(i),
+                nv_rs_test_split_bar1_vma_live(i),
+            )
+        }
+    }
+
+    /// Owner A maps video memory above the prefix (a tail VA), RM unmaps it, owner B's map
+    /// gets the same VA. A's user mapping has to be a cookie record that the unmap revoked;
+    /// a plain 1:1 record would keep A's VMA alive on B's video memory.
+    #[test]
+    fn ga10x_tail_user_map_is_revoked_before_its_va_is_reused() {
+        crate::ga10x::with_test_split_bar1_gpu(GPU, BAR1, FB, PREFIX, || {
+            unsafe { nv_rs_test_split_bar1_arm(true) };
+            let mut os = KernelOs;
+
+            let (addr_a, cookie_a) = os
+                .map_video_with_cookie(GPU, 0x1000_0000, 0x1000, false, 11)
+                .unwrap();
+            assert_ne!(cookie_a, 0);
+            let (rec_cookie, off_a, live) = vma(0);
+            assert!(off_a >= PREFIX && off_a < BAR1, "not a tail VA: {off_a:#x}");
+            assert_eq!(rec_cookie, cookie_a, "user map is not tracked by its cookie");
+            assert!(live);
+
+            os.unmap_video_cookie(GPU, addr_a, cookie_a);
+
+            let (addr_b, cookie_b) = os
+                .map_video_with_cookie(GPU, 0x2000_0000, 0x1000, false, 12)
+                .unwrap();
+            assert_ne!(cookie_b, 0);
+            assert_ne!(cookie_b, cookie_a);
+            assert_eq!(unsafe { nv_rs_test_split_bar1_vmas() }, 2);
+            let (_, off_b, live_b) = vma(1);
+            assert_eq!(off_b, off_a, "the tail VA was not recycled");
+            assert!(live_b);
+            assert!(
+                !vma(0).2,
+                "owner A's VMA still reaches the tail VA that is now owner B's video memory"
+            );
+
+            os.unmap_video_cookie(GPU, addr_b, cookie_b);
+            assert!(!vma(1).2);
+
+            // Inside the prefix: BAR1 offset = video address, plain record, nothing to revoke.
+            let (_, cookie) = os.map_video_with_cookie(GPU, 0x1000, 0x1000, false, 13).unwrap();
+            assert_eq!(cookie, 0);
+            assert_eq!(vma(2), (0, 0x1000, true));
+            unsafe { nv_rs_test_split_bar1_arm(false) };
+        });
+    }
+
+    /// A scatter with one extent inside the prefix and one above it goes to the tail as a
+    /// whole, through the same cookie record, and the unmap revokes it.
+    #[test]
+    fn ga10x_tail_scatter_user_map_is_a_cookie_record() {
+        crate::ga10x::with_test_split_bar1_gpu(GPU, BAR1, FB, PREFIX, || {
+            unsafe { nv_rs_test_split_bar1_arm(true) };
+            let mut os = KernelOs;
+            let extents = [
+                Extent {
+                    base: 0x1000,
+                    last: 0x1fff,
+                },
+                Extent {
+                    base: BAR1,
+                    last: BAR1 + 0xfff,
+                },
+            ];
+            let (addr, cookie) = os
+                .map_video_scatter_with_cookie(GPU, &extents, false, 21)
+                .unwrap();
+            assert_ne!(cookie, 0);
+            let (rec_cookie, off, live) = vma(0);
+            assert_eq!(rec_cookie, cookie);
+            assert!(off >= PREFIX && off < BAR1, "first extent kept its 1:1 address: {off:#x}");
+            assert!(live);
+            os.unmap_video_cookie(GPU, addr, cookie);
+            assert!(!vma(0).2);
+            unsafe { nv_rs_test_split_bar1_arm(false) };
+        });
+    }
 }
