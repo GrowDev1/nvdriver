@@ -20,7 +20,31 @@ MOK_PRIV=${MOK_PRIV:-/var/lib/shim-signed/mok/MOK.priv}
 MOK_DER=${MOK_DER:-/var/lib/shim-signed/mok/MOK.der}
 INSTALL_DIR=/lib/modules/$KREL/updates/nvdriver
 STANDALONE_DESKTOP=${STANDALONE_DESKTOP:-1}
-LOAD_DESKTOP_KMS=${LOAD_DESKTOP_KMS:-$STANDALONE_DESKTOP}
+# On hosts where every NVIDIA GPU is a headless 3D controller (PCI class 0x030200,
+# e.g. Tesla V100 SXM2/PCIe) with no VGA/display controller (0x030000), default
+# LOAD_DESKTOP_KMS=0 unless explicitly overridden so Wayland compositors running
+# on an iGPU do not bind libEGL_nvidia to a headless compute card (#994).
+if [ -z "${LOAD_DESKTOP_KMS+x}" ]; then
+  LOAD_DESKTOP_KMS="$STANDALONE_DESKTOP"
+  if [ "$LOAD_DESKTOP_KMS" = "1" ]; then
+    nv_gpu_count=0
+    nv_vga_count=0
+    for d in /sys/bus/pci/devices/*; do
+      [ -r "$d/vendor" ] && [ -r "$d/class" ] || continue
+      if [ "$(cat "$d/vendor" 2>/dev/null)" = "0x10de" ]; then
+        cls="$(cat "$d/class" 2>/dev/null)"
+        case "$cls" in
+          0x0300*) nv_gpu_count=$((nv_gpu_count + 1)); nv_vga_count=$((nv_vga_count + 1)) ;;
+          0x0302*) nv_gpu_count=$((nv_gpu_count + 1)) ;;
+        esac
+      fi
+    done
+    if [ "$nv_gpu_count" -gt 0 ] && [ "$nv_vga_count" -eq 0 ]; then
+      LOAD_DESKTOP_KMS=0
+      echo "note: detected $nv_gpu_count headless NVIDIA 3D controller(s) and no NVIDIA display controller; defaulting LOAD_DESKTOP_KMS=0 (pass LOAD_DESKTOP_KMS=1 to override)"
+    fi
+  fi
+fi
 BUILD_BRIDGES=${BUILD_BRIDGES:-1}
 BIND_DEV_NODES=${BIND_DEV_NODES:-1}
 CONFIGURE_MODPROBE=${CONFIGURE_MODPROBE:-1}
@@ -285,6 +309,69 @@ if [ ! -f /lib/firmware/nvidia/580.178.04/gsp_ga10x.bin ] && \
     echo "      (or gsp_tu10x.bin for Turing/GA100) from NVIDIA-Linux-x86_64-580.178.04.run." >&2
   fi
 fi
+# Detect NVIDIA userspace library version mismatch early to prevent black screens on reboot (#1473).
+detect_nv_lib_version() {
+  local base="$1" soname="$2" lib target cand ver
+  # Prefer the active SONAME symlink target (e.g. libcuda.so.1 -> libcuda.so.580.178.04)
+  # so coexisting versions resolve to whichever library is actually active.
+  for lib in \
+    "/usr/lib/x86_64-linux-gnu/$soname" \
+    "/usr/lib64/$soname" \
+    "/usr/lib/$soname"; do
+    [ -e "$lib" ] || continue
+    target=$(readlink -f "$lib" 2>/dev/null || true)
+    cand=$(basename "${target:-$lib}")
+    ver=${cand#*.so.}
+    if [[ "$ver" =~ ^[0-9]+\.[0-9]+(\.[0-9]+)?$ ]]; then
+      printf '%s\n' "$ver"
+      return 0
+    fi
+  done
+  for lib in \
+    /usr/lib/x86_64-linux-gnu/"${base}".so.*.* \
+    /usr/lib64/"${base}".so.*.* \
+    /usr/lib/"${base}".so.*.*; do
+    [ -e "$lib" ] || continue
+    cand=$(basename "$lib")
+    ver=${cand#*.so.}
+    if [[ "$ver" =~ ^[0-9]+\.[0-9]+(\.[0-9]+)?$ ]]; then
+      printf '%s\n' "$ver"
+      return 0
+    fi
+  done
+}
+check_userspace_version_mismatch() {
+  local cuda_ver="" glx_ver="" ver configured_ver="" major="" any_unsupported=0
+  cuda_ver=$(detect_nv_lib_version libcuda libcuda.so.1 || true)
+  glx_ver=$(detect_nv_lib_version libGLX_nvidia libGLX_nvidia.so.0 || true)
+  if [ -z "$cuda_ver" ] && [ -z "$glx_ver" ]; then
+    return 0
+  fi
+  if [ -n "$cuda_ver" ] && [ -n "$glx_ver" ] && [ "$cuda_ver" != "$glx_ver" ]; then
+    echo "WARN: installed NVIDIA userspace libraries disagree: libcuda=$cuda_ver vs libGLX_nvidia=$glx_ver (#1473)." >&2
+    echo "      Align both packages to the same supported version (580/615/620/621) before rebooting." >&2
+  fi
+  if [[ "$MODPROBE_ARGS" =~ driver_version=([^[:space:]]+) ]]; then
+    configured_ver="${BASH_REMATCH[1]}"
+  fi
+  for ver in "$cuda_ver" "$glx_ver"; do
+    [ -n "$ver" ] || continue
+    major="${ver%%.*}"
+    if [ "$major" != "580" ] && [ "$major" != "615" ] && [ "$major" != "620" ] && [ "$major" != "621" ]; then
+      any_unsupported=1
+      echo "WARN: installed NVIDIA userspace ($ver) is outside supported nvdriver profiles (580/615/620/621, #1473)." >&2
+      echo "      Install matching 580.178.04 / 580.196.07 / 620.x userspace and pin it (e.g. apt-mark hold / pacman IgnorePkg)." >&2
+    elif [ -n "$configured_ver" ] && [ "$configured_ver" != "auto" ] && [ "$configured_ver" != "$ver" ]; then
+      echo "WARN: installed NVIDIA userspace ($ver) does not match configured driver_version=$configured_ver (#1473)." >&2
+      echo "      A version mismatch can cause a black screen on reboot. Either pass" >&2
+      echo "      MODPROBE_ARGS=\"driver_version=$ver ...\" or align/pin your NVIDIA userspace package." >&2
+    fi
+  done
+  if [ "$any_unsupported" = "0" ]; then
+    echo "Detected NVIDIA userspace libraries: libcuda=${cuda_ver:-none} libGLX_nvidia=${glx_ver:-none}"
+  fi
+}
+check_userspace_version_mismatch
 sudo install -d -m 0755 "$INSTALL_DIR"
 for ko in "${KO_FILES[@]}"; do
   sudo install -m 0644 "$ko" "$INSTALL_DIR/"

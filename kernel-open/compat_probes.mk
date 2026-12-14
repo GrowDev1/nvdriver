@@ -13,6 +13,11 @@ ccflags-y += -DNV_RS_HAVE_TIMER_DELETE_SYNC
 endif
 
 NV_RS_MM_HEADERS := $(srctree)/include/linux/mm.h $(srctree)/include/linux/mm_types.h
+# Require both the declaration and exported symbol. Kbuild/modpost verify
+# the actual call signature and availability; otherwise keep scalar mmap.
+ifeq ($(shell grep -qs 'int vm_insert_pages' $(NV_RS_MM_HEADERS) && grep -qsw 'vm_insert_pages' $(objtree)/Module.symvers && echo y),y)
+ccflags-y += -DNV_RS_HAVE_VM_INSERT_PAGES
+endif
 ifeq ($(shell grep -qs 'vm_flags_set' $(NV_RS_MM_HEADERS) && echo y),y)
 ccflags-y += -DNV_RS_HAVE_VM_FLAGS_SET
 endif
@@ -99,6 +104,11 @@ ifeq ($(shell grep -Eq '^struct[[:space:]]+drm_atomic_commit[[:space:]]*\{' $(NV
 ccflags-y += -DNV_RS_HAVE_DRM_ATOMIC_COMMIT
 endif
 
+NV_RS_DRM_MODESET_HELPER_H := $(srctree)/include/drm/drm_modeset_helper_vtables.h
+ifeq ($(shell grep -A1 'mode_valid.*struct drm_connector \*connector' $(NV_RS_DRM_MODESET_HELPER_H) 2>/dev/null | grep -q 'const struct drm_display_mode' && echo y),y)
+ccflags-y += -DNV_RS_HAVE_DRM_CONN_MODE_VALID_CONST
+endif
+
 NV_RS_DRM_GEM_H := $(srctree)/include/drm/drm_gem.h
 ifeq ($(shell grep -q 'struct iosys_map' $(NV_RS_DRM_GEM_H) 2>/dev/null && echo y),y)
 ccflags-y += -DNV_RS_HAVE_DRM_IOSYS_MAP
@@ -151,4 +161,13 @@ ccflags-y += -DNV_RS_HAVE_FTRACE_REGS_SET_IP
 endif
 ifeq ($(shell grep -qs 'ftrace_regs_has_args' $(srctree)/include/linux/ftrace.h 2>/dev/null && echo y),y)
 ccflags-y += -DNV_RS_HAVE_FTRACE_REGS_HAS_ARGS
+endif
+
+# system_percpu_wq replaced deprecated system_wq and system_dfl_wq replaced system_unbound_wq in 6.19+/7.x
+NV_RS_WORKQUEUE_H := $(srctree)/include/linux/workqueue.h
+ifeq ($(shell grep -qsw 'system_percpu_wq' $(NV_RS_WORKQUEUE_H) && echo y),y)
+ccflags-y += -DNV_RS_HAVE_SYSTEM_PERCPU_WQ
+endif
+ifeq ($(shell grep -qsw 'system_dfl_wq' $(NV_RS_WORKQUEUE_H) && echo y),y)
+ccflags-y += -DNV_RS_HAVE_SYSTEM_DFL_WQ
 endif

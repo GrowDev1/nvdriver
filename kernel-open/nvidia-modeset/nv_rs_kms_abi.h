@@ -8,6 +8,8 @@
 
 #include <linux/types.h>
 #include <linux/ioctl.h>
+#include <linux/list.h>
+#include <linux/mutex.h>
 
 struct sg_table;
 struct module;
@@ -133,6 +135,29 @@ struct nv_rs_modeset_dma_buf {
 	u64   dma_addr;
 	u64   size;
 	void *os_handle;
+	/* Set while the buffer holds one of the core module's retention slots.  The slot is taken when
+	 * the buffer is created and travels with the descriptor into the parked list, so it goes back
+	 * to the pool only once the buffer is really freed: on a clean teardown, or on a later reclaim
+	 * after the firmware confirmed the client is gone. */
+	bool  retained;
+};
+
+/* The free opcode of the kernel RM control node (`NVOS00`): six words, the status of the call left
+ * in the last one.  Shared so the core module can re-issue a free for a client whose notifier
+ * buffer it holds, without the modeset module being loaded. */
+#define NV_RS_RM_OP_FREE 0x00U
+struct nv_rs_rm_free_cmd {
+	u32 op;
+	u32 pad;
+	u32 h_root;
+	u32 h_parent;
+	u32 h_old;
+	u32 status;
+};
+
+struct nv_rs_kms_bar1_revoker {
+	struct list_head link;
+	void (*revoke)(struct nv_rs_kms_bar1_revoker *rev);
 };
 
 struct nv_rs_kms_memory {
@@ -146,8 +171,15 @@ struct nv_rs_kms_memory {
 	u64 vram_offset;
 	u64 vram_token;
 	u64 bar1_phys;
+	u64 bar1_cookie;
+	struct mutex bar1_lock;
+	bool bar1_revoked;
+	bool bar1_zap_done;
+	struct mutex bar1_revoke_lock;
+	struct list_head bar1_revokers;
 	u32 rm_mem_handle;
 	u32 rm_ctxdma_handle;
+	u64 sysmem_pin_token;
 	struct page **pages;
 	void *kmap_addr;
 	u32 refcount;
@@ -233,6 +265,10 @@ struct nv_rs_kms_ops {
 
 	int (*commit_head)(struct nv_rs_kms_device *dev,
 			   const struct nv_rs_kms_head_commit *commit);
+	int (*validate_mode)(struct nv_rs_kms_device *dev, u32 dpy_id,
+			     u32 connector_type, u32 sor_index,
+			     const struct nv_rs_kms_mode_timings *mode,
+			     u32 fb_format);
 	int (*enable_vblank)(struct nv_rs_kms_device *dev, u32 head);
 	void (*disable_vblank)(struct nv_rs_kms_device *dev, u32 head);
 	int (*get_crc32)(struct nv_rs_kms_device *dev, u32 head,
