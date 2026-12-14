@@ -54,6 +54,7 @@ unsafe extern "C" {
     fn nv_rs_uvm_insert_page(vma: *mut c_void, addr: u64, cpu_ptr: *mut c_void) -> i32;
     fn nv_rs_uvm_kvzalloc(size: usize) -> *mut c_void;
     fn nv_rs_uvm_kvfree(ptr: *mut c_void);
+    fn nv_rs_uvm_cond_resched();
     fn nv_rs_rmapi_os_page_dma_batch(
         gpu_id: u32,
         token: u64,
@@ -67,7 +68,9 @@ unsafe extern "C" {
 
 const MAX_RANGES: usize = FILE_RANGES;
 const MAX_CHANNELS: usize = FILE_CHANNELS;
-const MAX_MANAGED_BYTES: u64 = 256 * 1024 * 1024;
+/// Stock `nvidia-uvm` (`uvm_mmap`) imposes no 256 MiB per-mapping cap (#1523).
+/// Bound only by `ManagedRange::pages` (`u32`) and `kvzalloc` / OOM rollback.
+const MAX_MANAGED_PAGES: u64 = u32::MAX as u64;
 const PAGE_4K: u64 = mmu_v2::PAGE_4K;
 const PAGE_2M: u64 = mmu_v2::PAGE_2M;
 
@@ -1374,6 +1377,31 @@ pub struct ExternalMapDiagnostic {
     mapped_bytes: u64,
 }
 
+/// Ownership and backing bounds for one external allocation. `map_external` and the
+/// preflight before an overlapping map is removed both use this, so a rejected
+/// object cannot drop the mapping that already covers the VA.
+fn external_object_bounds(
+    memory: &RmUserObject,
+    length: u64,
+    offset: u64,
+) -> Result<(bool, u32, u64, u64, u8), NvStatus> {
+    let st = unsafe {
+        rmapi_node::uvm_may_use_rm_object(memory.control_fd, memory.client, memory.object)
+    };
+    if st != status::OK {
+        return Err(st);
+    }
+    let Some((is_video, mem_gpu_id, token_or_vram, size, obj_pte_kind)) =
+        (unsafe { rmapi_node::lookup_memory(memory.client, memory.object) })
+    else {
+        return Err(status::INVALID_ARGUMENT);
+    };
+    if offset.checked_add(length).is_none_or(|end| end > size) {
+        return Err(status::INVALID_ARGUMENT);
+    }
+    Ok((is_video, mem_gpu_id, token_or_vram, size, obj_pte_kind))
+}
+
 /// Kernel UVM backend bridging `va_space::KernelFile` to the 5-level GV100 sysmem page tree
 /// and the RM API node.
 #[derive(Default)]
@@ -1399,7 +1427,13 @@ impl Backend for KernelUvmBackend {
             return Ok(Err(NvStatus(0x12))); // NV_ERR_GPU_UUID_NOT_FOUND
         };
         let arch = unsafe { rmapi_node::gpu_arch_of_minor(minor) };
-        Ok(Ok(GpuProperties::for_arch(minor, *uuid, arch)))
+        let implementation = unsafe { rmapi_node::gpu_impl_of_minor(minor) };
+        Ok(Ok(GpuProperties::for_arch_impl(
+            minor,
+            *uuid,
+            arch,
+            implementation,
+        )))
     }
 
     fn release_gpu(&mut self, _gpu: u8) -> Result<(), Unavailable> {
@@ -1495,6 +1529,19 @@ impl Backend for KernelUvmBackend {
         };
     }
 
+    fn external_alloc_bounds(
+        &mut self,
+        _gpu_va_space: u64,
+        memory: &RmUserObject,
+        length: u64,
+        offset: u64,
+    ) -> Result<NvStatus, Unavailable> {
+        Ok(match external_object_bounds(memory, length, offset) {
+            Ok(_) => status::OK,
+            Err(st) => st,
+        })
+    }
+
     fn map_external(
         &mut self,
         gpu_va_space: u64,
@@ -1504,20 +1551,11 @@ impl Backend for KernelUvmBackend {
         offset: u64,
         attributes: &MappingAttributes,
     ) -> Result<NvStatus, Unavailable> {
-        let st = unsafe {
-            rmapi_node::uvm_may_use_rm_object(memory.control_fd, memory.client, memory.object)
-        };
-        if st != status::OK {
-            return Ok(st);
-        }
-        let Some((is_video, mem_gpu_id, token_or_vram, size, obj_pte_kind)) =
-            (unsafe { rmapi_node::lookup_memory(memory.client, memory.object) })
-        else {
-            return Ok(status::INVALID_ARGUMENT);
-        };
-        if offset.checked_add(length).is_none_or(|end| end > size) {
-            return Ok(status::INVALID_ARGUMENT);
-        }
+        let (is_video, mem_gpu_id, token_or_vram, _size, obj_pte_kind) =
+            match external_object_bounds(memory, length, offset) {
+                Ok(info) => info,
+                Err(st) => return Ok(st),
+            };
         let Some(tree) = find_tree_mut(gpu_va_space) else {
             return Ok(status::INVALID_STATE);
         };
@@ -2049,9 +2087,19 @@ impl Backend for KernelUvmBackend {
 
     #[inline(never)]
     fn managed_map_cpu_gpu(&mut self, base: u64, length: u64) -> Result<NvStatus, Unavailable> {
-        if length == 0 || !length.is_multiple_of(PAGE_4K) || length > MAX_MANAGED_BYTES {
+        if length == 0 || !length.is_multiple_of(PAGE_4K) {
             return Ok(status::NO_MEMORY);
         }
+        let page_count_u64 = length / PAGE_4K;
+        if page_count_u64 > MAX_MANAGED_PAGES {
+            return Ok(status::NO_MEMORY);
+        }
+        let Ok(pages) = usize::try_from(page_count_u64) else {
+            return Ok(status::NO_MEMORY);
+        };
+        let Some(ptr_array_bytes) = pages.checked_mul(mem::size_of::<*mut c_void>()) else {
+            return Ok(status::NO_MEMORY);
+        };
         let vma = unsafe { *ptr::addr_of!(CURRENT_MMAP_VMA) };
         if vma.is_null() {
             return Ok(status::INVALID_STATE);
@@ -2075,17 +2123,16 @@ impl Backend for KernelUvmBackend {
             };
             idx
         };
-        let pages = (length / PAGE_4K) as usize;
-        let ptr_array = unsafe {
-            nv_rs_uvm_kvzalloc(pages.saturating_mul(mem::size_of::<*mut c_void>()))
-                .cast::<*mut c_void>()
-        };
+        let ptr_array = unsafe { nv_rs_uvm_kvzalloc(ptr_array_bytes).cast::<*mut c_void>() };
         if ptr_array.is_null() {
             return Ok(status::NO_MEMORY);
         }
         let mut allocated = 0usize;
         let mut failed = false;
         for i in 0..pages {
+            if (i & 0x3ff) == 0x3ff {
+                unsafe { nv_rs_uvm_cond_resched() };
+            }
             let mut phys = 0u64;
             let mut cpu: *mut c_void = ptr::null_mut();
             if unsafe { nv_rs_uvm_alloc_pt_page(&mut phys, &mut cpu) } != 0 {
