@@ -39,7 +39,8 @@ pub trait Pde0Entry {
     /// The 4 KiB page table the entry's small PDE points at, if any.
     fn table(&self) -> Option<Self::Table>;
     /// The low 8 bytes of the entry: a 2 MiB PTE when bit 0 (`NV_MMU_VER2_PTE_VALID`, `NV_MMU_VER3_PTE_VALID`) is set.
-    fn low(&self) -> u64;
+    /// `None`: those bytes could not be read. That is not an empty entry.
+    fn low(&self) -> Option<u64>;
     /// The pages [`unmap_4k`] recorded since the entry's 2 MiB PTE was written: bit `i % 64` of word `i / 64` for
     /// page `i` (0..512), all 0 without a record. [`write_4k`] reads it once per split.
     fn unmapped(&self) -> [u64; 8];
@@ -108,6 +109,8 @@ pub enum Unmap4k {
     NoMemory,
     /// The entry maps nothing.
     NotMapped,
+    /// The low 8 bytes could not be read ([`Pde0Entry::low`]). Nothing was written. An unread entry is not an empty one.
+    Unreadable,
 }
 
 /// Unmaps 4 KiB page `index` (0..512) of the window of `entry`.
@@ -116,12 +119,16 @@ pub enum Unmap4k {
 /// - A valid 2 MiB PTE: the page is recorded, and a later [`write_4k`] split writes it as unmapped. Splitting on
 ///   unmap, as stock's `block_gpu_unmap_split_2m` does, is out of scope here.
 /// - An empty entry: nothing.
+/// - An entry whose low 8 bytes could not be read: nothing ([`Unmap4k::Unreadable`]). That is not an empty entry.
 pub fn unmap_4k<E: Pde0Entry>(entry: &mut E, index: u16) -> Unmap4k {
     if let Some(table) = entry.table() {
         entry.write_pte(table, index, 0);
         return Unmap4k::Cleared;
     }
-    if entry.low() & mmu_v2::PTE_VALID_TRUE == 0 {
+    let Some(low) = entry.low() else {
+        return Unmap4k::Unreadable;
+    };
+    if low & mmu_v2::PTE_VALID_TRUE == 0 {
         return Unmap4k::NotMapped;
     }
     if entry.set_unmapped(index) {
@@ -166,6 +173,8 @@ pub enum Write4k {
     /// The entry holds a valid 2 MiB PTE and an earlier [`unmap_4k`] could not record its page
     /// ([`Pde0Entry::unmapped_known`]): a split could not tell which pages to leave unmapped, so nothing was written.
     UnmappedUnknown,
+    /// The low 8 bytes could not be read ([`Pde0Entry::low`]). Nothing was written. An unread entry is not an empty one.
+    Unreadable,
 }
 
 /// The 4 KiB PTE of page `page` of the window that the 2 MiB PTE `pte_2m` maps, in the format of `entry`'s tree.
@@ -180,6 +189,7 @@ fn split_pte<E: Pde0Entry>(entry: &E, pte_2m: u64, page: u16) -> u64 {
 /// Writes 4 KiB PTE `index` (0..512) of the window of `entry` as `pte`.
 ///
 /// - An entry with a 4 KiB table: the PTE is written into it.
+/// - An entry whose low 8 bytes could not be read: nothing ([`Write4k::Unreadable`]). That is not an empty entry.
 /// - An empty entry: a new table is pointed at by the entry, then the PTE is written into it.
 /// - A valid 2 MiB PTE `p` (low half, bit 0): `block_gpu_map_split_2m` (uvm_va_block.c:6822-6918) with one page
 ///   to write. The new table gets 0 at every page [`unmap_4k`] recorded (stock writes an unmapped page under a split
@@ -211,7 +221,9 @@ pub fn write_4k<E: Pde0Entry>(entry: &mut E, index: u16, pte: u64) -> Write4k {
         entry.write_pte(table, index, pte);
         return Write4k::Written;
     }
-    let pte_2m = entry.low();
+    let Some(pte_2m) = entry.low() else {
+        return Write4k::Unreadable;
+    };
     if pte_2m & mmu_v2::PTE_VALID_TRUE == 0 {
         let Some(table) = entry.alloc_table() else {
             return Write4k::NoMemory;

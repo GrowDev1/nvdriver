@@ -169,6 +169,20 @@ impl PtWindow {
             && fb.checked_add(8).is_some_and(|end| end <= self.top)
             && unsafe { nv_rs_pci_bar1_wc_write64(self.pci, fb - self.floor, v) } == 0
     }
+
+    /// One 8-byte entry at FB address `fb`, through the same BAR1 window as [`Self::wr64`]. `None`: `fb` is
+    /// unaligned or outside the area, or the read failed. A failed read is not a zero entry.
+    pub fn rd64(&self, fb: u64) -> Option<u64> {
+        if (fb & 7) != 0 || fb < self.floor || !fb.checked_add(8).is_some_and(|end| end <= self.top) {
+            return None;
+        }
+        let mut v = 0u64;
+        if unsafe { nv_rs_pci_bar1_wc_read64(self.pci, fb - self.floor, &mut v) } == 0 {
+            Some(v)
+        } else {
+            None
+        }
+    }
 }
 
 impl Ga10xMem {

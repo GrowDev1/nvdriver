@@ -8212,6 +8212,12 @@ pub(crate) fn uvm_pt_wr64(window: &PtWindow, pa: u64, v: u64) -> bool {
     window.wr64(pa, v)
 }
 
+/// One entry of a table of [`uvm_pt_alloc`] through `window`, the read beside [`uvm_pt_wr64`]. `None`: `pa` is
+/// outside the window, or the BAR1 read failed. A failed read is not a zero entry.
+pub(crate) fn uvm_pt_rd64(window: &PtWindow, pa: u64) -> Option<u64> {
+    window.rd64(pa)
+}
+
 /// The UVM page directory of an externally owned VA space of a GA10x GPU: SET_PAGE_DIRECTORY (root, its
 /// entries, aperture) or UNSET_PAGE_DIRECTORY in GSP-RM, on the device above the space. `None`: not one.
 #[inline(never)]

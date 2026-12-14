@@ -150,7 +150,7 @@ use vid_mem::PtWindow;
 type PtWindow = ();
 
 /// The kernel-side video memory a tree's tables are in: the generation of the allocator they came from and the BAR1
-/// window the tree writes them through. Dropped, under `nv_rs_uvm_lock`, before that allocator goes
+/// window the tree reads and writes them through. Dropped, under `nv_rs_uvm_lock`, before that allocator goes
 /// ([`nv_rs_uvm_vid_area_lost`]).
 #[derive(Clone, Copy)]
 struct VidArea {
@@ -212,6 +212,17 @@ fn vid_pt_wr64(window: &PtWindow, pa: u64, v: u64) -> bool {
 #[cfg(nv_rs_edu_guest)]
 fn vid_pt_wr64(_window: &PtWindow, _pa: u64, _v: u64) -> bool {
     false
+}
+
+/// One entry of a video-memory table through the tree's BAR1 window ([`vid_pt_wr64`]). `None`: the window does not
+/// reach `pa`, or the read failed. The `nv_rs_edu_guest` build has no window.
+#[cfg(not(nv_rs_edu_guest))]
+fn vid_pt_rd64(window: &PtWindow, pa: u64) -> Option<u64> {
+    vid_mem::uvm_pt_rd64(window, pa)
+}
+#[cfg(nv_rs_edu_guest)]
+fn vid_pt_rd64(_window: &PtWindow, _pa: u64) -> Option<u64> {
+    None
 }
 
 /// Page-table writes that did not reach their table; logged rate-limited ([`mmu_v2::rate_limited_note`]).
@@ -744,18 +755,35 @@ impl SysmemPageTree {
         true
     }
 
-    /// The 8 bytes at `offset` of table `page_idx`, as [`Self::write64`] last stored them; 0 past the tree.
-    fn read64(&self, page_idx: usize, offset: u32) -> u64 {
-        match self.pages.as_slice().get(page_idx) {
-            // `cpu` is the table's 4 KiB kernel mapping and `offset` is 8-byte aligned inside it. The GPU only reads
-            // a table: a streaming page is mapped DMA_TO_DEVICE and a page swiotlb could bounce is coherent instead
-            // (uvm_node.c nv_rs_uvm_alloc_pt_page_for_dev), so the CPU copy holds the last `write64`, which stores it
-            // with WRITE_ONCE.
-            Some(page) if !page.cpu.is_null() && offset <= 4096 - 8 && offset % 8 == 0 => unsafe {
-                ptr::read_volatile(page.cpu.cast::<u8>().add(offset as usize).cast::<u64>())
-            },
-            _ => 0,
+    /// The 8 bytes at `offset` of table `page_idx`, as [`Self::write64`] last stored them.
+    ///
+    /// `None`: no such table, `offset` is past it or not 8-byte aligned, or a video-memory table whose BAR1 window
+    /// did not return the bytes ([`vid_pt_rd64`]). A video-memory table has a null `cpu` pointer. `None` is not an
+    /// empty entry: a caller that cannot read must not treat the slot as clear.
+    fn read64(&self, page_idx: usize, offset: u32) -> Option<u64> {
+        let page = self.pages.as_slice().get(page_idx)?;
+        if offset > 4096 - 8 || offset % 8 != 0 {
+            return None;
         }
+        if page.vid() {
+            // Same reachability as `write64`: the tree's live window, and, under the RM API lock, the allocator
+            // that handed the table out.
+            let area = self.vid?;
+            if area.generation != page.vid_gen
+                || (rmapi_lock_held() && vid_generation(self.gpu_id) != Some(page.vid_gen))
+            {
+                return None;
+            }
+            return vid_pt_rd64(&area.window, page.phys + u64::from(offset));
+        }
+        // `cpu` is the table's 4 KiB kernel mapping. The GPU only reads a table: a streaming page is mapped
+        // DMA_TO_DEVICE and a page swiotlb could bounce is coherent instead (uvm_node.c
+        // nv_rs_uvm_alloc_pt_page_for_dev), so the CPU copy holds the last `write64`, which stores it with
+        // WRITE_ONCE.
+        if page.cpu.is_null() {
+            return None;
+        }
+        Some(unsafe { ptr::read_volatile(page.cpu.cast::<u8>().add(offset as usize).cast::<u64>()) })
     }
 
     /// The table under `slot` of directory `parent` at `level` 0-3, allocated and pointed at if missing. A PDE0
@@ -1090,7 +1118,7 @@ impl Pde0Entry for Pde0Slot<'_> {
         self.tree.find_child(self.p0, self.slot)
     }
 
-    fn low(&self) -> u64 {
+    fn low(&self) -> Option<u64> {
         self.tree.read64(self.p0, self.offset())
     }
 
@@ -1191,9 +1219,20 @@ impl Pde0Entry for Pde0Slot<'_> {
     }
 
     fn invalidate(&mut self) -> bool {
-        // `begin_split` holds `nv_rs_rmapi_lock` for the split (taken by the caller, or tried here)
-        let ok =
-            unsafe { rmapi_node::flush_gpu_tlb_completed(self.tree.gpu_id, self.tree.root_phys) };
+        // `begin_split` holds `nv_rs_rmapi_lock` for the split (taken by the caller, or tried here).
+        // Host tests have no GPU TLB; `tests::SPLIT_TLB_OK` stands in for one completed invalidate.
+        let ok = {
+            #[cfg(test)]
+            if let Some(ok) = tests::SPLIT_TLB_OK.with(core::cell::Cell::get) {
+                ok
+            } else {
+                unsafe { rmapi_node::flush_gpu_tlb_completed(self.tree.gpu_id, self.tree.root_phys) }
+            }
+            #[cfg(not(test))]
+            unsafe {
+                rmapi_node::flush_gpu_tlb_completed(self.tree.gpu_id, self.tree.root_phys)
+            }
+        };
         if ok {
             self.tree.clear_all_pending_splits();
             self.tree.tlb_rollback_pending = false;
@@ -4189,6 +4228,7 @@ mod tests {
             pub(crate) words: Vec<u64>,
             pub(crate) frees: Vec<u64>,
             pub(crate) fail_writes: bool,
+            pub(crate) fail_reads: bool,
         }
 
         std::thread_local! {
@@ -4212,6 +4252,7 @@ mod tests {
                 words: std::vec![0; tables * WORDS],
                 frees: Vec::new(),
                 fail_writes: false,
+                fail_reads: false,
             };
             FAKE.with(|slot| *slot.borrow_mut() = Some(fake));
             Installed
@@ -4272,6 +4313,20 @@ mod tests {
                 (!fake.fail_writes).then(|| fake.words[word] = v)
             })
             .is_some()
+        }
+
+        /// [`super::super::vid_pt_rd64`]: the word [`uvm_pt_wr64`] stored, or `None` when [`Fake::fail_reads`] is set
+        /// or `pa` is not a word of this allocator. `None` is not a zero word.
+        pub(crate) fn uvm_pt_rd64(window: &PtWindow, pa: u64) -> Option<u64> {
+            on(window.gpu, |fake| {
+                if fake.fail_reads {
+                    return None;
+                }
+                let word = usize::try_from(pa.checked_sub(BASE)? / 8)
+                    .ok()
+                    .filter(|&word| word < fake.words.len())?;
+                Some(fake.words[word])
+            })
         }
     }
 
@@ -4601,6 +4656,156 @@ mod tests {
         for tree in &mut trees {
             unsafe { with_rmapi_lock(|| tree.destroy(&mut pools)) };
         }
+    }
+
+    /// `Some(true)`: [`Pde0Slot::invalidate`] completes without a GPU. `None`: the real flush.
+    std::thread_local! {
+        pub(super) static SPLIT_TLB_OK: core::cell::Cell<Option<bool>> = const { core::cell::Cell::new(None) };
+    }
+
+    struct SplitTlbOk;
+    impl Drop for SplitTlbOk {
+        fn drop(&mut self) {
+            SPLIT_TLB_OK.with(|ok| ok.set(None));
+        }
+    }
+
+    /// Host stand-in for two completed split invalidates. Dropped at the end of the test.
+    fn allow_split_tlb() -> SplitTlbOk {
+        SPLIT_TLB_OK.with(|ok| ok.set(Some(true)));
+        SplitTlbOk
+    }
+
+    fn pte_2m(phys: u64) -> u64 {
+        mmu_v2::make_pte_4k_kind(phys, false, Protection::ReadWriteAtomic, false, mmu_v2::PTE_KIND_PITCH)
+    }
+
+    /// Word `index` of table `table`. Video-memory tables are read from [`fake_vid_mem`], not through `read64`.
+    fn table_word(tree: &SysmemPageTree, table: usize, index: u16) -> u64 {
+        let page = tree.pages.as_slice()[table];
+        let offset = u32::from(index) * 8;
+        if page.vid() {
+            fake_vid_mem::rd64(page.phys + u64::from(offset))
+        } else {
+            unsafe { *page.cpu.cast::<u64>().add(usize::from(index)) }
+        }
+    }
+
+    /// A video-memory tree whose PDE0 holds a valid 2 MiB PTE at `va` (2 MiB aligned).
+    fn tree_with_vid_2m(gpu: u32, va: u64, pte: u64) -> (SysmemPageTree, SemaphorePoolTable) {
+        let mut tree = tree_with_root(gpu);
+        assert_eq!(unsafe { with_rmapi_lock(|| tree.write_pte_2m(va, pte)) }, HugeMapResult::Mapped);
+        let p0 = tree.find_dir0(va).unwrap();
+        let page = tree.pages.as_slice()[p0];
+        assert!(page.vid() && page.cpu.is_null(), "PDE0 is not a video-memory table");
+        let slot = tree.indices(va).3;
+        assert_eq!(fake_vid_mem::rd64(page.phys + u64::from(slot) * 16), pte);
+        (tree, SemaphorePoolTable::new())
+    }
+
+    /// Map a 2 MiB page in video memory, then write one 4 KiB PTE inside it. The other 511 entries keep the
+    /// original pages. Fails while `read64` returns 0 for a null `cpu`: that write takes the empty-entry path
+    /// and drops the other pages.
+    #[test]
+    fn video_pde0_write_4k_splits_and_keeps_the_other_pages() {
+        const GPU: u32 = 7;
+        const VA: u64 = 0x2_0000_0000;
+        let _vid = fake_vid_mem::install(GPU, 1, 16);
+        let _tlb = allow_split_tlb();
+        let pte = pte_2m(0x20_0000);
+        let (mut tree, mut pools) = tree_with_vid_2m(GPU, VA, pte);
+        let new_pte = pte_2m(0x99_0000);
+        let result = unsafe {
+            with_rmapi_lock(|| {
+                let p0 = tree.find_dir0(VA).unwrap();
+                let slot = tree.indices(VA).3;
+                let mut entry = Pde0Slot::new(&mut tree, p0, slot, SplitTlb::Locked);
+                let result = pde0_split::write_4k(&mut entry, 7, new_pte);
+                assert!(entry.landed);
+                result
+            })
+        };
+        assert_eq!(result, Write4k::Split);
+        let table = tree.find_child(tree.find_dir0(VA).unwrap(), tree.indices(VA).3).unwrap();
+        for i in 0..512u16 {
+            let want = if i == 7 { new_pte } else { mmu_v2::split_2m_pte(pte, usize::from(i)) };
+            assert_eq!(table_word(&tree, table, i), want, "page {i}");
+        }
+        unsafe { with_rmapi_lock(|| tree.destroy(&mut pools)) };
+    }
+
+    /// Map a 2 MiB page, unmap one 4 KiB page inside it, then split by writing a different page. The unmapped
+    /// page is the only inherited page cleared. Fails while `read64` returns 0: the unmap is `NotMapped` and
+    /// the later write does not keep the other pages.
+    #[test]
+    fn video_pde0_unmap_4k_is_cleared_by_the_split() {
+        const GPU: u32 = 7;
+        const VA: u64 = 0x2_0000_0000;
+        let _vid = fake_vid_mem::install(GPU, 1, 16);
+        let _tlb = allow_split_tlb();
+        let pte = pte_2m(0x20_0000);
+        let (mut tree, mut pools) = tree_with_vid_2m(GPU, VA, pte);
+        let unmapped = unsafe {
+            with_rmapi_lock(|| {
+                let p0 = tree.find_dir0(VA).unwrap();
+                let slot = tree.indices(VA).3;
+                let mut entry = Pde0Slot::new(&mut tree, p0, slot, SplitTlb::Locked);
+                pde0_split::unmap_4k(&mut entry, 7)
+            })
+        };
+        assert_eq!(unmapped, pde0_split::Unmap4k::Recorded);
+        assert!(tree.find_child(tree.find_dir0(VA).unwrap(), tree.indices(VA).3).is_none());
+        let new_pte = pte_2m(0x99_0000);
+        let result = unsafe {
+            with_rmapi_lock(|| {
+                let p0 = tree.find_dir0(VA).unwrap();
+                let slot = tree.indices(VA).3;
+                let mut entry = Pde0Slot::new(&mut tree, p0, slot, SplitTlb::Locked);
+                let result = pde0_split::write_4k(&mut entry, 3, new_pte);
+                assert!(entry.landed);
+                result
+            })
+        };
+        assert_eq!(result, Write4k::Split);
+        let table = tree.find_child(tree.find_dir0(VA).unwrap(), tree.indices(VA).3).unwrap();
+        for i in 0..512u16 {
+            let want = match i {
+                3 => new_pte,
+                7 => 0,
+                _ => mmu_v2::split_2m_pte(pte, usize::from(i)),
+            };
+            assert_eq!(table_word(&tree, table, i), want, "page {i}");
+        }
+        unsafe { with_rmapi_lock(|| tree.destroy(&mut pools)) };
+    }
+
+    /// A video read that fails is not an empty PDE0. `write_4k` and `unmap_4k` return an error and leave the
+    /// 2 MiB PTE where it was.
+    #[test]
+    fn video_pde0_unreadable_refuses_write_4k_and_unmap_4k() {
+        const GPU: u32 = 7;
+        const VA: u64 = 0x2_0000_0000;
+        let _vid = fake_vid_mem::install(GPU, 1, 16);
+        let pte = pte_2m(0x20_0000);
+        let (mut tree, mut pools) = tree_with_vid_2m(GPU, VA, pte);
+        let before = fake_vid_mem::with(|fake| fake.words.clone());
+        let pages = tree.pages.len();
+        fake_vid_mem::with(|fake| fake.fail_reads = true);
+        let (wrote, unmapped) = unsafe {
+            with_rmapi_lock(|| {
+                let p0 = tree.find_dir0(VA).unwrap();
+                let slot = tree.indices(VA).3;
+                let mut entry = Pde0Slot::new(&mut tree, p0, slot, SplitTlb::Locked);
+                let wrote = pde0_split::write_4k(&mut entry, 7, pte_2m(0x99_0000));
+                let unmapped = pde0_split::unmap_4k(&mut entry, 7);
+                (wrote, unmapped)
+            })
+        };
+        assert_eq!(wrote, Write4k::Unreadable);
+        assert_eq!(unmapped, pde0_split::Unmap4k::Unreadable);
+        assert_eq!(tree.pages.len(), pages);
+        fake_vid_mem::with(|fake| assert_eq!(fake.words, before));
+        unsafe { with_rmapi_lock(|| tree.destroy(&mut pools)) };
     }
 
     std::thread_local! {

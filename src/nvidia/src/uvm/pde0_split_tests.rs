@@ -157,8 +157,8 @@ impl Pde0Entry for Model {
         self.pde
     }
 
-    fn low(&self) -> u64 {
-        self.low
+    fn low(&self) -> Option<u64> {
+        Some(self.low)
     }
 
     fn unmapped(&self) -> [u64; 8] {
