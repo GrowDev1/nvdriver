@@ -322,8 +322,19 @@ impl Regs {
         v
     }
 
+    pub fn try_rd(&self, a: u32) -> Result<u32, i32> {
+        let mut v = u32::MAX;
+        let rc = unsafe { nv_rs_pci_read32_irq(self.0, u64::from(a), &mut v) };
+        if rc == 0 { Ok(v) } else { Err(rc) }
+    }
+
     pub fn wr(&self, a: u32, v: u32) {
         unsafe { nv_rs_pci_write32_irq(self.0, u64::from(a), v) };
+    }
+
+    pub fn try_wr(&self, a: u32, v: u32) -> Result<(), i32> {
+        let rc = unsafe { nv_rs_pci_write32_irq(self.0, u64::from(a), v) };
+        if rc == 0 { Ok(()) } else { Err(rc) }
     }
 }
 

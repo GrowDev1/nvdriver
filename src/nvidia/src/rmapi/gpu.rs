@@ -8586,6 +8586,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         }
         let mut reply = [0u8; memory::PARAMS];
         copy_block(&mut reply, &params[..memory::PARAMS]);
+        let compr_req = (get(params, 24) >> 12) & 3;
         let gpu_id = device.gpu_id;
         let (granted, skip_vram_scrub) = match grant_client_video(
             &mut self.classes.memory,

@@ -7117,16 +7117,31 @@ mod tests {
     /// a failed resume) keeps its zero through the next hibernate.
     #[test]
     fn pm_nested_suspend_forgets_heap_zero() {
-        let begin = glue_fn(
-            include_str!("../../kernel/gpu.rs"),
-            "fn nv_rs_gpu_pm_suspend_begin(",
+        let pci = include_str!("../../../../kernel-open/nvidia/pci_driver.c");
+        let suspend = pci
+            .split_once("nv_rs_pm_do_suspend(")
+            .unwrap()
+            .1
+            .split_once("nv_rs_pm_do_resume(")
+            .unwrap()
+            .0;
+        assert_glue_order(
+            suspend,
+            [
+                "if (decision == 0) {",
+                "nv_rs_gpu_pm_forget_heap_zero(gpu_id);",
+            ],
+            1,
+        );
+        let skipped = glue_fn(
+            include_str!("../../kernel/gsp_bringup.rs"),
+            "fn nv_rs_gpu_pm_mark_suspend_teardown_skipped(",
         );
         assert_glue_order(
-            begin,
+            skipped,
             [
-                "Ok(SuspendDecision::Nested) => {",
-                "gsp_bringup::nv_rs_gpu_pm_forget_heap_zero(gpu_id)",
-                "Ok(SuspendDecision::Perform) => 1",
+                "NodeLockGuard::acquire()",
+                "rmapi_node::ga10x_forget_heap_zeroed(gpu_id)",
             ],
             1,
         );

@@ -166,7 +166,10 @@ fn retire(g: &mut Ga10xGpu) -> bool {
             let _ = g.rm_control(SCRUB_CLIENT, SCRUB_CHAN, 0xa06f_0112, &mut stop_p);
         }
         let freed = g.rm_free(SCRUB_CLIENT, 0, SCRUB_CLIENT);
-        if freed != Ok(0) {
+        // Accept OK and already-gone client/object statuses (0x39 INVALID_CLIENT,
+        // 0x3a INVALID_OBJECT_HANDLE, 0x3b OBJECT_NOT_FOUND) so an ambiguous first
+        // free followed by a confirmed-absent retry does not wedge video allocations.
+        if !matches!(freed, Ok(0 | 0x39 | 0x3a | 0x3b)) {
             ga10x_gsp::error(
                 g.pci,
                 b"CE scrubber: client free failed (status, errno), retaining buffers\0",
@@ -228,10 +231,11 @@ fn submit_push(g: &mut Ga10xGpu, dwords: usize, seq: u32) -> Result<(), i32> {
     fence(Ordering::SeqCst);
 
     let next_put = (g.scrub.gp_put + 1) & (GPFIFO_ENTRIES - 1);
-    g.mem.wr32(g.scrub.userd_pa + USERD_GPPUT_OFF, next_put);
-    let _ = g.mem.rd32(g.scrub.userd_pa + USERD_GPPUT_OFF);
+    g.mem
+        .try_wr32(g.scrub.userd_pa + USERD_GPPUT_OFF, next_put)?;
+    let _ = g.mem.try_rd32(g.scrub.userd_pa + USERD_GPPUT_OFF)?;
     g.mem.fb_flush()?;
-    g.mem.regs.wr(VF_DOORBELL, g.scrub.work_token);
+    g.mem.regs.try_wr(VF_DOORBELL, g.scrub.work_token)?;
     g.scrub.gp_put = next_put;
     g.scrub.last_submit = seq;
     Ok(())

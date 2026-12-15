@@ -38,6 +38,7 @@ extern void nv_rs_gpu_pm_runtime_resume_finish(void *storage);
 extern int nv_rs_gpu_pm_verify_alive(void *storage);
 extern int nv_rs_gpu_pm_suspend_cleanup(u32 gpu_id, bool removing);
 extern void nv_rs_gpu_pm_mark_suspend_teardown_skipped(u32 gpu_id);
+extern void nv_rs_gpu_pm_forget_heap_zero(u32 gpu_id);
 extern u32 nv_rs_gpu_pm_quarantine_state(u32 gpu_id);
 extern int nv_rs_gpu_pm_retry_retained_cleanup(u32 gpu_id);
 extern void nv_rs_modeset_notify_suspend(u32 gpu_id);
@@ -595,6 +596,7 @@ static int nv_rs_pm_do_suspend(struct device *dev, u32 action)
     if (decision < 0)
         return -EIO;
     if (decision == 0) {
+        nv_rs_gpu_pm_forget_heap_zero(gpu_id);
         if (action == NV_RS_PM_ACTION_STANDBY && nv_rs_pci_save_state_master_disabled(pdev)) {
             nv_rs_pm_do_resume(dev);
             return -EIO;

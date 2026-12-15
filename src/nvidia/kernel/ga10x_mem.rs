@@ -259,9 +259,19 @@ impl Ga10xMem {
         self.regs.rd(a)
     }
 
+    pub fn try_rd32(&self, fb: u64) -> Result<u32, i32> {
+        let a = self.window(fb);
+        self.regs.try_rd(a)
+    }
+
     pub fn wr32(&self, fb: u64, v: u32) {
         let a = self.window(fb);
         self.regs.wr(a, v);
+    }
+
+    pub fn try_wr32(&self, fb: u64, v: u32) -> Result<(), i32> {
+        let a = self.window(fb);
+        self.regs.try_wr(a, v)
     }
 
     /// Writes `words` sequentially within a single 64 KiB BAR0 window (or via BAR1 WC when in kernel pool).

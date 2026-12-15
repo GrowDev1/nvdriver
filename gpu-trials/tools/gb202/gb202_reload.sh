@@ -102,7 +102,7 @@ step() {
         LAST=255
     else
         rm -f "$TMP/$name.rc"
-        ( "$@" >"$TMP/$name.out" 2>&1; echo $? >"$TMP/$name.rc" ) &
+        setsid sh -c 'rc=0; "$@" >"$1" 2>&1 || rc=$?; echo "$rc" >"$2"' _ "$TMP/$name.out" "$TMP/$name.rc" "$@" </dev/null &
         pid=$!
         t=0
         while [ ! -s "$TMP/$name.rc" ] && [ "$t" -lt "$secs" ]; do
@@ -112,7 +112,7 @@ step() {
         if [ -s "$TMP/$name.rc" ]; then
             LAST=$(cat "$TMP/$name.rc")
         else
-            kill -KILL "$pid" 2>/dev/null
+            kill -KILL -- "-$pid" 2>/dev/null || kill -KILL "$pid" 2>/dev/null
             LAST=124
             STOP=1
         fi

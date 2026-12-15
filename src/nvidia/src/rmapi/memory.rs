@@ -3761,6 +3761,15 @@ impl<A: RmAlloc> Table<A> {
         self.note_scrub_closed(gpu);
     }
 
+    /// Permanently closes CE scrubbing for `gpu` (adding it to `scrub_closed` and
+    /// forgetting `heap_zeroed`) without discarding live `scrub_spans` that an
+    /// unretired channel may still be writing. Recovery will zero recorded spans
+    /// and leave `gpu` on the synchronous `Fallback` path rather than re-arming.
+    pub fn close_scrub_permanently(&mut self, gpu: u32) {
+        self.note_scrub_closed(gpu);
+        self.forget_heap_zeroed(gpu);
+    }
+
     fn note_scrub_closed(&mut self, gpu: u32) {
         if self.scrub_close_overflow || self.scrub_closed(gpu) {
             return;
@@ -4047,11 +4056,13 @@ impl<A: RmAlloc> Table<A> {
             return Err(status::INSUFFICIENT_RESOURCES);
         };
         self.collect_scrubbed(gpu, done);
-        if let Some(video) = self.try_video(gpu, block, region, turing_plus)? {
-            return Ok(ScrubGrant::Clean(video));
-        }
+        let first_err = match self.video_alloc_for_arch(gpu, block, region, turing_plus) {
+            Ok(video) => return Ok(ScrubGrant::Clean(video)),
+            Err(st) if self.no_fit_yet(gpu, st) => st,
+            Err(st) => return Err(st),
+        };
         let Some(seq) = self.earliest_unblock(gpu, block, region, turing_plus)? else {
-            return Err(status::NO_MEMORY);
+            return Err(first_err);
         };
         let Some(done) = fence(Some(seq)) else {
             return Err(status::INSUFFICIENT_RESOURCES);
@@ -4111,20 +4122,6 @@ impl<A: RmAlloc> Table<A> {
             .get(index)
             .copied()
             .unwrap_or(Extent { base: 0, last: 0 })
-    }
-
-    fn try_video(
-        &mut self,
-        gpu: u32,
-        block: &mut [u8],
-        region: &VideoRegion,
-        turing_plus: bool,
-    ) -> Result<Option<Video>, NvStatus> {
-        match self.video_alloc_for_arch(gpu, block, region, turing_plus) {
-            Ok(video) => Ok(Some(video)),
-            Err(st) if self.no_fit_yet(gpu, st) => Ok(None),
-            Err(st) => Err(st),
-        }
     }
 
     /// The place failed for lack of room, not for the request. `INVALID_ARGUMENT` is a

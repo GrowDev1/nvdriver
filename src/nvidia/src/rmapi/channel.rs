@@ -1274,7 +1274,7 @@ fn finish_stopped_scrubber<A: RmAlloc>(
         let _ = memory.hold_video(gpu);
         return ScrubSettle::Held;
     }
-    if engine.video_scrub_rearm(gpu) {
+    if !memory.scrub_closed(gpu) && engine.video_scrub_rearm(gpu) {
         let _ = memory.arm_scrub(gpu);
         memory.clear_video_hold(gpu);
     } else {
@@ -1393,6 +1393,9 @@ pub fn scrub_freed_video<A: RmAlloc>(
         }
         match engine.video_scrub_take_fault(gpu) {
             Some(false) => {
+                // Keep scrubbing permanently closed so a later recovery cannot re-arm
+                // and grant unrecorded freed frames as Clean (CWE-226).
+                memory.close_scrub_permanently(gpu);
                 let _ = memory.hold_video(gpu);
             }
             _ => {

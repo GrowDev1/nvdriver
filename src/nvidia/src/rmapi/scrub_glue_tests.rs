@@ -488,6 +488,7 @@ fn insert_frame(table: &mut memory::Table, client: u32, duped: bool) {
             size: PAGE_64K,
             backing: frame_backing(),
             p2p: 0,
+            device_read_only: false,
             duped,
         })
         .unwrap();
@@ -704,8 +705,46 @@ fn arm_scrub_refuses_while_parked() {
     assert!(!table.scrub_armed(7));
 }
 
+/// True when the union of `spans` (`(base, len)`) covers every byte of `[base, base + len)`.
+fn covers_full(spans: &[(u64, u64)], base: u64, len: u64) -> bool {
+    if len == 0 {
+        return true;
+    }
+    let end = base.saturating_add(len);
+    let mut intervals: Vec<(u64, u64)> = spans
+        .iter()
+        .filter_map(|&(b, l)| {
+            let e = b.saturating_add(l);
+            if l > 0 && e > base && b < end {
+                Some((b.max(base), e.min(end)))
+            } else {
+                None
+            }
+        })
+        .collect();
+    intervals.sort_unstable();
+    let mut covered = base;
+    for (s, e) in intervals {
+        if s > covered {
+            return false;
+        }
+        if e > covered {
+            covered = e;
+        }
+    }
+    covered >= end
+}
+
+/// True when any span in `spans` overlaps `[base, base + len)` at all (for negative checks).
+fn overlaps_any(spans: &[(u64, u64)], base: u64, len: u64) -> bool {
+    let end = base.saturating_add(len);
+    spans
+        .iter()
+        .any(|&(b, l)| l > 0 && b < end && b.saturating_add(l) > base)
+}
+
 fn covers(zeros: &[(u64, u64)], frame: u64) -> bool {
-    zeros.iter().any(|&(b, l)| b <= frame && frame < b + l)
+    covers_full(zeros, frame, PAGE_64K)
 }
 
 fn frame_region(frame: u64) -> VideoRegion {
@@ -899,8 +938,9 @@ fn rev6_live_seq_blocked_free_dropped_by_rearm() {
     }
 }
 
-/// A submit that retires the channel is not a finished wait. The push that never
-/// ran is still unreached, so a later Rearm has to zero it.
+/// A submit that retires the channel sets STATE_FAILED, so production `destruct_wait`
+/// reports `waited = false`, which selects `Close` (not `Rearm`): teardown zeros the
+/// unreached span, closes the GPU, and leaves the next boot on `Fallback`.
 #[test]
 fn rev6_unconsumed_retire_then_teardown_reports_waited() {
     let (mut table, mut engine) = armed();
@@ -911,20 +951,25 @@ fn rev6_unconsumed_retire_then_teardown_reports_waited() {
     channel::scrub_freed_video(&mut table, &mut engine, 7, PAGE_64K, PAGE_64K, 0);
     assert!(!engine.active);
     assert_eq!(engine.fault, Some(true));
-    rev6_rearm_teardown(&mut table, &mut engine, None);
+    assert_eq!(
+        channel::scrub_release(false, true),
+        channel::ScrubRelease::Close
+    );
+    channel::apply_scrub_release_table(&mut table, 7, false, true, None, &mut |b, l| {
+        engine.video_scrub_sync_zero(7, b, l) == status::OK
+    });
+    assert!(
+        covers_full(&engine.zeros, 0, PAGE_64K),
+        "teardown must zero unreached frame 0; zeros={:?}",
+        engine.zeros
+    );
+    assert!(table.scrub_closed(7));
     rev6_fresh_boot(&mut table, &mut engine);
     let g = grant(&mut table, &mut engine).unwrap();
     match g {
-        memory::ScrubGrant::Clean(v) => {
-            assert_eq!(v.offset, 0);
-            assert!(
-                covers(&engine.zeros, 0),
-                "frame 0 (push never ran) granted Clean with no zero; zeros={:?}",
-                engine.zeros
-            );
-        }
+        memory::ScrubGrant::Fallback(v) => assert_eq!(v.offset, 0),
         other => panic!(
-            "frame 0 (push never ran) granted {other:?}; zeros={:?}",
+            "closed GPU after failed retire must grant Fallback, got {other:?}; zeros={:?}",
             engine.zeros
         ),
     }
@@ -1004,6 +1049,7 @@ fn rev7_scattered_two_frames(table: &mut memory::Table) -> memory::Video {
                 scatter_id: 0,
             },
             p2p: 0,
+            device_read_only: false,
             duped: false,
         })
         .unwrap();
@@ -1044,13 +1090,15 @@ fn rev7_assert_no_dirty_clean(table: &mut memory::Table, engine: &mut Scripted, 
         let g = gpu::grant_client_video(table, engine, 7, &mut block, &frame_region(frame), false)
             .unwrap_or_else(|st| panic!("frame {frame}: grant failed {st:?}"));
         if let memory::ScrubGrant::Clean(v) = g {
-            let ce = engine
-                .submitted
-                .iter()
-                .any(|&(b, l, s)| b <= frame && frame < b + l && s <= engine.sem);
+            let mut combined: Vec<(u64, u64)> = engine.zeros.clone();
+            for &(b, l, s) in &engine.submitted {
+                if s <= engine.sem {
+                    combined.push((b, l));
+                }
+            }
             assert!(
-                covers(&engine.zeros, v.offset) || ce,
-                "frame {frame} granted Clean with no zero; zeros={:?} submitted={:?}",
+                covers_full(&combined, v.offset, v.size),
+                "frame {frame} granted Clean without full zero coverage; zeros={:?} submitted={:?}",
                 engine.zeros,
                 engine.submitted
             );
@@ -1217,6 +1265,7 @@ fn rev10_heap_zero_skips_live_allocations() {
                 scatter_id: v.scatter_id,
             },
             p2p: 0,
+            device_read_only: false,
             duped: false,
         })
         .unwrap();
@@ -1522,22 +1571,24 @@ fn failed_zero_of_a_scattered_free_keeps_the_pinned_piece_pinned() {
     rev7_frees(&mut table, &mut engine, &v);
     assert!(table.video_held(7));
     assert!(table.has_pinned(7));
-    assert!(!covers(&engine.zeros, 0));
+    assert!(!overlaps_any(&engine.zeros, 0, PAGE_64K));
     let mut block = video_block();
-    let _ = gpu::grant_client_video(
+    let g = gpu::grant_client_video(
         &mut table,
         &mut engine,
         7,
         &mut block,
         &frame_region(2 * PAGE_64K),
         false,
-    );
+    )
+    .expect("recovery must clear hold and make frame 2 allocatable");
+    assert_clean_at(g, 2 * PAGE_64K);
     assert!(
-        !covers(&engine.zeros, 0),
+        !overlaps_any(&engine.zeros, 0, PAGE_64K),
         "recovery zeroed the pinned piece: {:?}",
         engine.zeros
     );
-    assert!(covers(&engine.zeros, 2 * PAGE_64K));
+    assert!(covers_full(&engine.zeros, 2 * PAGE_64K, PAGE_64K));
     assert!(table.has_pinned(7));
 }
 

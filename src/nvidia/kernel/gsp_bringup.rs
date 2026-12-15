@@ -3114,7 +3114,12 @@ pub extern "C" fn nv_rs_gpu_pm_mark_suspend_teardown_skipped(gpu_id: u32) {
         NATIVE_DMA_QUARANTINE.record(gpu_id);
     }
     #[cfg(not(nv_rs_edu_guest))]
-    crate::ga10x::mark_suspend_teardown_skipped(gpu_id);
+    {
+        crate::ga10x::mark_suspend_teardown_skipped(gpu_id);
+        // Lost-GPU suspend skips `nv_rs_gpu_pm_suspend_cleanup`; forget this load's
+        // heap-zero record here under the node lock so a later boot zeros VRAM again.
+        unsafe { crate::rmapi_node::ga10x_forget_heap_zeroed(gpu_id) };
+    }
 }
 
 /// Retries releasing PCI leases from retained DMA contexts without freeing backing pages.
@@ -3132,7 +3137,9 @@ pub extern "C" fn nv_rs_gpu_pm_retry_retained_cleanup(gpu_id: u32) -> i32 {
 
 /// Forgets this load's heap zero under the node lock, for a Nested suspend that skips
 /// `nv_rs_gpu_pm_suspend_cleanup`. The next boot zeros the heap again.
-pub(crate) fn nv_rs_gpu_pm_forget_heap_zero(gpu_id: u32) {
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub extern "C" fn nv_rs_gpu_pm_forget_heap_zero(gpu_id: u32) {
     #[cfg(not(test))]
     let _node_guard = NodeLockGuard::acquire();
     #[cfg(not(nv_rs_edu_guest))]

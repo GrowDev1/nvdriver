@@ -2394,10 +2394,7 @@ pub unsafe extern "C" fn nv_rs_gpu_pm_suspend_begin(
             ptr::write(out_gpu_id, gpu_id);
         }
         match (&*ptr::addr_of!((*storage).pm)).begin_suspend(pm_action, runtime_was_active) {
-            Ok(SuspendDecision::Nested) => {
-                crate::gsp_bringup::nv_rs_gpu_pm_forget_heap_zero(gpu_id);
-                0
-            }
+            Ok(SuspendDecision::Nested) => 0,
             Ok(SuspendDecision::Perform) => 1,
             Err(errno) => errno,
         }
