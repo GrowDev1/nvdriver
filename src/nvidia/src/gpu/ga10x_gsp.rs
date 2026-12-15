@@ -7253,8 +7253,8 @@ mod tests {
         let src = include_str!("../../kernel/ga10x_scrub.rs");
         let body = src.split_once("fn wait_seq(").unwrap().1;
         let after_poll = body.split_once("poll_sleep").unwrap().1;
-        let poll_body = after_poll.split_once("\nfn ").unwrap().0;
-        assert!(poll_body.contains("drain_gsp_msgq"));
+        let poll_closure = after_poll.split_once("}) {").unwrap().0;
+        assert!(poll_closure.contains("drain_gsp_msgq"));
     }
 
     /// A missing semaphore read is `None`, not seq 0. The next method's doc is not part of this one.
@@ -7274,8 +7274,18 @@ mod tests {
         let src = include_str!("../../kernel/rmapi_node.rs");
         let alloc = src.split_once("fn modeset_vram_alloc(").unwrap().1;
         let alloc = alloc.split_once("fn modeset_vram_free(").unwrap().0;
-        assert!(alloc.contains("ScrubGrant::Fallback"));
-        assert!(alloc.contains("zero_granted_video"));
+        let fallback = alloc.split_once("ScrubGrant::Fallback(video)").unwrap().1;
+        let fallback = fallback.split_once("Err(").unwrap().0;
+        assert!(fallback.contains("zero_granted_video"));
+        assert!(fallback.contains(".is_err()"));
+        assert!(fallback.contains("free_scatter_id(video.scatter_id)"));
+        assert!(fallback.contains("return -12; // -ENOMEM"));
+        let zero_pos = alloc.find("zero_granted_video").unwrap();
+        let insert_pos = alloc.find(".insert(nv_rs_core::rmapi::memory::Object").unwrap();
+        assert!(
+            zero_pos < insert_pos,
+            "zero_granted_video must run before publishing the modeset allocation"
+        );
         let channel = include_str!("../rmapi/channel.rs");
         let zero = channel.split_once("pub fn zero_granted_video").unwrap().1;
         let zero = zero.split_once("\n}\n").unwrap().0;

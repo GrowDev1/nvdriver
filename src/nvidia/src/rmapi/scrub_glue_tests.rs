@@ -228,9 +228,13 @@ impl Engine for Scripted {
     }
     fn video_scrub_take_fault(&mut self, _: u32) -> Option<bool> {
         if self.unclean {
+            self.active = false;
             Some(false)
+        } else if let Some(clean) = self.fault.take() {
+            self.active = false;
+            Some(clean)
         } else {
-            self.fault.take()
+            None
         }
     }
     fn video_scrub_rearm(&mut self, _: u32) -> bool {
@@ -250,6 +254,16 @@ impl Engine for Scripted {
         }
         self.zeros.push((offset, bytes));
         status::OK
+    }
+    fn scrub_video_memory_for_kind(
+        &mut self,
+        gpu: u32,
+        offset: u64,
+        bytes: u64,
+        _: u8,
+        _: &dyn super::channel::RunlistOwner,
+    ) -> NvStatus {
+        self.video_scrub_sync_zero(gpu, offset, bytes)
     }
     fn async_scrub_video_memory(&mut self, _: u32, offset: u64, bytes: u64) {
         self.async_scrubs.push((offset, bytes));
@@ -1083,25 +1097,40 @@ fn rev7_frees(table: &mut memory::Table, engine: &mut Scripted, v: &memory::Vide
 }
 
 /// Every grant succeeds. A Clean frame is covered by a CPU zero or by a CE chunk
-/// the semaphore has reached, both issued by this engine (this load).
-fn rev7_assert_no_dirty_clean(table: &mut memory::Table, engine: &mut Scripted, frames: &[u64]) {
+/// the semaphore has reached, both issued by this engine (this load). When
+/// `require_clean` is true, `Fallback` is rejected so first-arm tests prove scrub-on-free
+/// actually restored Clean grants.
+fn rev7_assert_no_dirty_clean(
+    table: &mut memory::Table,
+    engine: &mut Scripted,
+    frames: &[u64],
+    require_clean: bool,
+) {
     for &frame in frames {
         let mut block = video_block();
         let g = gpu::grant_client_video(table, engine, 7, &mut block, &frame_region(frame), false)
             .unwrap_or_else(|st| panic!("frame {frame}: grant failed {st:?}"));
-        if let memory::ScrubGrant::Clean(v) = g {
-            let mut combined: Vec<(u64, u64)> = engine.zeros.clone();
-            for &(b, l, s) in &engine.submitted {
-                if s <= engine.sem {
-                    combined.push((b, l));
+        match g {
+            memory::ScrubGrant::Clean(v) => {
+                let mut combined: Vec<(u64, u64)> = engine.zeros.clone();
+                for &(b, l, s) in &engine.submitted {
+                    if s <= engine.sem {
+                        combined.push((b, l));
+                    }
                 }
+                assert!(
+                    covers_full(&combined, v.offset, v.size),
+                    "frame {frame} granted Clean without full zero coverage; zeros={:?} submitted={:?}",
+                    engine.zeros,
+                    engine.submitted
+                );
             }
-            assert!(
-                covers_full(&combined, v.offset, v.size),
-                "frame {frame} granted Clean without full zero coverage; zeros={:?} submitted={:?}",
-                engine.zeros,
-                engine.submitted
-            );
+            memory::ScrubGrant::Fallback(v) => {
+                assert!(
+                    !require_clean,
+                    "frame {frame} expected ScrubGrant::Clean, got Fallback({v:?})"
+                );
+            }
         }
     }
 }
@@ -1116,7 +1145,7 @@ fn rev7_scattered_free_skips_pieces_after_failed_zero_armed_down() {
     engine.fail_zeros = 1;
     rev7_frees(&mut table, &mut engine, &v);
     assert!(table.video_held(7));
-    rev7_assert_no_dirty_clean(&mut table, &mut engine, &[0, 2 * PAGE_64K]);
+    rev7_assert_no_dirty_clean(&mut table, &mut engine, &[0, 2 * PAGE_64K], false);
 }
 
 /// Same, on the active path: the submit is refused with the channel up and both
@@ -1129,7 +1158,73 @@ fn rev7_scattered_free_skips_pieces_after_failed_zero_active() {
     engine.fail_zeros = 2;
     rev7_frees(&mut table, &mut engine, &v);
     assert!(table.video_held(7));
-    rev7_assert_no_dirty_clean(&mut table, &mut engine, &[0, 2 * PAGE_64K]);
+    rev7_assert_no_dirty_clean(&mut table, &mut engine, &[0, 2 * PAGE_64K], false);
+}
+
+/// Active CE with a live SCRUBBING span + a parked span from a refused submit whose
+/// fallback CPU zero failed: recovery must zero only the parked span and clear the hold,
+/// preserving the live SCRUBBING span so it is not dropped while the CE is still writing.
+#[test]
+fn active_ce_hold_recovery_preserves_inflight_scrubbing_spans() {
+    let (mut table, mut engine) = armed();
+    // Queue a live SCRUBBING span at offset 0 (seq 1, not yet reached by semaphore).
+    channel::scrub_freed_video(&mut table, &mut engine, 7, 0, PAGE_64K, 0);
+    assert_eq!(engine.submitted, [(0, PAGE_64K, 1)]);
+    assert_eq!(table.scrub_pending(7), 1);
+
+    // Second free at PAGE_64K: submit refused while channel stays active, both sync-zero attempts fail.
+    engine.refuse_keep_active = true;
+    engine.fail_zeros = 2;
+    channel::scrub_freed_video(&mut table, &mut engine, 7, PAGE_64K, PAGE_64K, 0);
+    assert!(table.video_held(7));
+    assert!(table.has_parked(7));
+
+    // Next alloc triggers settle_scrub_fault: parked span at PAGE_64K is CPU-zeroed,
+    // hold is cleared, CE remains armed, and live SCRUBBING span at 0 is NOT CPU-zeroed
+    // or dropped prematurely (alloc of 0 waits for seq 1).
+    engine.refuse_keep_active = false;
+    let mut block = video_block();
+    let g = gpu::grant_client_video(
+        &mut table,
+        &mut engine,
+        7,
+        &mut block,
+        &frame_region(PAGE_64K),
+        false,
+    )
+    .unwrap();
+    assert_clean_at(g, PAGE_64K);
+    assert!(!table.video_held(7));
+    assert!(!table.has_parked(7));
+    assert_eq!(engine.zeros, [(PAGE_64K, PAGE_64K)]);
+    assert_eq!(table.scrub_pending(7), 1);
+
+    // Allocating offset 0 must wait for CE seq 1 (proving the SCRUBBING span survived).
+    let mut block2 = video_block();
+    let g0 = gpu::grant_client_video(
+        &mut table,
+        &mut engine,
+        7,
+        &mut block2,
+        &frame_region(0),
+        false,
+    )
+    .unwrap();
+    assert_clean_at(g0, 0);
+    assert_eq!(engine.waits, [1]);
+}
+
+/// `zero_granted_video` returns `Ok(())` when the engine zeroes the span and `Err` when
+/// zeroing fails, so modeset and client Fallback paths never publish unzeroed frames.
+#[test]
+fn zero_granted_video_reports_success_and_failure() {
+    let (mut table, mut engine) = armed();
+    let v = rev7_scattered_two_frames(&mut table);
+    let channels = channel::Table::new();
+    assert!(channel::zero_granted_video(&table, &mut engine, &channels, 7, &v, 0).is_ok());
+
+    engine.fail_zeros = 1;
+    assert!(channel::zero_granted_video(&table, &mut engine, &channels, 7, &v, 0).is_err());
 }
 
 /// Four frames of client heap.
@@ -1215,7 +1310,7 @@ fn rev10_free_after_close_is_zeroed_by_the_next_load() {
     let mut table = memory::Table::new();
     let mut engine = Scripted::live();
     assert!(rev10_boot(&mut table, &mut engine));
-    rev7_assert_no_dirty_clean(&mut table, &mut engine, &[PAGE_64K]);
+    rev7_assert_no_dirty_clean(&mut table, &mut engine, &[PAGE_64K], true);
 }
 
 /// (iv) A never-armed gpu keeps the async free path, a no-op in the kernel. The
@@ -1230,7 +1325,7 @@ fn rev10_never_armed_free_is_zeroed_by_the_next_load() {
     let mut table = memory::Table::new();
     let mut engine = Scripted::live();
     assert!(rev10_boot(&mut table, &mut engine));
-    rev7_assert_no_dirty_clean(&mut table, &mut engine, &[PAGE_64K]);
+    rev7_assert_no_dirty_clean(&mut table, &mut engine, &[PAGE_64K], true);
 }
 
 /// (iv) Same load: the first boot did not arm, then a later boot does.
@@ -1242,7 +1337,7 @@ fn rev10_never_armed_free_is_zeroed_by_a_later_first_arm() {
     channel::scrub_freed_video(&mut table, &mut engine, 7, PAGE_64K, PAGE_64K, 0);
     engine.active = true;
     assert!(rev10_boot(&mut table, &mut engine));
-    rev7_assert_no_dirty_clean(&mut table, &mut engine, &[PAGE_64K]);
+    rev7_assert_no_dirty_clean(&mut table, &mut engine, &[PAGE_64K], true);
 }
 
 /// A live object is not zeroed under its owner. Only the gaps are submitted.
@@ -1317,7 +1412,7 @@ fn rev11_rebind_zeroes_the_heap_again() {
     let g = grant(&mut table, &mut engine).unwrap();
     assert_clean_at(g, 0);
     assert_eq!(engine.waits, [1]);
-    rev7_assert_no_dirty_clean(&mut table, &mut engine, &[PAGE_64K, 3 * PAGE_64K]);
+    rev7_assert_no_dirty_clean(&mut table, &mut engine, &[PAGE_64K, 3 * PAGE_64K], true);
 }
 
 /// MED-A: hibernate, another OS writes VRAM, resume. `nv_rs_gpu_pm_suspend_cleanup` ends
@@ -1353,7 +1448,7 @@ fn rev12_resume_zeroes_the_heap_again() {
     let g = grant(&mut table, &mut engine).unwrap();
     assert_clean_at(g, 0);
     assert_eq!(engine.waits, [1]);
-    rev7_assert_no_dirty_clean(&mut table, &mut engine, &[PAGE_64K, 3 * PAGE_64K]);
+    rev7_assert_no_dirty_clean(&mut table, &mut engine, &[PAGE_64K, 3 * PAGE_64K], true);
 }
 
 /// Forgetting one gpu keeps another gpu's heap zero.

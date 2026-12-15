@@ -1226,18 +1226,19 @@ pub(crate) fn settle_scrub_fault<A: RmAlloc>(
 }
 
 /// A failed recovery zero stays held with its spans. The next alloc or free tries
-/// the zero again. Parked spans are zeroed here too, without rebuilding a channel
-/// that is still running.
+/// the zero again. When the CE channel is still active, only parked spans are
+/// CPU-zeroed here so live in-flight `SCRUBBING` spans are never dropped under the CE.
 #[inline(never)]
 fn release_held_or_parked<A: RmAlloc>(
     memory: &mut memory::Table<A>,
     engine: &mut dyn Engine,
     gpu: u32,
 ) -> ScrubSettle {
-    if memory.video_held(gpu) {
+    let held = memory.video_held(gpu);
+    if held && !engine.video_scrub_active(gpu) {
         return finish_stopped_scrubber(memory, engine, gpu);
     }
-    if !memory.has_parked(gpu) {
+    if !held && !memory.has_parked(gpu) {
         return ScrubSettle::Clear;
     }
     let zeroed = memory.sync_zero_parked(gpu, &mut |base, len| {
@@ -1246,6 +1247,9 @@ fn release_held_or_parked<A: RmAlloc>(
     if !zeroed {
         let _ = memory.hold_video(gpu);
         return ScrubSettle::Held;
+    }
+    if held {
+        memory.clear_video_hold(gpu);
     }
     ScrubSettle::Clear
 }

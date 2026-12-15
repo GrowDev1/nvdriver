@@ -166,10 +166,10 @@ fn retire(g: &mut Ga10xGpu) -> bool {
             let _ = g.rm_control(SCRUB_CLIENT, SCRUB_CHAN, 0xa06f_0112, &mut stop_p);
         }
         let freed = g.rm_free(SCRUB_CLIENT, 0, SCRUB_CLIENT);
-        // Accept OK and already-gone client/object statuses (0x39 INVALID_CLIENT,
-        // 0x3a INVALID_OBJECT_HANDLE, 0x3b OBJECT_NOT_FOUND) so an ambiguous first
+        // Accept OK and already-gone client/object statuses (0x23 INVALID_CLIENT,
+        // 0x33 INVALID_OBJECT_HANDLE, 0x57 OBJECT_NOT_FOUND) so an ambiguous first
         // free followed by a confirmed-absent retry does not wedge video allocations.
-        if !matches!(freed, Ok(0 | 0x39 | 0x3a | 0x3b)) {
+        if !matches!(freed, Ok(0 | 0x23 | 0x33 | 0x57)) {
             ga10x_gsp::error(
                 g.pci,
                 b"CE scrubber: client free failed (status, errno), retaining buffers\0",

@@ -53,21 +53,25 @@ has_subcommands() {
     done
 }
 
-if [ -n "${RELOAD_HELPER:-}" ]; then
-    set -- "$RELOAD_HELPER"
+if [ "${RELOAD_STEP_MODE:-0}" = 1 ]; then
+    HELPER=${RELOAD_HELPER:-}
 else
-    set -- "$REPO/gpu-trials/tools/gb202/vram_pattern.py" "$REPO/target/vram_pattern.py" "$(dirname "$0")/vram_pattern.py"
-fi
-HELPER=""
-for c in "$@"; do
-    if [ ! -f "$c" ]; then
-        continue
-    elif has_subcommands "$c"; then
-        HELPER=$c
-        break
+    if [ -n "${RELOAD_HELPER:-}" ]; then
+        set -- "$RELOAD_HELPER"
+    else
+        set -- "$REPO/gpu-trials/tools/gb202/vram_pattern.py" "$REPO/target/vram_pattern.py" "$(dirname "$0")/vram_pattern.py"
     fi
-    log "$c lacks a vram_pattern.py subcommand ($NEEDS)"
-done
+    HELPER=""
+    for c in "$@"; do
+        if [ ! -f "$c" ]; then
+            continue
+        elif has_subcommands "$c"; then
+            HELPER=$c
+            break
+        fi
+        log "$c lacks a vram_pattern.py subcommand ($NEEDS)"
+    done
+fi
 
 # The launcher bind-mounts a stub tree over /sys/module, so the module's live parameters are read
 # from a private sysfs mount. It is unmounted before the verdict.
@@ -102,7 +106,10 @@ step() {
         LAST=255
     else
         rm -f "$TMP/$name.rc"
-        setsid sh -c 'rc=0; "$@" >"$1" 2>&1 || rc=$?; echo "$rc" >"$2"' _ "$TMP/$name.out" "$TMP/$name.rc" "$@" </dev/null &
+        RELOAD_STEP_MODE=1 RELOAD_TMP="$TMP" RELOAD_SYS="$SYS" RELOAD_HELPER="$HELPER" \
+            RELOAD_STEP_NAME="$name" RELOAD_STEP_OUT="$TMP/$name.out" RELOAD_STEP_RC="$TMP/$name.rc" \
+            HZ_BEFORE="${HZ_BEFORE:-0}" \
+            setsid sh "$0" "$@" </dev/null &
         pid=$!
         t=0
         while [ ! -s "$TMP/$name.rc" ] && [ "$t" -lt "$secs" ]; do
@@ -248,6 +255,14 @@ foreign_write() {
     sysfs_write 0 "$PCIDEV/enable"
     return $rc
 }
+
+if [ "${RELOAD_STEP_MODE:-0}" = 1 ]; then
+    name=$RELOAD_STEP_NAME
+    rc=0
+    "$@" >"$RELOAD_STEP_OUT" 2>&1 || rc=$?
+    echo "$rc" >"$RELOAD_STEP_RC"
+    exit "$rc"
+fi
 
 "$DMESG" -n 1 2>/dev/null || true
 log "bdf=$BDF n=$N mib=$MIB ko=$KO helper=$HELPER sys=$SYS modparams=$MODPARAMS"
