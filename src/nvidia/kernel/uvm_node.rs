@@ -318,6 +318,11 @@ struct SysmemPageTree {
     pdb_detached: bool,
     /// Quarantine attempted `UNSET` after channel stop, but RM/GSP-RM has not yet confirmed it.
     quarantine_unset_pending: bool,
+    /// Per-closed-file retirement identity assigned in `release_file` so deferred managed-backing
+    /// frees remain scoped to the closed file's own trees rather than every `KEPT_OWNER` tree.
+    closed_owner: u16,
+    /// Scratch flag set during `drain_deferred_tlb_and_frees` when this tree's flush failed.
+    drain_flush_failed: bool,
 }
 
 impl SysmemPageTree {
@@ -345,6 +350,8 @@ impl SysmemPageTree {
             tlb_rollback_pending: false,
             pdb_detached: false,
             quarantine_unset_pending: false,
+            closed_owner: 0,
+            drain_flush_failed: false,
         }
     }
 
@@ -509,7 +516,11 @@ impl SysmemPageTree {
             return;
         }
         if let Some(page) = self.pages.pop() {
+            let was_vid = page.vid();
             self.release_page(&page);
+            if was_vid && !self.pages.iter().any(|p| p.vid()) {
+                self.vid = None;
+            }
         }
     }
 
@@ -998,7 +1009,7 @@ impl SysmemPageTree {
         if ptes.is_empty() {
             return true;
         }
-        if !self.active {
+        if !self.active || self.vid_lost {
             return false;
         }
         let (i3, i2, i1, i0, ip) = self.indices(va);
@@ -1045,7 +1056,8 @@ impl SysmemPageTree {
         if !matches!(
             pde0_split::write_4k(&mut entry, ip, ptes[0]),
             Write4k::Written | Write4k::Split
-        ) {
+        ) || !entry.landed
+        {
             return false;
         }
         if ptes.len() > 1 {
@@ -1603,7 +1615,13 @@ fn alloc_tree(
     let pos = if let Some(pos) = trees.iter().position(|t| !t.active) {
         pos
     } else {
-        trees.push(SysmemPageTree::new()).ok_or(status::NO_MEMORY)?
+        trees
+            .push_zeroed_with(|slot| unsafe {
+                let p = slot.as_mut_ptr();
+                ptr::write(ptr::addr_of_mut!((*p).hold), TreeHold::Normal);
+                ptr::write(ptr::addr_of_mut!((*p).vid), None);
+            })
+            .ok_or(status::NO_MEMORY)?
     };
     trees.as_mut_slice()[pos]
         .init(token, gpu_id, rm_space_id)
@@ -2678,10 +2696,24 @@ impl Backend for KernelUvmBackend {
         let pages = length / PAGE_4K;
         for i in 0..pages {
             if !tree.map_sked_reflected_4k(base + i * PAGE_4K) {
+                if i > 0 {
+                    for j in 0..i {
+                        tree.unmap_page_4k(base + j * PAGE_4K);
+                    }
+                    if tree.flush_tlb_checked().is_err() {
+                        tree.tlb_rollback_pending = true;
+                    }
+                }
                 return Ok(status::NO_MEMORY);
             }
         }
         if let Err(st) = tree.flush_tlb_checked() {
+            for i in 0..pages {
+                tree.unmap_page_4k(base + i * PAGE_4K);
+            }
+            if tree.flush_tlb_checked().is_err() {
+                tree.tlb_rollback_pending = true;
+            }
             return Ok(st);
         }
         Ok(status::OK)
@@ -2827,6 +2859,7 @@ impl Backend for KernelUvmBackend {
             active: true,
             pending_free: false,
             owner,
+            closed_owner: 0,
             base,
             pages: pages as u32,
             cpu_pages: ptr_array,
@@ -3022,6 +3055,7 @@ struct ManagedRange {
     active: bool,
     pending_free: bool,
     owner: usize,
+    closed_owner: u16,
     base: u64,
     pages: u32,
     cpu_pages: *mut *mut c_void,
@@ -3033,9 +3067,29 @@ impl ManagedRange {
             active: false,
             pending_free: false,
             owner: 0,
+            closed_owner: 0,
             base: 0,
             pages: 0,
             cpu_pages: ptr::null_mut(),
+        }
+    }
+
+    fn matches_tree(&self, tree: &SysmemPageTree) -> bool {
+        if self.closed_owner != 0 {
+            tree.closed_owner == self.closed_owner
+        } else {
+            self.owner == 0 || tree.owner == self.owner
+        }
+    }
+}
+
+static NEXT_CLOSED_OWNER: core::sync::atomic::AtomicU16 = core::sync::atomic::AtomicU16::new(1);
+
+fn next_closed_owner() -> u16 {
+    loop {
+        let id = NEXT_CLOSED_OWNER.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        if id != 0 {
+            return id;
         }
     }
 }
@@ -3133,30 +3187,23 @@ fn drain_deferred_tlb_and_frees(rmapi_lock_held: bool) {
     if !tlb_pending && !has_pending_free {
         return;
     }
-    let trees = unsafe { &*ptr::addr_of!(PAGE_TREES) };
-    // Flush each active tree at most once per drain pass and record per-tree completion so
-    // an unrelated GPU whose flush fails cannot block another owner's pending_free backing.
-    let mut failed_mask: u64 = 0;
-    let mut overflow_failed = false;
+    let trees = unsafe { &mut *ptr::addr_of_mut!(PAGE_TREES) };
+    // Flush each active tree at most once per drain pass and store per-tree completion on
+    // the tree itself (unbounded tree count) so an unrelated GPU whose flush fails cannot
+    // block another file's pending_free backing.
     let mut all_flushed = true;
-    for (idx, tree) in trees.iter().enumerate() {
+    for tree in trees.iter_mut() {
+        tree.drain_flush_failed = false;
         if !tree.active {
             continue;
         }
-        let needed = tlb_pending
-            || ranges
-                .iter()
-                .any(|s| s.pending_free && (s.owner == 0 || s.owner == tree.owner));
+        let needed = tlb_pending || ranges.iter().any(|s| s.pending_free && s.matches_tree(tree));
         if !needed {
             continue;
         }
         if !managed_tlb_flushed(tree, rmapi_lock_held) {
             all_flushed = false;
-            if idx < 64 {
-                failed_mask |= 1u64 << idx;
-            } else {
-                overflow_failed = true;
-            }
+            tree.drain_flush_failed = true;
         }
     }
     let mut any_pending_failed = false;
@@ -3165,20 +3212,9 @@ fn drain_deferred_tlb_and_frees(rmapi_lock_held: bool) {
             if !slot.pending_free {
                 continue;
             }
-            let mut owner_flushed = true;
-            for (idx, tree) in trees.iter().enumerate() {
-                if tree.active && (slot.owner == 0 || tree.owner == slot.owner) {
-                    let failed = if idx < 64 {
-                        (failed_mask & (1u64 << idx)) != 0
-                    } else {
-                        overflow_failed
-                    };
-                    if failed {
-                        owner_flushed = false;
-                        break;
-                    }
-                }
-            }
+            let owner_flushed = !trees
+                .iter()
+                .any(|tree| tree.active && slot.matches_tree(tree) && tree.drain_flush_failed);
             if owner_flushed {
                 free_managed_backing_pages(slot.pages as usize, slot.cpu_pages);
                 *slot = ManagedRange::empty();
@@ -3744,6 +3780,7 @@ unsafe fn release_file(file: *mut UvmFile) {
         let pools = &mut *ptr::addr_of_mut!(SEM_POOLS);
         // Managed pages go only once unmapped from every tree of the file.
         free_managed_ranges_for_owner(owner, true);
+        let closed_id = next_closed_owner();
         let trees = &mut *ptr::addr_of_mut!(PAGE_TREES);
         let mut pending = false;
         for tree in trees
@@ -3751,12 +3788,17 @@ unsafe fn release_file(file: *mut UvmFile) {
             .filter(|tree| tree.active && tree.owner == owner)
         {
             pending |= tree.close_owner(pools, invalidate_semaphore_tlb);
+            if tree.active {
+                tree.closed_owner = closed_id;
+            }
         }
-        // Pending managed ranges follow their trees to KEPT_OWNER so deferred drains
-        // still require a confirmed flush from every kept tree before freeing them.
+        // Pending managed ranges follow their trees with this closed file's distinct
+        // retirement identity so deferred drains require confirmed flushes only from
+        // this file's kept trees (never unrelated closed files).
         for slot in (*ptr::addr_of_mut!(MANAGED_RANGES)).iter_mut() {
             if slot.pending_free && slot.owner == owner {
                 slot.owner = KEPT_OWNER;
+                slot.closed_owner = closed_id;
             }
         }
         pools.release_file_pools(owner);
@@ -3795,9 +3837,15 @@ pub unsafe extern "C" fn nv_rs_uvm_drain_deferred_frees() -> bool {
             }
             let pools = &mut *ptr::addr_of_mut!(SEM_POOLS);
             let cursor = &mut *ptr::addr_of_mut!(PENDING_TREE_RETRY_CURSOR);
-            retry_pending_tree_removals(trees.as_mut_slice(), pools, cursor, retry_tree_removal)
-                || pending_unset
-                || flush_retry
+            let active_before = trees.iter().filter(|t| t.active).count();
+            let removal_pending =
+                retry_pending_tree_removals(trees.as_mut_slice(), pools, cursor, retry_tree_removal);
+            if trees.iter().filter(|t| t.active).count() < active_before {
+                // Retiring a blocking tree can unblock pending managed backing even when
+                // the managed flush retry budget was exhausted on the first pass above.
+                drain_deferred_tlb_and_frees(true);
+            }
+            removal_pending || pending_unset || flush_retry
         })
     }
 }
@@ -5268,7 +5316,15 @@ mod tests {
         let (mut phys, mut cpu) = (0, ptr::null_mut());
         assert_eq!(unsafe { nv_rs_uvm_alloc_pt_page(&mut phys, &mut cpu) }, 0);
         unsafe { cpu_pages.write(cpu) };
-        let range = ManagedRange { active: true, pending_free: false, owner: 1, base: 0x2_0000_0000, pages: 1, cpu_pages };
+        let range = ManagedRange {
+            active: true,
+            pending_free: false,
+            owner: 1,
+            closed_owner: 0,
+            base: 0x2_0000_0000,
+            pages: 1,
+            cpu_pages,
+        };
         let slot = ranges.push(range).unwrap();
 
         // Release flush times out. The worker's first flush does too, and asks to be run again.
@@ -5336,6 +5392,7 @@ mod tests {
             active: true,
             pending_free: false,
             owner,
+            closed_owner: 0,
             base,
             pages: 1,
             cpu_pages,
@@ -5371,19 +5428,19 @@ mod tests {
         TLB_FLUSH_PENDING.store(false, core::sync::atomic::Ordering::Release);
     }
 
-    /// An active tree plus one managed page already waiting on a confirmed flush.
-    fn stage_pending_managed(gpu_id: u32) -> *mut *mut c_void {
+    /// An active tree plus one managed page already waiting on a confirmed flush for `owner`.
+    fn stage_pending_managed_for_owner(gpu_id: u32, owner: usize) -> *mut *mut c_void {
         let trees = unsafe { &mut *ptr::addr_of_mut!(PAGE_TREES) };
         let ranges = unsafe { &mut *ptr::addr_of_mut!(MANAGED_RANGES) };
         assert!(trees.is_empty() && ranges.is_empty());
         let mut tree = SysmemPageTree::new();
         tree.active = true;
-        tree.owner = 1;
+        tree.owner = owner;
         tree.gpu_id = gpu_id;
         assert_eq!(tree.alloc_page(0), Some(0));
         tree.root_phys = 0x1000;
         assert_eq!(trees.push(tree), Some(0));
-        let (slot, pages) = push_managed_page(ranges, 1, 0x2_0000_0000);
+        let (slot, pages) = push_managed_page(ranges, owner, 0x2_0000_0000);
         let range = &mut ranges.as_mut_slice()[slot];
         range.active = false;
         range.pending_free = true;
@@ -5391,6 +5448,10 @@ mod tests {
         arm_managed_flush_worker();
         TLB_FLUSHES.with(|flushes| flushes.borrow_mut().clear());
         pages
+    }
+
+    fn stage_pending_managed(gpu_id: u32) -> *mut *mut c_void {
+        stage_pending_managed_for_owner(gpu_id, 1)
     }
 
     fn pending_page_kept(pages: *mut *mut c_void) -> bool {
@@ -5456,25 +5517,37 @@ mod tests {
         let _guard = RealFlushGuard;
         crate::ga10x::reset_slots_for_test();
         REAL_GPU_TLB_FLUSH.with(|flag| flag.set(true));
-        let pages = stage_pending_managed(GPU);
+        let file_ptr = ptr::addr_of_mut!(FILE_CLOSE_FIXTURE);
+        let pages = stage_pending_managed_for_owner(GPU, file_ptr as usize);
         assert!(unsafe { nv_rs_uvm_drain_deferred_frees() });
         assert!(
             pending_page_kept(pages),
             "unconfirmed flush cleared pending backing"
         );
 
-        unsafe { nv_rs_uvm_file_release(ptr::addr_of_mut!(FILE_CLOSE_FIXTURE)) };
+        unsafe { nv_rs_uvm_file_release(file_ptr) };
         assert!(
             pending_page_kept(pages),
             "file release freed backing while its tree was still active"
         );
+        {
+            let trees = unsafe { &*ptr::addr_of!(PAGE_TREES) };
+            let ranges = unsafe { &*ptr::addr_of!(MANAGED_RANGES) };
+            assert_eq!(trees.as_slice()[0].owner, KEPT_OWNER);
+            assert_ne!(trees.as_slice()[0].closed_owner, 0);
+            assert_eq!(ranges.as_slice()[0].owner, KEPT_OWNER);
+            assert_eq!(
+                ranges.as_slice()[0].closed_owner,
+                trees.as_slice()[0].closed_owner
+            );
+        }
 
         {
             let trees = unsafe { &mut *ptr::addr_of_mut!(PAGE_TREES) };
             let pools = unsafe { &mut *ptr::addr_of_mut!(SEM_POOLS) };
             trees.as_mut_slice()[0].destroy(pools);
         }
-        unsafe { nv_rs_uvm_file_release(ptr::addr_of_mut!(FILE_CLOSE_FIXTURE)) };
+        unsafe { nv_rs_uvm_file_release(file_ptr) };
         let ranges = unsafe { &*ptr::addr_of!(MANAGED_RANGES) };
         let freed = ranges.as_slice()[0];
         assert!(
