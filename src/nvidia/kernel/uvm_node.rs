@@ -3752,6 +3752,13 @@ unsafe fn release_file(file: *mut UvmFile) {
         {
             pending |= tree.close_owner(pools, invalidate_semaphore_tlb);
         }
+        // Pending managed ranges follow their trees to KEPT_OWNER so deferred drains
+        // still require a confirmed flush from every kept tree before freeing them.
+        for slot in (*ptr::addr_of_mut!(MANAGED_RANGES)).iter_mut() {
+            if slot.pending_free && slot.owner == owner {
+                slot.owner = KEPT_OWNER;
+            }
+        }
         pools.release_file_pools(owner);
         #[cfg(not(feature = "host"))]
         if pending {
