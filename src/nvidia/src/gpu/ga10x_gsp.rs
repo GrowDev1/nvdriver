@@ -7281,7 +7281,9 @@ mod tests {
         assert!(fallback.contains("free_scatter_id(video.scatter_id)"));
         assert!(fallback.contains("return -12; // -ENOMEM"));
         let zero_pos = alloc.find("zero_granted_video").unwrap();
-        let insert_pos = alloc.find(".insert(nv_rs_core::rmapi::memory::Object").unwrap();
+        let insert_pos = alloc
+            .find(".insert(nv_rs_core::rmapi::memory::Object")
+            .unwrap();
         assert!(
             zero_pos < insert_pos,
             "zero_granted_video must run before publishing the modeset allocation"
